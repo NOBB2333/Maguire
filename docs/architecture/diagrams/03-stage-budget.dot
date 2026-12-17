@@ -1,0 +1,32 @@
+digraph Stage {
+  graph [rankdir=TB,bgcolor=white,pad=.30,nodesep=.38,ranksep=.58,fontname="Noto Sans CJK SC",fontsize=22,label="Maguire（马奎尔）  /  分阶段许可、背压与释放",labelloc=t,splines=polyline];
+  node [shape=box,style="rounded,filled",fontname="Noto Sans CJK SC",fontsize=12,color="#A3B7C9",fillcolor="#F4F8FC",margin=".19,.12"];
+  edge [fontname="Noto Sans CJK SC",fontsize=10,color="#577088",arrowsize=.75];
+  f [label="Durable Frontier / Ready\n已接受任务，尚未占用 HTTP permit"];
+  claim [label="Claim + active Task credit\n租约 / epoch；等待重试退回持久队列",fillcolor="#E0EDFF"];
+  logic [label="Spider Operation / Handler\n计算段获取 CPU slot；网络等待前释放",fillcolor="#DDF3EB",color="#399077",penwidth=1.5];
+  gov [label="ResourceGovernor / 固定准入\n全部层级 + 横切限制 + rate\n失败则等待或退回，不持部分许可",fillcolor="#FFF0D5",color="#D29B45"];
+  http [label="HTTP / Browser\n确定授权会话与最终请求，实际发送计量\n持 HTTP permit 直至 body 完成 / 释放",fillcolor="#E0EDFF",color="#6694C7"];
+  stream [label="流式文件 / 分块\nFileSlot + byte credits + 带宽 + 写入预算\n消费一块释放一块；不全量缓存",fillcolor="#E0EDFF"];
+  parse [label="响应解析 / 业务处理\n必要缓冲 + 可控 CPU 段\n可流式重叠，不强制经过文件分支",fillcolor="#DDF3EB"];
+  effects [label="Effects / Pipeline\n结果、资产、子任务、事件或无输出终态",fillcolor="#DDF3EB"];
+  commit [label="Commit / Sink\n独立 StorageSlots + 字节预算\n事务完成 / 回滚后释放",fillcolor="#DDF3EB"];
+  done [label="Task 终态 / retry / durable 子任务\n释放 active credit；子任务回 Frontier",fillcolor="#E9EFF5"];
+  obs [label="Observer（独立）\n记录等待原因 / 耗时 / 异常\n不持有许可，不决定流转",fillcolor="#F0E9FB",color="#9D80BE"];
+  f -> claim -> logic;
+  logic -> gov [label="需要网络：0..N 次",color="#3875B6"];
+  gov -> http [label="获得 permit",color="#C28B34"];
+  http -> stream [label="文件 / 大 body"];
+  http -> parse [label="结构化响应"];
+  stream -> parse [label="资产引用 / 流",constraint=false];
+  parse -> logic [label="后续业务步骤",color="#3875B6",constraint=false];
+  logic -> effects [label="已有数据：直接输出",color="#23846C",penwidth=1.6];
+  stream -> effects [label="暂存资产引用",color="#23846C"];
+  effects -> commit -> done [color="#23846C"];
+  done -> f [label="子任务 / 延迟重试",constraint=false,color="#23846C"];
+  claim -> obs [style=dashed,color="#8E70B3"];
+  gov -> obs [style=dashed,color="#8E70B3",label="准入等待",constraint=false];
+  commit -> obs [style=dashed,color="#8E70B3",constraint=false];
+  {rank=same;gov;effects;obs;}
+  {rank=same;stream;parse;}
+}

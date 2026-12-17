@@ -1,0 +1,57 @@
+digraph Runtime {
+  graph [rankdir=TB, bgcolor="white", pad="0.30", nodesep="0.38", ranksep="0.65", fontname="Noto Sans CJK SC", fontsize=22, label="Maguire（马奎尔）  /  运行时总体架构", labelloc=t, splines=polyline, compound=true];
+  node [shape=box, style="rounded,filled", fontname="Noto Sans CJK SC", fontsize=12, color="#A4B4C7", fillcolor="#F5F8FC", margin="0.16,0.11"];
+  edge [fontname="Noto Sans CJK SC", fontsize=10, color="#52677E", arrowsize=.75];
+  api [label="外部业务系统 / SDK / CLI\n临时调用 · 批量输入 · 查询 · 暂停", fillcolor="#E0EDFF", color="#3B70B0"];
+  platform [label="独立 Platform（可选部署）\n业务配置 · 管理界面", fillcolor="#E0EDFF", color="#3B70B0"];
+  dev [label="本地 IDE / 开发 CLI\n编译 DLL · 云端专用 DevWorker", fillcolor="#E0EDFF", color="#3B70B0"];
+  {rank=same; api; platform; dev;}
+  subgraph cluster_control {
+    label="01  控制面  /  Host + Coordinator"; fontname="Noto Sans CJK SC"; fontsize=14; color="#AAC3E1"; style="rounded,filled"; fillcolor="#F2F7FE";
+    host [label="REST / gRPC / SSE\n身份授权 · Registry · Operation API"];
+    registry [label="Package / Run / Plan\n版本固定 · 命令 revision · 触发"];
+    scheduler [label="Scheduler / Cluster\n公平调度 · 领取 · 分区 · 租约"];
+    governor [label="ResourceGovernor\n全局 / 租户 / Spider / Run\n源 · IP · Worker · 阶段资源", fillcolor="#FFF1D9",color="#D29B45"];
+    host -> registry; host -> scheduler [label="运行控制"];
+    registry -> scheduler [label="可执行版本 / Run"];
+    scheduler -> governor [style=dashed,label="可领取预算"];
+    {rank=same; registry; scheduler; governor;}
+  }
+  subgraph cluster_execute {
+    label="02  执行面  /  Worker 池（每个 Worker 完整执行）"; fontname="Noto Sans CJK SC"; fontsize=14; color="#92BEB6"; style="rounded,filled"; fillcolor="#F1FAF8";
+    engine [label="Execution Engine\nTask Attempt · 取消 · 重试 · 提交协调"];
+    spider [label="Spider Package（JIT，多版本）\nOperation / Handler / 业务签名 / 解析",fillcolor="#DDF3EB",color="#399077",penwidth=1.6];
+    downloader [label="RequestExecutor + Downloader\n标准 HttpClient / Browser / 自定义 Transport\nSession · 授权代理 · 响应所有权",fillcolor="#E3EEFE",color="#6694C7"];
+    pipeline [label="Effects / Pipeline\n结构化结果 · 已取得资产 · 事件\n子任务 · checkpoint · 无输出终态",fillcolor="#DDF3EB",color="#399077"];
+    observer [label="轻量 Observer / Middleware\nRun · Attempt · Request\n只观测，不能修改或放行",fillcolor="#F0E9FB",color="#9D80BE"];
+    engine -> spider [label="调用固定版本"];
+    spider -> downloader [label="可选：0..N 次受控请求",color="#3875B6",penwidth=1.7];
+    downloader -> spider [label="Response / Stream",color="#3875B6",constraint=false,penwidth=1.7];
+    spider -> pipeline [label="可直接输出；可同时派生",color="#23846C",penwidth=1.7];
+    engine -> observer [style=dashed,color="#8E70B3",label="边界计时"];
+    downloader -> observer [style=dashed,color="#8E70B3",constraint=false];
+    {rank=same; downloader; pipeline; observer;}
+  }
+  source [label="授权 HTTP / API / 文件 / 浏览器数据源",fillcolor="#E3EEFE",color="#6694C7"];
+  subgraph cluster_data {
+    label="03  数据面  /  权威状态与交付"; fontname="Noto Sans CJK SC"; fontsize=14; color="#C5CFDD"; style="rounded,filled"; fillcolor="#F5F7FA";
+    frontier [label="Frontier L1 / L2 / L3\n有限热窗口 · PG / SQLite · 封存段\n精确去重 · durable claim", fillcolor="#E9EFF5"];
+    pg [label="PG 权威事务（嵌入式 SQLite）\nTask / Attempt / Run / Result\nchild / outbox / checkpoint / fencing",fillcolor="#E9EFF5"];
+    object [label="Local / S3\n流式资产 · checksum · manifest"];
+    outbox [label="可靠交付 → 外部系统\nOutbox / Inbox · MQ / Webhook"];
+    log [label="Serilog + OTel\n有界诊断 · Trace / Metrics\n非权威状态",fillcolor="#F0E9FB",color="#9D80BE"];
+    {rank=same; frontier; pg; object; outbox; log;}
+    pg -> outbox [label="提交后投递"];
+    pg -> frontier [color="#23846C",constraint=false];
+  }
+  api -> host; platform -> host; dev -> host [label="开发会话"];
+  scheduler -> frontier [label="批量 claim / renew",dir=both];
+  scheduler -> engine [label="Worker pull / 版本路由"];
+  governor -> downloader [style=dashed,color="#C18830",label="原子配额 / 阶段 permit"];
+  governor -> engine [style=dashed,color="#C18830",label="Task / CPU / storage credits"];
+  downloader -> source [dir=both,color="#3875B6",label="网络请求 / 数据"];
+  pipeline -> pg [label="事务提交",color="#23846C",penwidth=1.6];
+  pipeline -> object [color="#23846C"];
+  observer -> log [style=dashed,color="#8E70B3"];
+  // Outbox / Webhook delivers to business systems; not a mandatory return path.
+}

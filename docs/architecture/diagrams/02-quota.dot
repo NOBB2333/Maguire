@@ -1,0 +1,25 @@
+digraph Quota {
+  graph [rankdir=TB,bgcolor=white,pad=.30,nodesep=.35,ranksep=.60,fontname="Noto Sans CJK SC",fontsize=22,label="Maguire（马奎尔）  /  全局并发与多层配额",labelloc=t,splines=polyline];
+  node [shape=box,style="rounded,filled",fontname="Noto Sans CJK SC",fontsize=12,color="#9CB3C9",fillcolor="#F2F7FC",margin=".18,.12"];
+  edge [fontname="Noto Sans CJK SC",fontsize=10,color="#60748A",arrowsize=.75];
+  g [label="集群 GlobalRequests ≤ 1000\n同一权威；不是每个 Worker 各有 1000",fillcolor="#DDEBFF",color="#4478B6",penwidth=1.6];
+  a [label="商家 A ≤ 100\n商品 Solution ≤ 100",fillcolor="#E5F4ED",color="#4C9A7D"];
+  b [label="商家 B ≤ 300\n商品 Solution ≤ 300",fillcolor="#E5F4ED",color="#4C9A7D"];
+  c [label="商家 C ≤ 500\n商品 Solution ≤ 500",fillcolor="#E5F4ED",color="#4C9A7D"];
+  d [label="可选商家 D ≤ 300\n新增后名义合计 1200",fillcolor="#F2F4F7",style="rounded,dashed,filled"];
+  ap [label="价格 Spider ≤ 60"]; ad [label="详情 Spider ≤ 40"];
+  bp [label="价格 Spider ≤ 200"]; bd [label="详情 Spider ≤ 150"];
+  cp [label="价格 Spider ≤ 350"]; cl [label="物流 Spider ≤ 250"];
+  ar1 [label="Run 1 ≤ 40"]; ar2 [label="Run 2 ≤ 30"];
+  g -> {a b c d}; a -> {ap ad}; b -> {bp bd}; c -> {cp cl}; ap -> {ar1 ar2};
+  {rank=same;a;b;c;d;}
+  {rank=same;ap;ad;bp;bd;cp;cl;}
+  q [label="DRR 公平选择 + ResourceGovernor\n对全部适用 scope 原子 reserve，失败全归还\nPG 默认权威；Redis/Garnet 经验证后互斥替代",fillcolor="#FFF0D5",color="#D69C3F",penwidth=1.6];
+  cross [label="横切限制（不是树的子级）\nSource / 授权账号 / Domain / IP\nWorker capacity + RPS + byte / CPU / browser / disk",fillcolor="#FFF0D5",color="#D69C3F"];
+  ar1 -> q; ar2 -> q; ad -> q; bp -> q; bd -> q; cp -> q; cl -> q; d -> q [style=dashed];
+  cross -> q [label="同时满足",color="#C28B34",penwidth=1.6]; {rank=same;cross;q;}
+  w1 [label="Worker 1\n有界 grant / credits",fillcolor="#E5F4ED"]; w2 [label="Worker 2\n有界 grant / credits",fillcolor="#E5F4ED"]; w3 [label="Worker 3\n有界 grant / credits",fillcolor="#E5F4ED"]; w4 [label="Worker 4…N\n有界 grant / credits",fillcolor="#E5F4ED"];
+  q -> {w1 w2 w3 w4} [label="授权",color="#C28B34"];
+  note [shape=note,label="A+B+C 名义上限 900，最多 900；不是 1000。\nRun1+Run2 即使上限合计70，价格 Spider 仍≤60。\n增加 D 后全局仍≤1000；无固定独占预留。\n并发许可直到占用终止才归还；RPS token 发送即消费。",fillcolor="#F8FAFC",fontsize=11];
+  {w1 w2 w3 w4} -> note [style=invis];
+}
