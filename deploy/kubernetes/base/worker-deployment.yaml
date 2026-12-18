@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maguire-worker
+  namespace: maguire
+  labels:
+    app.kubernetes.io/name: maguire-worker
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: maguire-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maguire-worker
+        app.kubernetes.io/component: worker
+    spec:
+      terminationGracePeriodSeconds: 90
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: maguire-worker
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: maguire-worker
+          image: ghcr.io/maguire-framework/maguire-host:1.0.0
+          args:
+            - serve
+            - --role
+            - worker
+            - --storage
+            - postgres
+            - --connection
+            - $(MAGUIRE_PG_CONNECTION)
+            - --packages-root
+            - /var/lib/maguire/packages
+            - --concurrency
+            - "32"
+          resources:
+            requests:
+              cpu: "2000m"
+              memory: "4Gi"
+            limits:
+              cpu: "8000m"
+              memory: "16Gi"
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - "dotnet /app/Maguire.Host.dll worker drain --worker-id ${HOSTNAME} --storage postgres --connection \"${MAGUIRE_PG_CONNECTION}\" || sleep 10"
+          env:
+            - name: MAGUIRE_PG_CONNECTION
+              valueFrom:
+                secretKeyRef:
+                  name: maguire-runtime-secrets
+                  key: pg-connection-string
+          volumeMounts:
+            - name: packages
+              mountPath: /var/lib/maguire/packages
+      volumes:
+        - name: packages
+          emptyDir: {}

@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Maguire.Hosting\Maguire.Hosting.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Sdk\Maguire.Sdk.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Abstractions\Maguire.Abstractions.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Persistence.PostgreSql\Maguire.Persistence.PostgreSql.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Persistence.Sqlite\Maguire.Persistence.Sqlite.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Storage.Local\Maguire.Storage.Local.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Storage.S3\Maguire.Storage.S3.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Coordination.Redis\Maguire.Coordination.Redis.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Messaging.RabbitMq\Maguire.Messaging.RabbitMq.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Messaging.Kafka\Maguire.Messaging.Kafka.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Transport.Downloader\Maguire.Transport.Downloader.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Transport.Playwright\Maguire.Transport.Playwright.csproj" />
+  </ItemGroup>
+</Project>

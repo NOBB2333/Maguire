@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup Condition="'$(CI)' == 'true'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <EmbedUntrackedSources>false</EmbedUntrackedSources>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="Maguire.TargetFramework" Value="$(TargetFramework)" />
+    <AssemblyMetadata Include="Maguire.LangVersion" Value="$(LangVersion)" />
+    <AssemblyMetadata Include="Maguire.Deterministic" Value="$(Deterministic)" />
+  </ItemGroup>
+</Project>

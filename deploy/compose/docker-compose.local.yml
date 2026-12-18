@@ -1,0 +1,36 @@
+services:
+  maguire-local:
+    image: ghcr.io/maguire-framework/maguire-host:1.0.0
+    command:
+      - serve
+      - --role
+      - all
+      - --storage
+      - sqlite
+      - --connection
+      - Data Source=/var/lib/maguire/maguire.db;Mode=ReadWriteCreate;Cache=Shared
+      - --packages-root
+      - /var/lib/maguire/packages
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --grpc-port
+      - "8081"
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    environment:
+      MAGUIRE_API_KEYS: "${MAGUIRE_API_KEYS:?Set MAGUIRE_API_KEYS before starting}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+    volumes:
+      - maguire_local_data:/var/lib/maguire
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health/ready || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  maguire_local_data:

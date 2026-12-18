@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Pure BCL contracts assembly: zero ProjectReference and zero PackageReference per TECHNICAL-SPEC §2.2 -->
+  <PropertyGroup>
+    <PackageId>Maguire.Abstractions</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>Maguire Contributors</Authors>
+    <Description>Pure BCL contracts, identifiers, lifecycle state machines, and port interfaces for Maguire Runtime.</Description>
+  </PropertyGroup>
+</Project>

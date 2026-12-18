@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Maguire.Abstractions\Maguire.Abstractions.csproj" />
+    <ProjectReference Include="..\Maguire.Sdk\Maguire.Sdk.csproj" />
+    <ProjectReference Include="..\Maguire.Runtime\Maguire.Runtime.csproj" />
+    <ProjectReference Include="..\Maguire.Frontier\Maguire.Frontier.csproj" />
+    <ProjectReference Include="..\Maguire.Scheduling\Maguire.Scheduling.csproj" />
+    <ProjectReference Include="..\Maguire.Cluster\Maguire.Cluster.csproj" />
+    <ProjectReference Include="..\Maguire.Transport.Http\Maguire.Transport.Http.csproj" />
+    <ProjectReference Include="..\Maguire.Assets\Maguire.Assets.csproj" />
+    <ProjectReference Include="..\Maguire.Parsing\Maguire.Parsing.csproj" />
+    <ProjectReference Include="..\Maguire.Delivery\Maguire.Delivery.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.AspNetCore" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="All" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+    <PackageReference Include="OpenTelemetry" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.AspNetCore" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.Http" />
+    <PackageReference Include="Serilog" />
+    <PackageReference Include="Serilog.Extensions.Hosting" />
+    <PackageReference Include="Serilog.Extensions.Logging" />
+    <PackageReference Include="Serilog.Sinks.Async" />
+    <PackageReference Include="Serilog.Sinks.Console" />
+    <PackageReference Include="Serilog.Sinks.File" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="Protos\maguire_cluster.proto" GrpcServices="Server" Access="Internal" />
+  </ItemGroup>
+</Project>

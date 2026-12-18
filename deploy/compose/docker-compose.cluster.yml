@@ -1,0 +1,111 @@
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-maguire}"
+      POSTGRES_USER: "${POSTGRES_USER:-maguire}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting}"
+    volumes:
+      - maguire_cluster_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maguire} -d ${POSTGRES_DB:-maguire}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7.4.1-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  maguire-api:
+    image: ghcr.io/maguire-framework/maguire-host:1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - serve
+      - --role
+      - api
+      - --storage
+      - postgres
+      - --connection
+      - "${MAGUIRE_PG_CONNECTION:?Set MAGUIRE_PG_CONNECTION}"
+      - --packages-root
+      - /var/lib/maguire/packages
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --grpc-port
+      - "8081"
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    environment:
+      MAGUIRE_API_KEYS: "${MAGUIRE_API_KEYS:?Set MAGUIRE_API_KEYS}"
+      MAGUIRE_REDIS_CONNECTION: "${MAGUIRE_REDIS_CONNECTION:-redis:6379}"
+    volumes:
+      - maguire_cluster_packages:/var/lib/maguire/packages
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health/ready || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+  maguire-coordinator:
+    image: ghcr.io/maguire-framework/maguire-host:1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - serve
+      - --role
+      - coordinator
+      - --storage
+      - postgres
+      - --connection
+      - "${MAGUIRE_PG_CONNECTION:?Set MAGUIRE_PG_CONNECTION}"
+      - --packages-root
+      - /var/lib/maguire/packages
+    environment:
+      MAGUIRE_REDIS_CONNECTION: "${MAGUIRE_REDIS_CONNECTION:-redis:6379}"
+    volumes:
+      - maguire_cluster_packages:/var/lib/maguire/packages
+    restart: unless-stopped
+
+  maguire-worker:
+    image: ghcr.io/maguire-framework/maguire-host:1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command:
+      - serve
+      - --role
+      - worker
+      - --storage
+      - postgres
+      - --connection
+      - "${MAGUIRE_PG_CONNECTION:?Set MAGUIRE_PG_CONNECTION}"
+      - --packages-root
+      - /var/lib/maguire/packages
+      - --concurrency
+      - "32"
+    deploy:
+      replicas: 2
+    environment:
+      MAGUIRE_REDIS_CONNECTION: "${MAGUIRE_REDIS_CONNECTION:-redis:6379}"
+    volumes:
+      - maguire_cluster_packages:/var/lib/maguire/packages
+    restart: unless-stopped
+
+volumes:
+  maguire_cluster_pg:
+  maguire_cluster_packages:

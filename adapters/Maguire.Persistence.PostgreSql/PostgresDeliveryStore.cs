@@ -1,0 +1,1002 @@
+using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Ports;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace Maguire.Persistence.PostgreSql;
+
+/// <summary>
+/// Authoritative PostgreSQL 16 implementation of <see cref="IOutboxStore"/>, <see cref="IInboxStore"/>,
+/// and <see cref="ISubscriptionStore"/> backed by <c>events.outbox</c>, <c>events.inbox</c>,
+/// <c>events.subscription</c>, and <c>events.delivery</c> (<c>TECHNICAL-SPEC.md</c> §11.3, <c>R08</c>).
+/// </summary>
+public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscriptionStore, IAsyncDisposable
+{
+    private static readonly TimeSpan ClaimLeaseDuration = TimeSpan.FromSeconds(30);
+
+    private readonly NpgsqlDataSource _dataSource;
+    private readonly bool _ownsDataSource;
+    private bool _disposed;
+
+    /// <summary>
+    /// Initializes a new <see cref="PostgresDeliveryStore"/>.
+    /// </summary>
+    public PostgresDeliveryStore(string connectionString)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        _dataSource = NpgsqlDataSource.Create(connectionString);
+        _ownsDataSource = true;
+    }
+
+    /// <summary>
+    /// Initializes a new <see cref="PostgresDeliveryStore"/> wrapping an existing <see cref="NpgsqlDataSource"/>.
+    /// </summary>
+    public PostgresDeliveryStore(NpgsqlDataSource dataSource)
+    {
+        ArgumentNullException.ThrowIfNull(dataSource);
+        _dataSource = dataSource;
+        _ownsDataSource = false;
+    }
+
+    /// <inheritdoc />
+    public bool SupportsPerSubscriptionTracking => true;
+
+    /// <summary>
+    /// Applies idempotent Schema V10 migrations.
+    /// </summary>
+    public ValueTask InitializeAsync(CancellationToken ct = default) =>
+        PostgresDatabaseMigrator.MigrateAsync(_dataSource, ct);
+
+    /// <inheritdoc />
+    public ValueTask EnqueueAsync(
+        EventId eventId,
+        RunId runId,
+        GlobalTaskId taskId,
+        string eventType,
+        ReadOnlyMemory<byte> payloadUtf8Json,
+        CancellationToken ct = default) =>
+        EnqueueAsync(eventId, runId, taskId, eventType, payloadUtf8Json, tenantId: null, ct);
+
+    /// <inheritdoc />
+    public async ValueTask EnqueueAsync(
+        EventId eventId,
+        RunId runId,
+        GlobalTaskId taskId,
+        string eventType,
+        ReadOnlyMemory<byte> payloadUtf8Json,
+        TenantId? tenantId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(eventType);
+
+        string? explicitTenant = tenantId is { } t && !string.IsNullOrWhiteSpace(t.Value)
+            ? t.Value
+            : null;
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        string? runTenantId = null;
+        await using (NpgsqlCommand runCmd = new("""
+            SELECT tenant_id
+            FROM runtime.run
+            WHERE run_id = @run_id
+            FOR SHARE;
+            """, conn, tx))
+        {
+            runCmd.Parameters.AddWithValue("@run_id", runId.Value);
+            object? runObj = await runCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (runObj is string runTenantStr && !string.IsNullOrWhiteSpace(runTenantStr))
+            {
+                runTenantId = runTenantStr;
+            }
+        }
+
+        string? effectiveTenant;
+        if (runTenantId is not null)
+        {
+            if (explicitTenant is not null &&
+                !string.Equals(explicitTenant, runTenantId, StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Explicit outbox tenantId '{explicitTenant}' conflicts with authoritative runtime.run tenant '{runTenantId}'.");
+            }
+
+            effectiveTenant = runTenantId;
+        }
+        else
+        {
+            effectiveTenant = explicitTenant;
+        }
+
+        await using (NpgsqlCommand cmd = new("""
+            INSERT INTO events.outbox (
+                event_id, run_id, task_id, tenant_id, event_type, payload_json, delivery_state, attempts, available_at, created_at, claim_epoch)
+            VALUES (
+                @event_id, @run_id, @task_id, @tenant_id,
+                @event_type, @payload, 0, 0, clock_timestamp(), clock_timestamp(), 0)
+            ON CONFLICT (event_id) DO NOTHING;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+            cmd.Parameters.AddWithValue("@run_id", runId.Value);
+            cmd.Parameters.AddWithValue("@task_id", taskId.Value);
+            cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = (object?)effectiveTenant ?? DBNull.Value });
+            cmd.Parameters.AddWithValue("@event_type", eventType.Trim());
+            cmd.Parameters.AddWithValue("@payload", payloadUtf8Json.ToArray());
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public ValueTask<IReadOnlyList<OutboxEventRecord>> ClaimDueAsync(
+        int maxBatch,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default) =>
+        ClaimDueAsync(maxBatch, utcNow, ClaimLeaseDuration, ct);
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<OutboxEventRecord>> ClaimDueAsync(
+        int maxBatch,
+        DateTimeOffset utcNow,
+        TimeSpan claimLeaseDuration,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatch);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(claimLeaseDuration, TimeSpan.Zero);
+        DateTimeOffset now = utcNow.ToUniversalTime();
+        DateTimeOffset leaseUntil = now + claimLeaseDuration;
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            WITH due AS (
+                SELECT o.event_id
+                FROM events.outbox o
+                WHERE (o.delivery_state IN (0, 2) OR (o.delivery_state = 4 AND o.available_at <= @now))
+                  AND o.available_at <= @now
+                ORDER BY o.available_at ASC, o.event_id ASC
+                LIMIT @max_batch
+                FOR UPDATE OF o SKIP LOCKED
+            ),
+            claimed AS (
+                UPDATE events.outbox o
+                SET delivery_state = 4,
+                    available_at = @lease_until,
+                    claim_epoch = o.claim_epoch + 1,
+                    updated_at = @now
+                FROM due
+                WHERE o.event_id = due.event_id
+                RETURNING o.event_id, o.run_id, o.task_id, o.event_type, o.payload_json,
+                          o.delivery_state, o.attempts, o.available_at, o.created_at, o.last_error, o.tenant_id, o.claim_epoch
+            )
+            SELECT c.event_id, c.run_id, c.task_id, c.event_type, c.payload_json,
+                   c.delivery_state, c.attempts, c.available_at, c.created_at, c.last_error,
+                   CASE
+                       WHEN r.tenant_id IS NOT NULL THEN
+                           CASE WHEN c.tenant_id IS NOT NULL AND c.tenant_id <> r.tenant_id THEN NULL ELSE r.tenant_id END
+                       ELSE c.tenant_id
+                   END AS resolved_tenant_id,
+                   c.claim_epoch
+            FROM claimed c
+            LEFT JOIN runtime.run r ON r.run_id = c.run_id
+            ORDER BY c.event_id ASC;
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("@now", now);
+        cmd.Parameters.AddWithValue("@lease_until", leaseUntil);
+        cmd.Parameters.AddWithValue("@max_batch", maxBatch);
+
+        List<OutboxEventRecord> list = [];
+        await using (NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                list.Add(MapOutbox(reader));
+            }
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return list;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> IsClaimActiveAsync(
+        EventId eventId,
+        long claimEpoch,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default)
+    {
+        DateTimeOffset now = utcNow.ToUniversalTime();
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT 1
+            FROM events.outbox
+            WHERE event_id = @event_id
+              AND claim_epoch = @claim_epoch
+              AND delivery_state = 4
+              AND available_at > @now;
+            """, conn);
+        cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+        cmd.Parameters.AddWithValue("@claim_epoch", claimEpoch);
+        cmd.Parameters.AddWithValue("@now", now);
+        object? result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return result is not null;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyDictionary<string, OutboxSubscriptionTargetState>> GetSubscriptionStatesAsync(
+        EventId eventId,
+        CancellationToken ct = default)
+    {
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT subscription_id, delivery_state, attempts, available_at, last_error
+            FROM events.outbox_target
+            WHERE event_id = @event_id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+
+        Dictionary<string, OutboxSubscriptionTargetState> states = new(StringComparer.Ordinal);
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            string subId = reader.GetString(0);
+            states[subId] = new OutboxSubscriptionTargetState(
+                subId,
+                (OutboxDeliveryState)reader.GetInt32(1),
+                reader.GetInt32(2),
+                reader.GetFieldValue<DateTimeOffset>(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4));
+        }
+
+        return states;
+    }
+
+    /// <inheritdoc />
+    public ValueTask RecordSubscriptionAttemptAsync(
+        EventId eventId,
+        string subscriptionId,
+        int attemptNumber,
+        DeliveryAttemptStatus status,
+        DateTimeOffset? nextRetryAtUtc,
+        string? errorMessage,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default) =>
+        RecordSubscriptionAttemptCoreAsync(
+            eventId,
+            expectedClaimEpoch: null,
+            subscriptionId,
+            attemptNumber,
+            status,
+            nextRetryAtUtc,
+            errorMessage,
+            utcNow,
+            ct);
+
+    /// <inheritdoc />
+    public ValueTask RecordSubscriptionAttemptAsync(
+        EventId eventId,
+        long claimEpoch,
+        string subscriptionId,
+        int attemptNumber,
+        DeliveryAttemptStatus status,
+        DateTimeOffset? nextRetryAtUtc,
+        string? errorMessage,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default) =>
+        RecordSubscriptionAttemptCoreAsync(
+            eventId,
+            expectedClaimEpoch: claimEpoch,
+            subscriptionId,
+            attemptNumber,
+            status,
+            nextRetryAtUtc,
+            errorMessage,
+            utcNow,
+            ct);
+
+    private async ValueTask RecordSubscriptionAttemptCoreAsync(
+        EventId eventId,
+        long? expectedClaimEpoch,
+        string subscriptionId,
+        int attemptNumber,
+        DeliveryAttemptStatus status,
+        DateTimeOffset? nextRetryAtUtc,
+        string? errorMessage,
+        DateTimeOffset utcNow,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
+        DateTimeOffset now = utcNow.ToUniversalTime();
+        DateTimeOffset availableAt = nextRetryAtUtc?.ToUniversalTime() ?? now;
+        OutboxDeliveryState targetState = status switch
+        {
+            DeliveryAttemptStatus.Succeeded => OutboxDeliveryState.Succeeded,
+            DeliveryAttemptStatus.DeadLettered => OutboxDeliveryState.DeadLetter,
+            _ => OutboxDeliveryState.RetryWait,
+        };
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        await using (NpgsqlCommand lockCmd = new("""
+            SELECT claim_epoch, delivery_state
+            FROM events.outbox
+            WHERE event_id = @event_id
+            FOR UPDATE;
+            """, conn, tx))
+        {
+            lockCmd.Parameters.AddWithValue("@event_id", eventId.Value);
+            await using NpgsqlDataReader reader = await lockCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            long currentEpoch = reader.GetInt64(0);
+            int currentState = reader.GetInt32(1);
+            if (expectedClaimEpoch.HasValue)
+            {
+                if (currentState != (int)OutboxDeliveryState.InFlight || currentEpoch != expectedClaimEpoch.Value)
+                {
+                    return;
+                }
+            }
+            else if (currentState == (int)OutboxDeliveryState.Succeeded)
+            {
+                return;
+            }
+        }
+
+        int targetRows;
+        await using (NpgsqlCommand cmd = new("""
+            INSERT INTO events.outbox_target (
+                event_id, subscription_id, delivery_state, attempts, available_at, last_error, updated_at)
+            VALUES (
+                @event_id, @sub_id, @state, @attempts, @available_at, @err, @now)
+            ON CONFLICT (event_id, subscription_id) DO UPDATE SET
+                delivery_state = EXCLUDED.delivery_state,
+                attempts = EXCLUDED.attempts,
+                available_at = EXCLUDED.available_at,
+                last_error = EXCLUDED.last_error,
+                updated_at = EXCLUDED.updated_at
+            WHERE events.outbox_target.delivery_state <> 1;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+            cmd.Parameters.AddWithValue("@sub_id", subscriptionId);
+            cmd.Parameters.AddWithValue("@state", (int)targetState);
+            cmd.Parameters.AddWithValue("@attempts", attemptNumber);
+            cmd.Parameters.AddWithValue("@available_at", availableAt);
+            cmd.Parameters.Add(new NpgsqlParameter("@err", NpgsqlDbType.Text) { Value = (object?)errorMessage ?? DBNull.Value });
+            cmd.Parameters.AddWithValue("@now", now);
+            targetRows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (targetRows > 0)
+        {
+            await InsertDeliveryAuditAsync(
+                conn,
+                tx,
+                eventId,
+                subscriptionId,
+                attemptNumber,
+                status,
+                nextRetryAtUtc?.ToUniversalTime(),
+                errorMessage,
+                now,
+                ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public ValueTask FinalizeDispatchPassAsync(
+        EventId eventId,
+        OutboxDeliveryState targetState,
+        string summarySubscriptionId,
+        int attemptNumber,
+        DateTimeOffset nextRetryAtUtc,
+        string? errorMessage,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default) =>
+        FinalizeDispatchPassCoreAsync(
+            eventId,
+            expectedClaimEpoch: null,
+            targetState,
+            summarySubscriptionId,
+            attemptNumber,
+            nextRetryAtUtc,
+            errorMessage,
+            utcNow,
+            ct);
+
+    /// <inheritdoc />
+    public ValueTask FinalizeDispatchPassAsync(
+        EventId eventId,
+        long claimEpoch,
+        OutboxDeliveryState targetState,
+        string summarySubscriptionId,
+        int attemptNumber,
+        DateTimeOffset nextRetryAtUtc,
+        string? errorMessage,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default) =>
+        FinalizeDispatchPassCoreAsync(
+            eventId,
+            expectedClaimEpoch: claimEpoch,
+            targetState,
+            summarySubscriptionId,
+            attemptNumber,
+            nextRetryAtUtc,
+            errorMessage,
+            utcNow,
+            ct);
+
+    private async ValueTask FinalizeDispatchPassCoreAsync(
+        EventId eventId,
+        long? expectedClaimEpoch,
+        OutboxDeliveryState targetState,
+        string summarySubscriptionId,
+        int attemptNumber,
+        DateTimeOffset nextRetryAtUtc,
+        string? errorMessage,
+        DateTimeOffset utcNow,
+        CancellationToken ct)
+    {
+        DateTimeOffset now = utcNow.ToUniversalTime();
+        DateTimeOffset nextRetry = nextRetryAtUtc.ToUniversalTime();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        int rows;
+        if (targetState == OutboxDeliveryState.Succeeded)
+        {
+            await using NpgsqlCommand upd = new(expectedClaimEpoch.HasValue
+                ? """
+                  UPDATE events.outbox
+                  SET delivery_state = 1,
+                      attempts = @attempts,
+                      last_error = NULL,
+                      updated_at = @now
+                  WHERE event_id = @event_id
+                    AND claim_epoch = @claim_epoch
+                    AND delivery_state = 4;
+                  """
+                : """
+                  UPDATE events.outbox
+                  SET delivery_state = 1,
+                      attempts = @attempts,
+                      last_error = NULL,
+                      updated_at = @now
+                  WHERE event_id = @event_id
+                    AND delivery_state <> 1;
+                  """, conn, tx);
+            upd.Parameters.AddWithValue("@attempts", attemptNumber);
+            upd.Parameters.AddWithValue("@now", now);
+            upd.Parameters.AddWithValue("@event_id", eventId.Value);
+            if (expectedClaimEpoch.HasValue)
+            {
+                upd.Parameters.AddWithValue("@claim_epoch", expectedClaimEpoch.Value);
+            }
+
+            rows = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await using NpgsqlCommand upd = new(expectedClaimEpoch.HasValue
+                ? """
+                  UPDATE events.outbox
+                  SET delivery_state = @state,
+                      attempts = @attempts,
+                      available_at = @next_retry,
+                      last_error = @err,
+                      updated_at = @now
+                  WHERE event_id = @event_id
+                    AND claim_epoch = @claim_epoch
+                    AND delivery_state = 4;
+                  """
+                : """
+                  UPDATE events.outbox
+                  SET delivery_state = @state,
+                      attempts = @attempts,
+                      available_at = @next_retry,
+                      last_error = @err,
+                      updated_at = @now
+                  WHERE event_id = @event_id
+                    AND delivery_state <> 1;
+                  """, conn, tx);
+            upd.Parameters.AddWithValue("@state", (int)targetState);
+            upd.Parameters.AddWithValue("@attempts", attemptNumber);
+            upd.Parameters.AddWithValue("@next_retry", nextRetry);
+            upd.Parameters.Add(new NpgsqlParameter("@err", NpgsqlDbType.Text) { Value = (object?)(errorMessage ?? "Delivery failed.") });
+            upd.Parameters.AddWithValue("@now", now);
+            upd.Parameters.AddWithValue("@event_id", eventId.Value);
+            if (expectedClaimEpoch.HasValue)
+            {
+                upd.Parameters.AddWithValue("@claim_epoch", expectedClaimEpoch.Value);
+            }
+
+            rows = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (rows == 0)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (summarySubscriptionId.StartsWith("__", StringComparison.Ordinal))
+        {
+            DeliveryAttemptStatus status = targetState switch
+            {
+                OutboxDeliveryState.Succeeded => DeliveryAttemptStatus.Succeeded,
+                OutboxDeliveryState.DeadLetter => DeliveryAttemptStatus.DeadLettered,
+                _ => DeliveryAttemptStatus.FailedRetryable,
+            };
+
+            await InsertDeliveryAuditAsync(
+                conn,
+                tx,
+                eventId,
+                summarySubscriptionId,
+                attemptNumber,
+                status,
+                targetState == OutboxDeliveryState.RetryWait ? nextRetry : null,
+                targetState == OutboxDeliveryState.Succeeded ? null : (errorMessage ?? "Delivery failed."),
+                now,
+                ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask MarkSucceededAsync(
+        EventId eventId,
+        string subscriptionId,
+        int attemptNumber,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default)
+    {
+        DateTimeOffset now = utcNow.ToUniversalTime();
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        int rows;
+        await using (NpgsqlCommand upd = new("""
+            UPDATE events.outbox
+            SET delivery_state = 1,
+                attempts = @attempts,
+                last_error = NULL,
+                updated_at = @now
+            WHERE event_id = @event_id
+              AND delivery_state <> 1;
+            """, conn, tx))
+        {
+            upd.Parameters.AddWithValue("@attempts", attemptNumber);
+            upd.Parameters.AddWithValue("@now", now);
+            upd.Parameters.AddWithValue("@event_id", eventId.Value);
+            rows = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (rows > 0)
+        {
+            await InsertDeliveryAuditAsync(
+                conn,
+                tx,
+                eventId,
+                subscriptionId,
+                attemptNumber,
+                DeliveryAttemptStatus.Succeeded,
+                nextRetryAt: null,
+                errorMessage: null,
+                now,
+                ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask MarkFailedAsync(
+        EventId eventId,
+        string subscriptionId,
+        int attemptNumber,
+        DateTimeOffset nextRetryAtUtc,
+        bool moveToDeadLetter,
+        string errorMessage,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default)
+    {
+        DateTimeOffset now = utcNow.ToUniversalTime();
+        DateTimeOffset nextRetry = nextRetryAtUtc.ToUniversalTime();
+        OutboxDeliveryState nextState = moveToDeadLetter ? OutboxDeliveryState.DeadLetter : OutboxDeliveryState.RetryWait;
+        DeliveryAttemptStatus auditStatus = moveToDeadLetter ? DeliveryAttemptStatus.DeadLettered : DeliveryAttemptStatus.FailedRetryable;
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        int rows;
+        await using (NpgsqlCommand upd = new("""
+            UPDATE events.outbox
+            SET delivery_state = @state,
+                attempts = @attempts,
+                available_at = @next_retry,
+                last_error = @err,
+                updated_at = @now
+            WHERE event_id = @event_id
+              AND delivery_state <> 1;
+            """, conn, tx))
+        {
+            upd.Parameters.AddWithValue("@state", (int)nextState);
+            upd.Parameters.AddWithValue("@attempts", attemptNumber);
+            upd.Parameters.AddWithValue("@next_retry", nextRetry);
+            upd.Parameters.AddWithValue("@err", errorMessage);
+            upd.Parameters.AddWithValue("@now", now);
+            upd.Parameters.AddWithValue("@event_id", eventId.Value);
+            rows = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (rows > 0)
+        {
+            await InsertDeliveryAuditAsync(
+                conn,
+                tx,
+                eventId,
+                subscriptionId,
+                attemptNumber,
+                auditStatus,
+                moveToDeadLetter ? null : nextRetry,
+                errorMessage,
+                now,
+                ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> ReplayDeadLetterAsync(
+        EventId eventId,
+        string actor,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(actor);
+        DateTimeOffset now = utcNow.ToUniversalTime();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        int rows;
+        await using (NpgsqlCommand upd = new("""
+            UPDATE events.outbox
+            SET delivery_state = 0,
+                attempts = 0,
+                available_at = @now,
+                last_error = NULL,
+                updated_at = @now
+            WHERE event_id = @event_id
+              AND delivery_state = 3;
+            """, conn, tx))
+        {
+            upd.Parameters.AddWithValue("@now", now);
+            upd.Parameters.AddWithValue("@event_id", eventId.Value);
+            rows = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (rows == 0)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return false;
+        }
+
+        await using (NpgsqlCommand resetTargets = new("""
+            UPDATE events.outbox_target
+            SET delivery_state = 0,
+                attempts = 0,
+                available_at = @now,
+                last_error = NULL,
+                updated_at = @now
+            WHERE event_id = @event_id
+              AND delivery_state <> 1;
+            """, conn, tx))
+        {
+            resetTargets.Parameters.AddWithValue("@now", now);
+            resetTargets.Parameters.AddWithValue("@event_id", eventId.Value);
+            await resetTargets.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await InsertDeliveryAuditAsync(
+            conn,
+            tx,
+            eventId,
+            $"replay:{actor.Trim()}",
+            attemptNumber: 0,
+            DeliveryAttemptStatus.FailedRetryable,
+            nextRetryAt: now,
+            errorMessage: $"Replayed from DeadLetter by {actor.Trim()}",
+            now,
+            ct).ConfigureAwait(false);
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<OutboxEventRecord?> GetEventAsync(EventId eventId, CancellationToken ct = default)
+    {
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT o.event_id, o.run_id, o.task_id, o.event_type, o.payload_json, o.delivery_state, o.attempts,
+                   o.available_at, o.created_at, o.last_error,
+                   CASE
+                       WHEN r.tenant_id IS NOT NULL THEN
+                           CASE WHEN o.tenant_id IS NOT NULL AND o.tenant_id <> r.tenant_id THEN NULL ELSE r.tenant_id END
+                       ELSE o.tenant_id
+                   END AS resolved_tenant_id,
+                   o.claim_epoch
+            FROM events.outbox o
+            LEFT JOIN runtime.run r ON r.run_id = o.run_id
+            WHERE o.event_id = @event_id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        return await reader.ReadAsync(ct).ConfigureAwait(false) ? MapOutbox(reader) : null;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<DeliveryAttemptRecord>> GetDeliveriesAsync(EventId eventId, CancellationToken ct = default)
+    {
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT delivery_id, event_id, subscription_id, attempt_number, status, attempted_at, next_retry_at, error_message
+            FROM events.delivery
+            WHERE event_id = @event_id
+            ORDER BY delivery_id ASC;
+            """, conn);
+        cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+
+        List<DeliveryAttemptRecord> list = [];
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(new DeliveryAttemptRecord(
+                reader.GetInt64(0),
+                new EventId(reader.GetInt64(1)),
+                reader.GetString(2),
+                reader.GetInt32(3),
+                (DeliveryAttemptStatus)reader.GetInt32(4),
+                reader.GetFieldValue<DateTimeOffset>(5),
+                reader.IsDBNull(6) ? null : reader.GetFieldValue<DateTimeOffset>(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7)));
+        }
+
+        return list;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<long> CountByTypeAsync(string eventType, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(eventType);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT COUNT(*)
+            FROM events.outbox
+            WHERE event_type = @event_type;
+            """, conn);
+        cmd.Parameters.AddWithValue("@event_type", eventType.Trim());
+        return (long)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> TryExecuteIdempotentAsync(
+        string consumerId,
+        EventId eventId,
+        Func<CancellationToken, ValueTask> handler,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+        ArgumentNullException.ThrowIfNull(handler);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        int inserted;
+        await using (NpgsqlCommand cmd = new("""
+            INSERT INTO events.inbox (consumer_id, event_id, processed_at)
+            VALUES (@consumer_id, @event_id, clock_timestamp())
+            ON CONFLICT (consumer_id, event_id) DO NOTHING;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
+            cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+            inserted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (inserted == 0)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return false;
+        }
+
+        await handler(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> HasProcessedAsync(string consumerId, EventId eventId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT 1
+            FROM events.inbox
+            WHERE consumer_id = @consumer_id AND event_id = @event_id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
+        cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+        object? res = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return res is not null;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask UpsertSubscriptionAsync(DeliverySubscription subscription, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(subscription);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        int rows;
+        await using (NpgsqlCommand cmd = new("""
+            INSERT INTO events.subscription (
+                subscription_id, tenant_id, kind, destination, secret_ref, event_type_filter, is_active, created_at)
+            VALUES (
+                @sub_id, @tenant_id, @kind, @dest, @secret, @filter, @active, @created_at)
+            ON CONFLICT (subscription_id) DO UPDATE SET
+                kind = EXCLUDED.kind,
+                destination = EXCLUDED.destination,
+                secret_ref = EXCLUDED.secret_ref,
+                event_type_filter = EXCLUDED.event_type_filter,
+                is_active = EXCLUDED.is_active
+            WHERE events.subscription.tenant_id = EXCLUDED.tenant_id;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@sub_id", subscription.SubscriptionId);
+            cmd.Parameters.AddWithValue("@tenant_id", subscription.TenantId.Value);
+            cmd.Parameters.AddWithValue("@kind", (int)subscription.Kind);
+            cmd.Parameters.AddWithValue("@dest", subscription.Destination);
+            cmd.Parameters.Add(new NpgsqlParameter("@secret", NpgsqlDbType.Text) { Value = (object?)subscription.SecretRef ?? DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@filter", NpgsqlDbType.Text) { Value = (object?)subscription.EventTypeFilter ?? DBNull.Value });
+            cmd.Parameters.AddWithValue("@active", subscription.IsActive);
+            cmd.Parameters.AddWithValue("@created_at", subscription.CreatedAtUtc.ToUniversalTime());
+            rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (rows == 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"Subscription '{subscription.SubscriptionId}' belongs to another tenant and cannot be overwritten.");
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<DeliverySubscription>> GetActiveSubscriptionsAsync(
+        TenantId? tenantId = null,
+        string? eventType = null,
+        CancellationToken ct = default)
+    {
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT subscription_id, tenant_id, kind, destination, secret_ref, event_type_filter, is_active, created_at
+            FROM events.subscription
+            WHERE is_active = TRUE
+              AND (@tenant_id IS NULL OR tenant_id = @tenant_id)
+            ORDER BY subscription_id ASC;
+            """, conn);
+        cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text)
+        {
+            Value = tenantId.HasValue ? tenantId.Value.Value : DBNull.Value,
+        });
+
+        List<DeliverySubscription> list = [];
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            string? filter = reader.IsDBNull(5) ? null : reader.GetString(5);
+            if (!string.IsNullOrWhiteSpace(eventType) &&
+                !string.IsNullOrWhiteSpace(filter) &&
+                !eventType.StartsWith(filter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            list.Add(new DeliverySubscription(
+                reader.GetString(0),
+                new TenantId(reader.GetString(1)),
+                (SubscriptionKind)reader.GetInt32(2),
+                reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                filter,
+                reader.GetBoolean(6),
+                reader.GetFieldValue<DateTimeOffset>(7)));
+        }
+
+        return list;
+    }
+
+    private static OutboxEventRecord MapOutbox(NpgsqlDataReader reader) =>
+        new(
+            new EventId(reader.GetInt64(0)),
+            new RunId(reader.GetInt64(1)),
+            new GlobalTaskId(reader.GetInt64(2)),
+            reader.GetString(3),
+            reader.GetFieldValue<byte[]>(4),
+            (OutboxDeliveryState)reader.GetInt32(5),
+            reader.GetInt32(6),
+            reader.GetFieldValue<DateTimeOffset>(7),
+            reader.GetFieldValue<DateTimeOffset>(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9),
+            reader.IsDBNull(10) || string.IsNullOrWhiteSpace(reader.GetString(10))
+                ? null
+                : new TenantId(reader.GetString(10)),
+            reader.GetInt64(11));
+
+    private static async ValueTask InsertDeliveryAuditAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        EventId eventId,
+        string subscriptionId,
+        int attemptNumber,
+        DeliveryAttemptStatus status,
+        DateTimeOffset? nextRetryAt,
+        string? errorMessage,
+        DateTimeOffset attemptedAt,
+        CancellationToken ct)
+    {
+        await using NpgsqlCommand cmd = new("""
+            INSERT INTO events.delivery (
+                event_id, subscription_id, attempt_number, status, next_retry_at, error_message, attempted_at)
+            VALUES (
+                @event_id, @sub_id, @attempt_num, @status, @next_retry, @err, @attempted_at);
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+        cmd.Parameters.AddWithValue("@sub_id", subscriptionId);
+        cmd.Parameters.AddWithValue("@attempt_num", attemptNumber);
+        cmd.Parameters.AddWithValue("@status", (int)status);
+        cmd.Parameters.Add(new NpgsqlParameter("@next_retry", NpgsqlDbType.TimestampTz)
+        {
+            Value = nextRetryAt.HasValue ? nextRetryAt.Value.ToUniversalTime() : DBNull.Value,
+        });
+        cmd.Parameters.Add(new NpgsqlParameter("@err", NpgsqlDbType.Text) { Value = (object?)errorMessage ?? DBNull.Value });
+        cmd.Parameters.AddWithValue("@attempted_at", attemptedAt.ToUniversalTime());
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        if (_ownsDataSource)
+        {
+            await _dataSource.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+}

@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-maguire}"
+      POSTGRES_USER: "${POSTGRES_USER:-maguire}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting}"
+    volumes:
+      - maguire_pg_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maguire} -d ${POSTGRES_DB:-maguire}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  maguire-central:
+    image: ghcr.io/maguire-framework/maguire-host:1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - serve
+      - --role
+      - all
+      - --storage
+      - postgres
+      - --connection
+      - "${MAGUIRE_PG_CONNECTION:?Set MAGUIRE_PG_CONNECTION before starting}"
+      - --packages-root
+      - /var/lib/maguire/packages
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --grpc-port
+      - "8081"
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    environment:
+      MAGUIRE_API_KEYS: "${MAGUIRE_API_KEYS:?Set MAGUIRE_API_KEYS before starting}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+    volumes:
+      - maguire_central_packages:/var/lib/maguire/packages
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health/ready || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+volumes:
+  maguire_pg_data:
+  maguire_central_packages:

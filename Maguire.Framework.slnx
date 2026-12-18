@@ -1,0 +1,44 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Maguire.Abstractions/Maguire.Abstractions.csproj" />
+    <Project Path="src/Maguire.Sdk/Maguire.Sdk.csproj" />
+    <Project Path="src/Maguire.Runtime/Maguire.Runtime.csproj" />
+    <Project Path="src/Maguire.Frontier/Maguire.Frontier.csproj" />
+    <Project Path="src/Maguire.Scheduling/Maguire.Scheduling.csproj" />
+    <Project Path="src/Maguire.Cluster/Maguire.Cluster.csproj" />
+    <Project Path="src/Maguire.Transport.Http/Maguire.Transport.Http.csproj" />
+    <Project Path="src/Maguire.Assets/Maguire.Assets.csproj" />
+    <Project Path="src/Maguire.Parsing/Maguire.Parsing.csproj" />
+    <Project Path="src/Maguire.Delivery/Maguire.Delivery.csproj" />
+    <Project Path="src/Maguire.Hosting/Maguire.Hosting.csproj" />
+    <Project Path="src/Maguire.Generators/Maguire.Generators.csproj" />
+  </Folder>
+  <Folder Name="/adapters/">
+    <Project Path="adapters/Maguire.Persistence.PostgreSql/Maguire.Persistence.PostgreSql.csproj" />
+    <Project Path="adapters/Maguire.Persistence.Sqlite/Maguire.Persistence.Sqlite.csproj" />
+    <Project Path="adapters/Maguire.Storage.Local/Maguire.Storage.Local.csproj" />
+    <Project Path="adapters/Maguire.Storage.S3/Maguire.Storage.S3.csproj" />
+    <Project Path="adapters/Maguire.Coordination.Redis/Maguire.Coordination.Redis.csproj" />
+    <Project Path="adapters/Maguire.Messaging.RabbitMq/Maguire.Messaging.RabbitMq.csproj" />
+    <Project Path="adapters/Maguire.Messaging.Kafka/Maguire.Messaging.Kafka.csproj" />
+    <Project Path="adapters/Maguire.Transport.Downloader/Maguire.Transport.Downloader.csproj" />
+    <Project Path="adapters/Maguire.Transport.Playwright/Maguire.Transport.Playwright.csproj" />
+  </Folder>
+  <Folder Name="/host/">
+    <Project Path="host/Maguire.Host/Maguire.Host.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Maguire.Tests.Unit/Maguire.Tests.Unit.csproj" />
+    <Project Path="tests/Maguire.Tests.Contract/Maguire.Tests.Contract.csproj" />
+    <Project Path="tests/Maguire.Tests.Integration/Maguire.Tests.Integration.csproj" />
+    <Project Path="tests/Maguire.Tests.Fault/Maguire.Tests.Fault.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/Maguire.Benchmarks.Micro/Maguire.Benchmarks.Micro.csproj" />
+    <Project Path="benchmarks/Maguire.Benchmarks.EndToEnd/Maguire.Benchmarks.EndToEnd.csproj" />
+    <Project Path="benchmarks/Maguire.Benchmarks.WorkloadServer/Maguire.Benchmarks.WorkloadServer.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/Maguire.Samples/Maguire.Samples.csproj" />
+  </Folder>
+</Solution>

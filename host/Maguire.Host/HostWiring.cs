@@ -1,0 +1,807 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text.Json;
+using Amazon.Runtime;
+using Confluent.Kafka;
+using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Models;
+using Maguire.Abstractions.Observability;
+using Maguire.Abstractions.Ports;
+using Maguire.Assets;
+using Maguire.Cluster;
+using Maguire.Coordination.Redis;
+using Maguire.Delivery;
+using Maguire.Frontier;
+using Maguire.Hosting.Api;
+using Maguire.Hosting.Grpc;
+using Maguire.Hosting.Observability;
+using Maguire.Hosting.Plugins.Loading;
+using Maguire.Hosting.Plugins.Packaging;
+using Maguire.Hosting.Plugins.Registry;
+using Maguire.Hosting.Server;
+using Maguire.Messaging.Kafka;
+using Maguire.Messaging.RabbitMq;
+using Maguire.Persistence.PostgreSql;
+using Maguire.Persistence.Sqlite;
+using Maguire.Runtime.Execution;
+using Maguire.Runtime.Observability;
+using Maguire.Runtime.Session;
+using Maguire.Scheduling;
+using Maguire.Storage.Local;
+using Maguire.Storage.S3;
+using Maguire.Transport.Downloader;
+using Maguire.Transport.Http;
+using Maguire.Transport.Playwright;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using RabbitMQ.Client;
+using Serilog.Core;
+using Serilog.Events;
+using StackExchange.Redis;
+
+namespace Maguire.Host;
+
+internal sealed record HostLaunchConfig(
+    MaguireHostRole Role,
+    MaguireStorageProvider Storage,
+    string ConnectionString,
+    string PackagesRoot,
+    string HttpHost,
+    int HttpPort,
+    int? GrpcPort,
+    string WorkerId,
+    long WorkerIncarnation,
+    int WorkerConcurrency,
+    string? ApiKeysEncoded,
+    IReadOnlyList<string> AllowedLoopbackAuthorities,
+    bool AllowInsecureLoopbackWebhooks,
+    bool PrintReadyJson,
+    int DefaultWaitTimeoutMs,
+    int MaxWaitTimeoutMs,
+    int MaxInlineResultBytes,
+    int PartitionCount = 1,
+    string? SecretMasterKeyBase64 = null,
+    string? CoordinatorGrpcUrl = null,
+    string? CoordinatorGrpcToken = null,
+    HostObservabilityConfig? Observability = null,
+    HostObjectStorageConfig? ObjectStorage = null,
+    HostRedisConfig? Redis = null,
+    HostMessagingConfig? Messaging = null);
+
+internal static class HostWiring
+{
+    public static async Task<int> RunServerAsync(HostLaunchConfig config, CancellationToken ct = default)
+    {
+        if (config.Storage == MaguireStorageProvider.Postgres)
+        {
+            await PostgresDatabaseMigrator.MigrateAsync(config.ConnectionString, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await SqliteDatabaseMigrator.MigrateAsync(config.ConnectionString, ct).ConfigureAwait(false);
+        }
+
+        Directory.CreateDirectory(config.PackagesRoot);
+        string assetsRoot = Path.GetFullPath(Path.Combine(config.PackagesRoot, "..", "assets"));
+        string segmentsRoot = Path.GetFullPath(Path.Combine(config.PackagesRoot, "..", "segments"));
+        Directory.CreateDirectory(assetsRoot);
+        Directory.CreateDirectory(segmentsRoot);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+
+        ConfigureServices(builder.Services, config);
+
+        bool enableHttp = config.Role is MaguireHostRole.Api or MaguireHostRole.All;
+        bool enableGrpc = config.GrpcPort.HasValue &&
+                          config.Role is MaguireHostRole.Api or MaguireHostRole.Coordinator or MaguireHostRole.All;
+        IPAddress listenIp = IPAddress.TryParse(config.HttpHost, out IPAddress? parsedIp) ? parsedIp : IPAddress.Loopback;
+
+        builder.WebHost.ConfigureKestrel(kestrel =>
+        {
+            if (enableHttp)
+            {
+                kestrel.Listen(listenIp, config.HttpPort, o => o.Protocols = HttpProtocols.Http1);
+            }
+            else
+            {
+                // Coordinator/Worker-only roles bind a loopback health/metrics port.
+                kestrel.Listen(IPAddress.Loopback, config.HttpPort, o => o.Protocols = HttpProtocols.Http1);
+            }
+
+            if (enableGrpc)
+            {
+                kestrel.Listen(listenIp, config.GrpcPort!.Value, o => o.Protocols = HttpProtocols.Http2);
+            }
+        });
+
+        await using WebApplication app = builder.Build();
+
+        if (enableHttp)
+        {
+            app.UseExceptionHandler(errApp => errApp.Run(async context =>
+            {
+                Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature? feat =
+                    context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>();
+                if (feat?.Error is not null)
+                {
+                    ILoggerFactory? loggerFactory = context.RequestServices.GetService<ILoggerFactory>();
+                    ILogger? logger = loggerFactory?.CreateLogger("Maguire.Host.UnhandledException");
+                    string sanitized = LogRedactor.SanitizeException(feat.Error, 512);
+                    logger?.LogError("Unhandled HTTP exception on {Method} {Path}: {Error}", context.Request.Method, context.Request.Path.Value, sanitized);
+                }
+
+                context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                context.Response.ContentType = "application/problem+json";
+                Microsoft.AspNetCore.Mvc.ProblemDetails problem = new()
+                {
+                    Type = "https://maguire.dev/problems/500",
+                    Title = "Internal Server Error",
+                    Status = StatusCodes.Status500InternalServerError,
+                    Detail = "An internal server error occurred.",
+                    Instance = context.Request.Path.Value,
+                };
+                problem.Extensions["traceId"] = System.Diagnostics.Activity.Current?.Id ?? context.TraceIdentifier;
+                await context.Response.WriteAsJsonAsync(problem, context.RequestAborted).ConfigureAwait(false);
+            }));
+            app.UseMaguireOpenControlAuth();
+            app.MapMaguireOpenControlEndpoints();
+        }
+        else
+        {
+            app.MapGet("/health/live", () => Results.Ok(new { status = "live", role = config.Role.ToString().ToLowerInvariant() }));
+            app.MapGet("/health/ready", async (IOpenControlStore store, CancellationToken probeCt) =>
+            {
+                await store.CheckConnectivityAsync(probeCt).ConfigureAwait(false);
+                return Results.Ok(new { status = "ready", role = config.Role.ToString().ToLowerInvariant() });
+            });
+            if (enableGrpc)
+            {
+                app.MapMaguireClusterGrpcEndpoint();
+            }
+        }
+
+        await app.StartAsync(ct).ConfigureAwait(false);
+
+        IServerAddressesFeature? addresses = app.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>().Features.Get<IServerAddressesFeature>();
+        string[] boundAddresses = addresses?.Addresses.ToArray() ?? [];
+        if (config.PrintReadyJson)
+        {
+            string? httpUrl = boundAddresses.Length > 0 ? boundAddresses[0] : null;
+            string? grpcUrl = boundAddresses.Length > 1 ? boundAddresses[1] : null;
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                @event = "ready",
+                role = config.Role.ToString().ToLowerInvariant(),
+                storage = config.Storage.ToString().ToLowerInvariant(),
+                httpUrl,
+                grpcUrl,
+            }));
+            Console.Out.Flush();
+        }
+
+        await app.WaitForShutdownAsync(ct).ConfigureAwait(false);
+        return 0;
+    }
+
+    internal static (MaguireApiSecurityOptions SecurityOptions, MaguireServerOptions ServerOptions) ConfigureServices(
+        IServiceCollection services,
+        HostLaunchConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(config);
+
+        string assetsRoot = Path.GetFullPath(Path.Combine(config.PackagesRoot, "..", "assets"));
+        string segmentsRoot = Path.GetFullPath(Path.Combine(config.PackagesRoot, "..", "segments"));
+
+        MaguireApiSecurityOptions securityOptions = new();
+        securityOptions.LoadFromEncodedString(config.ApiKeysEncoded ?? Environment.GetEnvironmentVariable("MAGUIRE_API_KEYS"));
+
+        MaguireServerOptions serverOptions = new()
+        {
+            Role = config.Role,
+            Storage = config.Storage,
+            PackagesRoot = config.PackagesRoot,
+            AssetsRoot = assetsRoot,
+            SegmentsRoot = segmentsRoot,
+            WorkerId = config.WorkerId,
+            WorkerIncarnation = config.WorkerIncarnation,
+            WorkerConcurrency = config.WorkerConcurrency,
+            AllowedLoopbackAuthorities = config.AllowedLoopbackAuthorities,
+            AllowInsecureLoopbackWebhooks = config.AllowInsecureLoopbackWebhooks,
+            DefaultWaitTimeoutMs = config.DefaultWaitTimeoutMs,
+            MaxWaitTimeoutMs = config.MaxWaitTimeoutMs,
+            MaxInlineResultBytes = config.MaxInlineResultBytes,
+            PartitionCount = Math.Max(1, config.PartitionCount),
+            SecretMasterKeyBase64 = config.SecretMasterKeyBase64 ?? Environment.GetEnvironmentVariable("MAGUIRE_SECRET_MASTER_KEY"),
+        };
+
+        HostObservabilityConfig obs = config.Observability ?? new HostObservabilityConfig();
+        services.AddMaguireObservability(
+            new BoundedSerilogOptions
+            {
+                Provider = obs.LogProvider,
+                QueueCapacity = obs.BoundedQueueCapacity,
+                MaxEventBytes = obs.MaxEventBytes,
+                MaxBufferedBytes = obs.MaxBufferedBytes,
+                FlushTimeoutMs = obs.FlushTimeoutMs,
+            },
+            new StderrTextWriterSink(),
+            obs.MinimumLevel);
+
+        services.AddMaguireOpenControlApi(securityOptions, serverOptions);
+
+        RegisterStores(services, config, serverOptions, securityOptions);
+        RegisterRuntimeEngines(services, config, serverOptions);
+
+        if (config.Role is MaguireHostRole.Worker or MaguireHostRole.All)
+        {
+            services.AddHostedService<MaguireWorkerHostedService>();
+        }
+
+        if (config.Role is MaguireHostRole.Coordinator or MaguireHostRole.All)
+        {
+            services.AddHostedService<MaguireCoordinatorHostedService>();
+        }
+
+        return (securityOptions, serverOptions);
+    }
+
+    private static void RegisterStores(
+        IServiceCollection services,
+        HostLaunchConfig config,
+        MaguireServerOptions serverOptions,
+        MaguireApiSecurityOptions securityOptions)
+    {
+        bool redisEnabled = config.Redis?.Enabled == true;
+        bool useRemoteGrpcWorker = config.Role == MaguireHostRole.Worker &&
+                                   !string.IsNullOrWhiteSpace(config.CoordinatorGrpcUrl);
+
+        if (config.Storage == MaguireStorageProvider.Postgres)
+        {
+            NpgsqlDataSource dataSource = NpgsqlDataSource.Create(config.ConnectionString);
+            services.AddSingleton(dataSource);
+            services.AddSingleton<PostgresFrontierStore>(sp => new PostgresFrontierStore(
+                sp.GetRequiredService<NpgsqlDataSource>(),
+                new PostgresFrontierStoreOptions { PartitionCount = Math.Max(1, serverOptions.PartitionCount) }));
+            if (!useRemoteGrpcWorker)
+            {
+                services.AddSingleton<IFrontierStore>(sp => sp.GetRequiredService<PostgresFrontierStore>());
+            }
+
+            services.AddSingleton<IRunStore>(sp => sp.GetRequiredService<PostgresFrontierStore>());
+            services.AddSingleton<IIdBlockStore>(sp => sp.GetRequiredService<PostgresFrontierStore>());
+            services.AddSingleton<IL3BlockStore>(sp => sp.GetRequiredService<PostgresFrontierStore>());
+            services.AddSingleton<IAssetCatalogStore>(sp => new PostgresAssetCatalogStore(sp.GetRequiredService<NpgsqlDataSource>()));
+            services.AddSingleton<IPluginRegistryStore>(sp => new PostgresPluginRegistryStore(sp.GetRequiredService<NpgsqlDataSource>()));
+            services.AddSingleton<PostgresOpenControlStore>(sp => new PostgresOpenControlStore(sp.GetRequiredService<NpgsqlDataSource>()));
+            services.AddSingleton<IOpenControlStore>(sp => sp.GetRequiredService<PostgresOpenControlStore>());
+            services.AddSingleton<ITenantSecretStore>(sp => sp.GetRequiredService<PostgresOpenControlStore>());
+            services.AddSingleton<PostgresDeliveryStore>(sp => new PostgresDeliveryStore(sp.GetRequiredService<NpgsqlDataSource>()));
+            services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<PostgresDeliveryStore>());
+            services.AddSingleton<ISubscriptionStore>(sp => sp.GetRequiredService<PostgresDeliveryStore>());
+            if (!redisEnabled)
+            {
+                services.AddSingleton<IQuotaGrantAuthority>(sp => new PostgresQuotaGrantAuthority(sp.GetRequiredService<NpgsqlDataSource>()));
+            }
+
+            services.AddSingleton<ITriggerStore>(sp => new PostgresTriggerStore(
+                sp.GetRequiredService<NpgsqlDataSource>(),
+                partitionCount: Math.Max(1, serverOptions.PartitionCount)));
+            if (!useRemoteGrpcWorker)
+            {
+                services.AddSingleton<IClusterCoordinator>(sp => new PostgresClusterCoordinator(sp.GetRequiredService<NpgsqlDataSource>()));
+            }
+        }
+        else
+        {
+            services.AddSingleton(new SqliteFrontierStore(
+                config.ConnectionString,
+                new SqliteFrontierStoreOptions { PartitionCount = Math.Max(1, serverOptions.PartitionCount) }));
+            if (!useRemoteGrpcWorker)
+            {
+                services.AddSingleton<IFrontierStore>(sp => sp.GetRequiredService<SqliteFrontierStore>());
+            }
+
+            services.AddSingleton<IRunStore>(sp => sp.GetRequiredService<SqliteFrontierStore>());
+            services.AddSingleton<IIdBlockStore>(sp => sp.GetRequiredService<SqliteFrontierStore>());
+            services.AddSingleton<IL3BlockStore>(sp => sp.GetRequiredService<SqliteFrontierStore>());
+            services.AddSingleton<IAssetCatalogStore>(_ => new SqliteAssetCatalogStore(config.ConnectionString));
+            services.AddSingleton<IPluginRegistryStore>(_ => new SqlitePluginRegistryStore(config.ConnectionString));
+            services.AddSingleton<SqliteOpenControlStore>(_ => new SqliteOpenControlStore(config.ConnectionString));
+            services.AddSingleton<IOpenControlStore>(sp => sp.GetRequiredService<SqliteOpenControlStore>());
+            services.AddSingleton<ITenantSecretStore>(sp => sp.GetRequiredService<SqliteOpenControlStore>());
+            services.AddSingleton(new SqliteDeliveryStore(config.ConnectionString));
+            services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<SqliteDeliveryStore>());
+            services.AddSingleton<ISubscriptionStore>(sp => sp.GetRequiredService<SqliteDeliveryStore>());
+            if (!redisEnabled)
+            {
+                services.AddSingleton<IQuotaGrantAuthority>(_ => new InMemoryQuotaGrantAuthority());
+            }
+
+            services.AddSingleton<ITriggerStore>(_ => new SqliteTriggerStore(
+                config.ConnectionString,
+                partitionCount: Math.Max(1, serverOptions.PartitionCount)));
+            if (!useRemoteGrpcWorker)
+            {
+                services.AddSingleton<IClusterCoordinator>(_ => new InMemoryClusterCoordinator());
+            }
+        }
+
+        if (useRemoteGrpcWorker)
+        {
+            string? coordinatorToken = !string.IsNullOrWhiteSpace(config.CoordinatorGrpcToken)
+                ? config.CoordinatorGrpcToken
+                : ResolveClusterWriteToken(securityOptions);
+
+            services.AddSingleton<GrpcClusterClient>(_ => new GrpcClusterClient(new GrpcClusterClientOptions
+            {
+                BaseAddress = new Uri(config.CoordinatorGrpcUrl!, UriKind.Absolute),
+                BearerToken = coordinatorToken,
+            }));
+            services.AddSingleton<IClusterCoordinator>(sp => sp.GetRequiredService<GrpcClusterClient>());
+            services.AddSingleton<GrpcRemoteFrontierDataPlane>(sp => new GrpcRemoteFrontierDataPlane(
+                sp.GetRequiredService<GrpcClusterClient>(),
+                new WorkerIdentity(new WorkerId(serverOptions.WorkerId), serverOptions.WorkerIncarnation)));
+            services.AddSingleton<IFrontierStore>(sp => sp.GetRequiredService<GrpcRemoteFrontierDataPlane>());
+        }
+
+        if (redisEnabled)
+        {
+            HostRedisConfig redisCfg = config.Redis!;
+            if (string.IsNullOrWhiteSpace(redisCfg.ConnectionString))
+            {
+                throw new InvalidOperationException("Redis is enabled, but Redis:ConnectionString / --redis is empty.");
+            }
+
+            services.AddSingleton<IConnectionMultiplexer>(_ =>
+            {
+                ConfigurationOptions redisOptions = ConfigurationOptions.Parse(redisCfg.ConnectionString);
+                redisOptions.AbortOnConnectFail = false;
+                return ConnectionMultiplexer.Connect(redisOptions);
+            });
+            services.AddSingleton<IRedisQuotaDatabase>(sp =>
+                new StackExchangeRedisQuotaDatabase(sp.GetRequiredService<IConnectionMultiplexer>(), ownsMultiplexer: false));
+            services.AddSingleton<RedisQuotaAndCacheAdapter>(sp =>
+                new RedisQuotaAndCacheAdapter(
+                    sp.GetRequiredService<IRedisQuotaDatabase>(),
+                    new RedisQuotaOptions { HashSlotTag = redisCfg.KeyPrefix }));
+            services.AddSingleton<IQuotaGrantAuthority>(sp => sp.GetRequiredService<RedisQuotaAndCacheAdapter>());
+            services.AddSingleton<IQuotaPolicyChangeNotifier>(sp => sp.GetRequiredService<RedisQuotaAndCacheAdapter>());
+        }
+
+        services.AddSingleton<CronTriggerEngine>(sp =>
+            new CronTriggerEngine(sp.GetRequiredService<ITriggerStore>()));
+        services.AddSingleton<ITriggerEngine>(sp => sp.GetRequiredService<CronTriggerEngine>());
+    }
+
+    private static void RegisterRuntimeEngines(
+        IServiceCollection services,
+        HostLaunchConfig config,
+        MaguireServerOptions serverOptions)
+    {
+        services.AddSingleton<CollectibleAlcPluginLoader>();
+        services.AddSingleton<AuthoritativePluginRegistry>(sp =>
+            new AuthoritativePluginRegistry(
+                sp.GetRequiredService<IPluginRegistryStore>(),
+                sp.GetRequiredService<CollectibleAlcPluginLoader>()));
+
+        services.AddSingleton<IResourceGovernor>(sp =>
+            new ClusterResourceGovernor(
+                new WorkerIdentity(new WorkerId(serverOptions.WorkerId), serverOptions.WorkerIncarnation),
+                sp.GetRequiredService<IQuotaGrantAuthority>()));
+
+        services.AddSingleton<ISessionManager, InMemorySessionManager>();
+        string assetsRoot = string.IsNullOrWhiteSpace(serverOptions.AssetsRoot)
+            ? Path.GetFullPath(Path.Combine(serverOptions.PackagesRoot, "..", "assets"))
+            : serverOptions.AssetsRoot;
+        string segmentsRoot = string.IsNullOrWhiteSpace(serverOptions.SegmentsRoot)
+            ? Path.GetFullPath(Path.Combine(serverOptions.PackagesRoot, "..", "segments"))
+            : serverOptions.SegmentsRoot;
+        Directory.CreateDirectory(assetsRoot);
+        Directory.CreateDirectory(segmentsRoot);
+
+        services.AddSingleton<HttpTransport>(_ =>
+        {
+            EndpointSecurityPolicy policy = new()
+            {
+                AllowedLoopbackAuthorities = new HashSet<string>(
+                    serverOptions.AllowedLoopbackAuthorities,
+                    StringComparer.OrdinalIgnoreCase),
+            };
+            return new HttpTransport(new HttpTransportOptions(), new EndpointSecurityValidator(policy));
+        });
+        services.AddSingleton<ITransport>(sp => sp.GetRequiredService<HttpTransport>());
+
+        services.AddSingleton<MeteredMultipartDownloaderTransport>(sp =>
+            new MeteredMultipartDownloaderTransport(
+                sp.GetRequiredService<IResourceGovernor>(),
+                new MeteredDownloaderOptions
+                {
+                    StagingDirectory = Path.Combine(assetsRoot, ".downloader-staging"),
+                    AllowedLoopbackAuthorities = new HashSet<string>(
+                        serverOptions.AllowedLoopbackAuthorities,
+                        StringComparer.OrdinalIgnoreCase),
+                }));
+
+        services.AddSingleton<PlaywrightBrowserTransport>(sp =>
+            new PlaywrightBrowserTransport(
+                sp.GetRequiredService<IResourceGovernor>(),
+                new PlaywrightTransportOptions
+                {
+                    AllowedLoopbackAuthorities = new HashSet<string>(
+                        serverOptions.AllowedLoopbackAuthorities,
+                        StringComparer.OrdinalIgnoreCase),
+                }));
+
+        services.AddSingleton<IRequestExecutor>(sp =>
+        {
+            Dictionary<string, ITransport> transports = new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["http"] = sp.GetRequiredService<HttpTransport>(),
+                ["downloader"] = sp.GetRequiredService<MeteredMultipartDownloaderTransport>(),
+                ["playwright"] = sp.GetRequiredService<PlaywrightBrowserTransport>(),
+                ["browser"] = sp.GetRequiredService<PlaywrightBrowserTransport>(),
+            };
+            return new RequestExecutor(
+                sp.GetRequiredService<IResourceGovernor>(),
+                sp.GetRequiredService<ISessionManager>(),
+                transports,
+                sp.GetRequiredService<IExecutionObserver>());
+        });
+
+        services.AddSingleton<ISpiderPackageExecutor>(sp =>
+            sp.GetRequiredService<CollectibleAlcPluginLoader>()
+                .CreatePackageExecutor(sp.GetRequiredService<IRequestExecutor>()));
+
+        HostObjectStorageConfig? objCfg = config.ObjectStorage;
+        if (objCfg is not null && string.Equals(objCfg.Provider, "S3", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<S3ObjectStore>(_ =>
+            {
+                ObjectStoreCapabilities caps = objCfg.S3ProviderKind switch
+                {
+                    S3StorageProviderKind.AwsS3 =>
+                        ObjectStoreCapabilities.ConditionalCreate |
+                        ObjectStoreCapabilities.ChecksumVerification |
+                        ObjectStoreCapabilities.Versioning |
+                        ObjectStoreCapabilities.RangeRead |
+                        ObjectStoreCapabilities.MultipartUpload |
+                        ObjectStoreCapabilities.ExplicitDurabilityClass,
+                    S3StorageProviderKind.SeaweedFs or S3StorageProviderKind.MinIoLegacyComparison =>
+                        ObjectStoreCapabilities.ChecksumVerification |
+                        ObjectStoreCapabilities.RangeRead |
+                        ObjectStoreCapabilities.MultipartUpload,
+                    _ =>
+                        ObjectStoreCapabilities.ChecksumVerification |
+                        ObjectStoreCapabilities.RangeRead,
+                };
+
+                S3StorageProfile profile = new(
+                    objCfg.S3ProviderKind,
+                    objCfg.StoreId,
+                    caps,
+                    objCfg.EndpointUrl,
+                    objCfg.Region,
+                    objCfg.ForcePathStyle,
+                    objCfg.EnforceTenantNamespacing,
+                    boundTenantId: null,
+                    ownerApprovalGranted: objCfg.OwnerApprovalGranted);
+
+                AWSCredentials? creds = !string.IsNullOrWhiteSpace(objCfg.AccessKey) && !string.IsNullOrWhiteSpace(objCfg.SecretKey)
+                    ? new BasicAWSCredentials(objCfg.AccessKey, objCfg.SecretKey)
+                    : null;
+
+                return new S3ObjectStore(profile, creds);
+            });
+            services.AddSingleton<IObjectStore>(sp => sp.GetRequiredService<S3ObjectStore>());
+        }
+        else
+        {
+            services.AddSingleton<IObjectStore>(_ =>
+                new LocalObjectStore(new LocalObjectStoreOptions
+                {
+                    RootDirectory = assetsRoot,
+                }));
+        }
+
+        services.AddSingleton<ISegmentStore>(_ =>
+            new LocalSegmentStore(new LocalSegmentStoreOptions
+            {
+                RootDirectory = segmentsRoot,
+            }));
+
+        services.AddSingleton<AssetEngine>(sp =>
+            new AssetEngine(
+                sp.GetRequiredService<IRequestExecutor>(),
+                sp.GetRequiredService<IObjectStore>(),
+                sp.GetRequiredService<IAssetCatalogStore>(),
+                sp.GetRequiredService<IResourceGovernor>(),
+                new AssetEngineOptions
+                {
+                    StagingDirectory = Path.Combine(assetsRoot, ".engine-staging"),
+                }));
+
+        services.AddSingleton<IRuntimeAssetStager>(sp =>
+            new RuntimeAssetStager(
+                sp.GetRequiredService<IObjectStore>(),
+                sp.GetRequiredService<IAssetCatalogStore>(),
+                sp.GetRequiredService<AssetEngine>(),
+                sp.GetRequiredService<IResourceGovernor>(),
+                new AssetEngineOptions
+                {
+                    StagingDirectory = Path.Combine(assetsRoot, ".engine-staging"),
+                }));
+
+        services.AddSingleton<IL3BlockTaskSource>(sp =>
+        {
+            IObjectStore objectStore = sp.GetRequiredService<IObjectStore>();
+            ISegmentStore segmentStore = sp.GetRequiredService<ISegmentStore>();
+            return new SegmentStoreL3BlockTaskSource(async (manifest, token) =>
+            {
+                ObjectMetadata? meta = await objectStore
+                    .HeadAsync(manifest.StoreId, manifest.ObjectKey, token)
+                    .ConfigureAwait(false);
+                if (meta is not null)
+                {
+                    return new ObjectStoreByteRangeSource(objectStore, manifest.StoreId, manifest.ObjectKey, manifest.ByteLength);
+                }
+
+                return new SegmentStoreByteRangeSource(segmentStore, manifest.SegmentId, manifest.ByteLength);
+            });
+        });
+
+        services.AddSingleton<ExecutionEngine>(sp =>
+        {
+            ResultPipeline? pipeline = sp.GetService<ResultPipeline>();
+            if (pipeline is null)
+            {
+                IResultSink[] sinks = sp.GetServices<IResultSink>().ToArray();
+                if (sinks.Length > 0)
+                {
+                    IResultSink sink = sinks.Length == 1 ? sinks[0] : new CompositeResultSink(sinks);
+                    pipeline = new ResultPipeline(sink, sp.GetRequiredService<IResourceGovernor>());
+                }
+            }
+
+            return new ExecutionEngine(
+                sp.GetRequiredService<ISpiderPackageExecutor>(),
+                sp.GetRequiredService<IRequestExecutor>(),
+                sp.GetRequiredService<ISessionManager>(),
+                sp.GetRequiredService<IResourceGovernor>(),
+                pipeline,
+                frontierStore: sp.GetRequiredService<IFrontierStore>(),
+                observer: sp.GetRequiredService<IExecutionObserver>(),
+                workerIdentity: new WorkerIdentity(new WorkerId(serverOptions.WorkerId), serverOptions.WorkerIncarnation),
+                assetStager: sp.GetRequiredService<IRuntimeAssetStager>(),
+                secretVault: sp.GetService<ITenantSecretVault>());
+        });
+
+        services.AddSingleton<IDeliveryTransport>(sp =>
+        {
+            ITenantSecretVault? vault = sp.GetService<ITenantSecretVault>();
+            return new WebhookDeliveryTransport(
+                options: new WebhookTransportOptions
+                {
+                    SecurityPolicy = serverOptions.AllowInsecureLoopbackWebhooks
+                        ? new WebhookSecurityPolicy
+                        {
+                            BlockLoopback = false,
+                            BlockPrivateNetworks = true,
+                            BlockLinkLocalAndMetadata = true,
+                            ResolveDns = true,
+                        }
+                        : new WebhookSecurityPolicy(),
+                },
+                tenantSecretResolver: vault is null
+                    ? null
+                    : (tenantId, secretRef, token) => string.IsNullOrWhiteSpace(secretRef)
+                        ? ValueTask.FromResult<string?>(null)
+                        : vault.ResolveSecretAsync(tenantId, secretRef, token));
+        });
+
+        if (config.Messaging?.RabbitMq.Enabled == true)
+        {
+            HostRabbitMqConfig rmq = config.Messaging.RabbitMq;
+            services.AddSingleton<IRabbitMqChannelSession>(_ =>
+                new LazyRabbitMqChannelSession(new ConnectionFactory
+                {
+                    HostName = rmq.Host,
+                    Port = rmq.Port,
+                    VirtualHost = rmq.VirtualHost,
+                    UserName = rmq.UserName,
+                    Password = rmq.Password,
+                }));
+            services.AddSingleton<IDeliveryTransport>(sp =>
+                new RabbitMqDeliveryTransport(sp.GetRequiredService<IRabbitMqChannelSession>(), rmq.DefaultExchange));
+        }
+
+        if (config.Messaging?.Kafka.Enabled == true)
+        {
+            HostKafkaConfig kafka = config.Messaging.Kafka;
+            services.AddSingleton<IKafkaProducerSession>(_ =>
+                new ConfluentKafkaProducerSession(new ProducerConfig
+                {
+                    BootstrapServers = kafka.BootstrapServers,
+                    ClientId = kafka.ClientId,
+                    EnableIdempotence = true,
+                    Acks = Acks.All,
+                }));
+            services.AddSingleton<IDeliveryTransport>(sp =>
+                new KafkaEventStreamTransport(sp.GetRequiredService<IKafkaProducerSession>()));
+        }
+
+        services.AddSingleton<OutboxDispatcher>(sp =>
+            new OutboxDispatcher(
+                sp.GetRequiredService<IOutboxStore>(),
+                sp.GetRequiredService<ISubscriptionStore>(),
+                sp.GetServices<IDeliveryTransport>(),
+                new OutboxDispatcherOptions
+                {
+                    MaxAttempts = 6,
+                    BaseRetryDelay = TimeSpan.FromMilliseconds(250),
+                }));
+    }
+
+    private static string? ResolveClusterWriteToken(MaguireApiSecurityOptions securityOptions)
+    {
+        foreach ((string token, ApiKeyPrincipalConfig cfg) in securityOptions.ApiKeys)
+        {
+            if (cfg.IsOperatorAdmin || cfg.Scopes.Contains("cluster:write", StringComparer.OrdinalIgnoreCase))
+            {
+                return token;
+            }
+        }
+
+        return securityOptions.ApiKeys.Keys.FirstOrDefault();
+    }
+
+    private sealed class LazyRabbitMqChannelSession(IConnectionFactory factory) : IRabbitMqChannelSession
+    {
+        private readonly SemaphoreSlim _initGate = new(1, 1);
+        private RabbitMqChannelSession? _inner;
+        private int _disposed;
+
+        private async ValueTask<RabbitMqChannelSession> EnsureConnectedAsync(CancellationToken ct)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (_inner is not null)
+            {
+                return _inner;
+            }
+
+            await _initGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                _inner ??= await RabbitMqChannelSession.ConnectAsync(factory, ct).ConfigureAwait(false);
+                return _inner;
+            }
+            finally
+            {
+                _initGate.Release();
+            }
+        }
+
+        public async ValueTask<RabbitMqPublishResult> PublishMandatoryAsync(string exchange, string routingKey, DeliveryMessage message, CancellationToken ct = default)
+        {
+            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            return await inner.PublishMandatoryAsync(exchange, routingKey, message, ct).ConfigureAwait(false);
+        }
+
+        public async ValueTask SetPrefetchAsync(ushort prefetchCount, CancellationToken ct = default)
+        {
+            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            await inner.SetPrefetchAsync(prefetchCount, ct).ConfigureAwait(false);
+        }
+
+        public async ValueTask StartConsumingAsync(string queueName, Func<RabbitMqReceivedMessage, CancellationToken, ValueTask> onMessage, CancellationToken ct = default)
+        {
+            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            await inner.StartConsumingAsync(queueName, onMessage, ct).ConfigureAwait(false);
+        }
+
+        public async ValueTask AckAsync(ulong deliveryTag, CancellationToken ct = default)
+        {
+            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            await inner.AckAsync(deliveryTag, ct).ConfigureAwait(false);
+        }
+
+        public async ValueTask NackAsync(ulong deliveryTag, bool requeue, CancellationToken ct = default)
+        {
+            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            await inner.NackAsync(deliveryTag, requeue, ct).ConfigureAwait(false);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            if (_inner is not null)
+            {
+                await _inner.DisposeAsync().ConfigureAwait(false);
+            }
+
+            _initGate.Dispose();
+        }
+    }
+
+    private sealed class StderrTextWriterSink : ILogEventSink
+    {
+        public void Emit(LogEvent logEvent)
+        {
+            Console.Error.WriteLine($"[{logEvent.Timestamp:O}] [{logEvent.Level}] {logEvent.RenderMessage()}");
+        }
+    }
+
+    private sealed class CompositeResultSink(IResultSink[] sinks) : IResultSink
+    {
+        public async ValueTask WriteBatchAsync(
+            RunId runId,
+            GlobalTaskId taskId,
+            IReadOnlyList<ResultEffect> results,
+            CancellationToken ct = default)
+        {
+            foreach (IResultSink sink in sinks)
+            {
+                await sink.WriteBatchAsync(runId, taskId, results, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private sealed class InMemoryClusterCoordinator : IClusterCoordinator
+    {
+        private readonly ConcurrentDictionary<string, WorkerState> _workers = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<int, PartitionOwnership> _partitions = new();
+
+        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default)
+        {
+            _workers[worker.WorkerId.Value] = WorkerState.Active;
+            return ValueTask.FromResult(WorkerState.Active);
+        }
+
+        public ValueTask<bool> HeartbeatAsync(WorkerIdentity worker, long telemetrySequence, CancellationToken ct = default) =>
+            ValueTask.FromResult(_workers.ContainsKey(worker.WorkerId.Value));
+
+        public ValueTask<PartitionOwnership?> AcquirePartitionAsync(PartitionId partitionId, WorkerIdentity candidateOwner, TimeSpan leaseDuration, CancellationToken ct = default)
+        {
+            PartitionOwnership updated = _partitions.AddOrUpdate(
+                partitionId.Value,
+                _ => new PartitionOwnership(partitionId, candidateOwner.WorkerId, new OwnerEpoch(1), DateTimeOffset.UtcNow + leaseDuration, RebalancePhase.Active),
+                (_, existing) => existing.LeaseExpiresAtUtc <= DateTimeOffset.UtcNow
+                    ? new PartitionOwnership(partitionId, candidateOwner.WorkerId, existing.OwnerEpoch.Next(), DateTimeOffset.UtcNow + leaseDuration, RebalancePhase.Active)
+                    : existing);
+
+            return ValueTask.FromResult<PartitionOwnership?>(updated.OwnerWorkerId == candidateOwner.WorkerId ? updated : null);
+        }
+
+        public ValueTask<PartitionOwnership?> RenewPartitionAsync(PartitionId partitionId, WorkerIdentity currentOwner, OwnerEpoch expectedEpoch, TimeSpan leaseExtension, CancellationToken ct = default)
+        {
+            if (_partitions.TryGetValue(partitionId.Value, out PartitionOwnership? existing) &&
+                existing.OwnerWorkerId == currentOwner.WorkerId &&
+                existing.OwnerEpoch == expectedEpoch)
+            {
+                PartitionOwnership renewed = existing with { LeaseExpiresAtUtc = DateTimeOffset.UtcNow + leaseExtension };
+                _partitions[partitionId.Value] = renewed;
+                return ValueTask.FromResult<PartitionOwnership?>(renewed);
+            }
+
+            return ValueTask.FromResult<PartitionOwnership?>(null);
+        }
+
+        public ValueTask<IReadOnlyList<PartitionOwnership>> GetPartitionsAsync(CancellationToken ct = default) =>
+            ValueTask.FromResult<IReadOnlyList<PartitionOwnership>>(_partitions.Values.OrderBy(static p => p.PartitionId.Value).ToArray());
+    }
+}

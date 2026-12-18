@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Maguire.Abstractions\Maguire.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Sdk\Maguire.Sdk.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Generators\Maguire.Generators.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\src\Maguire.Hosting\Maguire.Hosting.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Persistence.Sqlite\Maguire.Persistence.Sqlite.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Storage.Local\Maguire.Storage.Local.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FsCheck" />
+    <PackageReference Include="FsCheck.Xunit.v3" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Maguire.Abstractions\Maguire.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Sdk\Maguire.Sdk.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Generators\Maguire.Generators.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Runtime\Maguire.Runtime.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Transport.Http\Maguire.Transport.Http.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Assets\Maguire.Assets.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Parsing\Maguire.Parsing.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Delivery\Maguire.Delivery.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Persistence.Sqlite\Maguire.Persistence.Sqlite.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.Storage.Local\Maguire.Storage.Local.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Analyzer Include="..\..\src\Maguire.Generators\bin\$(Configuration)\net11.0\Maguire.Generators.dll" />
+  </ItemGroup>
+</Project>

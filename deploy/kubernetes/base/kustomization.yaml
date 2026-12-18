@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: maguire
+resources:
+  - namespace.yaml
+  - services.yaml
+  - api-deployment.yaml
+  - coordinator-deployment.yaml
+  - worker-deployment.yaml
+  - pdb.yaml

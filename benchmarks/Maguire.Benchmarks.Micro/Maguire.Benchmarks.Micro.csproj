@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Maguire.Abstractions\Maguire.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Sdk\Maguire.Sdk.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Runtime\Maguire.Runtime.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Frontier\Maguire.Frontier.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Scheduling\Maguire.Scheduling.csproj" />
+    <ProjectReference Include="..\..\src\Maguire.Parsing\Maguire.Parsing.csproj" />
+  </ItemGroup>
+</Project>

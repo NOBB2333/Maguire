@@ -110,6 +110,8 @@ benchmarks/results/*
 *.sqlite3
 *.sqlite-shm
 *.sqlite-wal
+# Un-ignore the adapter directory on case-insensitive filesystems (macOS APFS) where *.sqlite matches Maguire.Persistence.Sqlite.
+!**/Maguire.Persistence.Sqlite/
 *.log
 *.ndjson.gz
 *.spider

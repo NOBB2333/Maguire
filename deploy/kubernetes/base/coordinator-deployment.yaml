@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maguire-coordinator
+  namespace: maguire
+  labels:
+    app.kubernetes.io/name: maguire-coordinator
+    app.kubernetes.io/component: coordinator
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: maguire-coordinator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maguire-coordinator
+        app.kubernetes.io/component: coordinator
+    spec:
+      terminationGracePeriodSeconds: 45
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: maguire-coordinator
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: maguire-coordinator
+          image: ghcr.io/maguire-framework/maguire-host:1.0.0
+          args:
+            - serve
+            - --role
+            - coordinator
+            - --storage
+            - postgres
+            - --connection
+            - $(MAGUIRE_PG_CONNECTION)
+            - --packages-root
+            - /var/lib/maguire/packages
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          env:
+            - name: MAGUIRE_PG_CONNECTION
+              valueFrom:
+                secretKeyRef:
+                  name: maguire-runtime-secrets
+                  key: pg-connection-string
+          volumeMounts:
+            - name: packages
+              mountPath: /var/lib/maguire/packages
+      volumes:
+        - name: packages
+          emptyDir: {}

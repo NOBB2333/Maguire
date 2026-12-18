@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://maguire.dev/schemas/maguire.config.schema.json",
+  "title": "Maguire Host Runtime Configuration",
+  "type": "object",
+  "required": ["Maguire"],
+  "properties": {
+    "Maguire": {
+      "type": "object",
+      "required": ["Role", "Storage", "PackagesRoot"],
+      "properties": {
+        "Role": { "type": "string", "enum": ["All", "Api", "Coordinator", "Worker"] },
+        "Storage": { "type": "string", "enum": ["Sqlite", "Postgres"] },
+        "ConnectionString": { "type": "string", "minLength": 1 },
+        "PackagesRoot": { "type": "string", "minLength": 1 },
+        "HttpHost": { "type": "string" },
+        "HttpPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "GrpcPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "CoordinatorGrpcUrl": { "type": "string" },
+        "PartitionCount": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "WorkerConcurrency": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "DefaultWaitTimeoutMs": { "type": "integer", "minimum": 0, "maximum": 120000 },
+        "MaxWaitTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 300000 },
+        "MaxInlineResultBytes": { "type": "integer", "minimum": 1024, "maximum": 10485760 },
+        "AllowInsecureLoopbackWebhooks": { "type": "boolean" },
+        "Security": {
+          "type": "object",
+          "properties": {
+            "ApiKeysEnvVar": { "type": "string" }
+          }
+        },
+        "ObjectStorage": {
+          "type": "object",
+          "properties": {
+            "Provider": { "type": "string", "enum": ["Local", "S3"] },
+            "StoreId": { "type": "string" },
+            "S3ProviderKind": { "type": "string", "enum": ["AwsS3", "SeaweedFs", "MeansSingleNamespace", "MinIoLegacyComparison"] },
+            "EndpointUrl": { "type": "string" },
+            "Region": { "type": "string" },
+            "AccessKeyEnvVar": { "type": "string" },
+            "SecretKeyEnvVar": { "type": "string" },
+            "ForcePathStyle": { "type": "boolean" },
+            "OwnerApprovalGranted": { "type": "boolean" }
+          }
+        },
+        "Redis": {
+          "type": "object",
+          "properties": {
+            "Enabled": { "type": "boolean" },
+            "ConnectionString": { "type": "string" },
+            "KeyPrefix": { "type": "string" }
+          }
+        },
+        "Messaging": {
+          "type": "object",
+          "properties": {
+            "RabbitMq": {
+              "type": "object",
+              "properties": {
+                "Enabled": { "type": "boolean" },
+                "Host": { "type": "string" },
+                "Port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "VirtualHost": { "type": "string" },
+                "UserNameEnvVar": { "type": "string" },
+                "PasswordEnvVar": { "type": "string" },
+                "DefaultExchange": { "type": "string" }
+              }
+            },
+            "Kafka": {
+              "type": "object",
+              "properties": {
+                "Enabled": { "type": "boolean" },
+                "BootstrapServers": { "type": "string" },
+                "ClientId": { "type": "string" }
+              }
+            }
+          }
+        },
+        "Observability": {
+          "type": "object",
+          "properties": {
+            "LogProvider": { "type": "string", "const": "Serilog" },
+            "MinimumLevel": { "type": "string", "enum": ["Verbose", "Debug", "Information", "Warning", "Error", "Fatal"] },
+            "BoundedQueueCapacity": { "type": "integer", "minimum": 64 },
+            "MaxEventBytes": { "type": "integer", "minimum": 256 },
+            "MaxBufferedBytes": { "type": "integer", "minimum": 65536 },
+            "FlushTimeoutMs": { "type": "integer", "minimum": 100 },
+            "OtlpEndpointEnvVar": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

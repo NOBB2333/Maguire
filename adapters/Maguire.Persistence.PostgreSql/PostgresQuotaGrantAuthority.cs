@@ -1,0 +1,1307 @@
+using System.Globalization;
+using System.Text.Json;
+using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Observability;
+using Maguire.Abstractions.Ports;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace Maguire.Persistence.PostgreSql;
+
+/// <summary>
+/// Options configuring <see cref="PostgresQuotaGrantAuthority"/>.
+/// </summary>
+public sealed class PostgresQuotaGrantAuthorityOptions
+{
+    /// <summary>
+    /// Gets or sets the <see cref="System.TimeProvider"/> used for grant TTLs and rate-bucket refills.
+    /// </summary>
+    public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+
+    /// <summary>
+    /// Gets or sets whether PostgreSQL <c>LISTEN/NOTIFY</c> policy-update notifications are enabled
+    /// when subscribers attach to <see cref="IQuotaPolicyChangeNotifier.PolicyUpdated"/>.
+    /// </summary>
+    public bool EnablePolicyNotifications { get; init; } = true;
+}
+
+/// <summary>
+/// Authoritative PostgreSQL 16 implementation of <see cref="IQuotaGrantAuthority"/>
+/// (<c>TECHNICAL-SPEC.md</c> §12.3.4, <c>08-CONCURRENCY-OPTIONS.md</c> §4.1, <c>A01</c>, <c>A05</c>, <c>A08</c>).
+/// Locks all applicable scope rows in deterministic <c>(scope_kind, scope_id)</c> order with <c>FOR UPDATE</c>
+/// inside a single transaction, separates active vs frozen-in-flight concurrency, and enforces worker incarnation fencing.
+/// </summary>
+public sealed class PostgresQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPolicyChangeNotifier, IAsyncDisposable
+{
+    private const string NotifyChannel = "maguire_quota_policy";
+
+    private readonly NpgsqlDataSource _dataSource;
+    private readonly bool _ownsDataSource;
+    private readonly PostgresQuotaGrantAuthorityOptions _options;
+    private readonly Lock _listenerLock = new();
+    private CancellationTokenSource? _listenerCts;
+    private Task? _listenerTask;
+    private Action<ResourceScopeKey, PolicyRevision>? _policyUpdated;
+    private int _disposed;
+
+    /// <summary>
+    /// Initializes a new <see cref="PostgresQuotaGrantAuthority"/> creating an owned <see cref="NpgsqlDataSource"/>.
+    /// </summary>
+    public PostgresQuotaGrantAuthority(string connectionString, PostgresQuotaGrantAuthorityOptions? options = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        _dataSource = NpgsqlDataSource.Create(connectionString);
+        _ownsDataSource = true;
+        _options = options ?? new PostgresQuotaGrantAuthorityOptions();
+    }
+
+    /// <summary>
+    /// Initializes a new <see cref="PostgresQuotaGrantAuthority"/> wrapping an existing <see cref="NpgsqlDataSource"/>.
+    /// </summary>
+    public PostgresQuotaGrantAuthority(NpgsqlDataSource dataSource, PostgresQuotaGrantAuthorityOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(dataSource);
+        _dataSource = dataSource;
+        _ownsDataSource = false;
+        _options = options ?? new PostgresQuotaGrantAuthorityOptions();
+    }
+
+    /// <inheritdoc />
+    public event Action<ResourceScopeKey, PolicyRevision>? PolicyUpdated
+    {
+        add
+        {
+            _policyUpdated += value;
+            EnsurePolicyListenerStarted();
+        }
+        remove
+        {
+            _policyUpdated -= value;
+        }
+    }
+
+    /// <summary>
+    /// Applies idempotent multi-schema DDL migrations to the target PostgreSQL database.
+    /// </summary>
+    public ValueTask InitializeAsync(CancellationToken ct = default) =>
+        PostgresDatabaseMigrator.MigrateAsync(_dataSource, ct);
+
+    /// <inheritdoc />
+    public async ValueTask<ResourcePolicySnapshot> UpsertPolicyAsync(
+        ResourceQuotaPolicy policy,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ValidatePolicy(policy);
+
+        DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        int existingActive = 0;
+        int existingFrozen = 0;
+        await using (NpgsqlCommand selectCmd = new("""
+            SELECT policy_revision, active_concurrency, frozen_concurrency
+            FROM cluster.resource_policy
+            WHERE scope_kind = @kind AND scope_id = @id
+            FOR UPDATE;
+            """, conn, tx))
+        {
+            selectCmd.Parameters.AddWithValue("@kind", (int)policy.Scope.Kind);
+            selectCmd.Parameters.AddWithValue("@id", policy.Scope.ScopeId);
+
+            await using NpgsqlDataReader reader = await selectCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                long currentRevision = reader.GetInt64(0);
+                if (policy.Revision.Value < currentRevision)
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot apply stale policy revision {policy.Revision} < {currentRevision} for scope {policy.Scope}.");
+                }
+
+                existingActive = reader.GetInt32(1);
+                existingFrozen = reader.GetInt32(2);
+            }
+        }
+
+        int totalOccupied = existingActive + existingFrozen;
+        PolicyEnforcementState effectiveState = totalOccupied > policy.MaxConcurrency
+            ? PolicyEnforcementState.Draining
+            : (policy.State == PolicyEnforcementState.Draining
+                ? PolicyEnforcementState.Satisfied
+                : policy.State);
+
+        await using (NpgsqlCommand upsertCmd = new("""
+            INSERT INTO cluster.resource_policy (
+                scope_kind, scope_id, policy_revision, max_concurrency, max_rps, max_buffered_bytes,
+                enforcement_state, active_concurrency, frozen_concurrency, updated_at)
+            VALUES (
+                @kind, @id, @revision, @max_concurrency, @max_rps, @max_buffered_bytes,
+                @state, 0, 0, @now)
+            ON CONFLICT (scope_kind, scope_id) DO UPDATE
+                SET policy_revision = EXCLUDED.policy_revision,
+                    max_concurrency = EXCLUDED.max_concurrency,
+                    max_rps = EXCLUDED.max_rps,
+                    max_buffered_bytes = EXCLUDED.max_buffered_bytes,
+                    enforcement_state = EXCLUDED.enforcement_state,
+                    updated_at = EXCLUDED.updated_at;
+            """, conn, tx))
+        {
+            upsertCmd.Parameters.AddWithValue("@kind", (int)policy.Scope.Kind);
+            upsertCmd.Parameters.AddWithValue("@id", policy.Scope.ScopeId);
+            upsertCmd.Parameters.AddWithValue("@revision", policy.Revision.Value);
+            upsertCmd.Parameters.AddWithValue("@max_concurrency", policy.MaxConcurrency);
+            upsertCmd.Parameters.Add(new NpgsqlParameter("@max_rps", NpgsqlDbType.Double)
+            {
+                Value = policy.MaxRequestsPerSecond.HasValue ? policy.MaxRequestsPerSecond.Value : DBNull.Value,
+            });
+            upsertCmd.Parameters.Add(new NpgsqlParameter("@max_buffered_bytes", NpgsqlDbType.Bigint)
+            {
+                Value = policy.MaxBufferedBytes.HasValue ? policy.MaxBufferedBytes.Value : DBNull.Value,
+            });
+            upsertCmd.Parameters.AddWithValue("@state", (int)effectiveState);
+            upsertCmd.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+            await upsertCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (policy.MaxRequestsPerSecond is double newRps)
+        {
+            double newCapacity = Math.Max(1.0, newRps);
+            bool hasBucket = false;
+            double oldTokens = 0;
+            DateTimeOffset lastRefill = now;
+            double oldCapacity = 0;
+            double oldRps = 0;
+
+            await using (NpgsqlCommand bucketSelect = new("""
+                SELECT available_tokens, last_refill_at, capacity, refill_per_sec
+                FROM cluster.rate_bucket
+                WHERE scope_kind = @kind AND scope_id = @id
+                FOR UPDATE;
+                """, conn, tx))
+            {
+                bucketSelect.Parameters.AddWithValue("@kind", (int)policy.Scope.Kind);
+                bucketSelect.Parameters.AddWithValue("@id", policy.Scope.ScopeId);
+                await using NpgsqlDataReader reader = await bucketSelect.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    hasBucket = true;
+                    oldTokens = reader.GetDouble(0);
+                    lastRefill = reader.GetFieldValue<DateTimeOffset>(1).ToUniversalTime();
+                    oldCapacity = reader.GetDouble(2);
+                    oldRps = reader.GetDouble(3);
+                }
+            }
+
+            if (hasBucket)
+            {
+                // Preserve depleted bucket state without resetting to full capacity on rate updates.
+                double elapsedSec = Math.Max(0.0, (now - lastRefill).TotalSeconds);
+                double refilled = Math.Min(oldCapacity, oldTokens + (elapsedSec * oldRps));
+                double clampedTokens = Math.Min(newCapacity, refilled);
+
+                await using NpgsqlCommand updateBucket = new("""
+                    UPDATE cluster.rate_bucket
+                    SET available_tokens = @tokens,
+                        last_refill_at = @now,
+                        capacity = @capacity,
+                        refill_per_sec = @rps
+                    WHERE scope_kind = @kind AND scope_id = @id;
+                    """, conn, tx);
+                updateBucket.Parameters.AddWithValue("@kind", (int)policy.Scope.Kind);
+                updateBucket.Parameters.AddWithValue("@id", policy.Scope.ScopeId);
+                updateBucket.Parameters.AddWithValue("@tokens", clampedTokens);
+                updateBucket.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+                updateBucket.Parameters.AddWithValue("@capacity", newCapacity);
+                updateBucket.Parameters.AddWithValue("@rps", newRps);
+                await updateBucket.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await using NpgsqlCommand insertBucket = new("""
+                    INSERT INTO cluster.rate_bucket (scope_kind, scope_id, available_tokens, last_refill_at, capacity, refill_per_sec)
+                    VALUES (@kind, @id, @tokens, @now, @capacity, @rps);
+                    """, conn, tx);
+                insertBucket.Parameters.AddWithValue("@kind", (int)policy.Scope.Kind);
+                insertBucket.Parameters.AddWithValue("@id", policy.Scope.ScopeId);
+                insertBucket.Parameters.AddWithValue("@tokens", newCapacity);
+                insertBucket.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+                insertBucket.Parameters.AddWithValue("@capacity", newCapacity);
+                insertBucket.Parameters.AddWithValue("@rps", newRps);
+                await insertBucket.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            await using NpgsqlCommand deleteBucket = new("""
+                DELETE FROM cluster.rate_bucket
+                WHERE scope_kind = @kind AND scope_id = @id;
+                """, conn, tx);
+            deleteBucket.Parameters.AddWithValue("@kind", (int)policy.Scope.Kind);
+            deleteBucket.Parameters.AddWithValue("@id", policy.Scope.ScopeId);
+            await deleteBucket.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await using (NpgsqlCommand notifyCmd = new("SELECT pg_notify(@channel, @payload);", conn, tx))
+        {
+            notifyCmd.Parameters.AddWithValue("@channel", NotifyChannel);
+            notifyCmd.Parameters.AddWithValue("@payload", $"{(int)policy.Scope.Kind}|{policy.Revision.Value}|{policy.Scope.ScopeId}");
+            await notifyCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        _policyUpdated?.Invoke(policy.Scope, policy.Revision);
+
+        ResourceQuotaPolicy effectivePolicy = policy with { State = effectiveState };
+        int available = Math.Max(0, policy.MaxConcurrency - totalOccupied);
+        ResourceWaitReason waitReason = available == 0 ? MapLimitWaitReason(policy.Scope.Kind) : ResourceWaitReason.None;
+        return new ResourcePolicySnapshot(effectivePolicy, totalOccupied, available, 0, waitReason);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<ResourcePolicySnapshot?> GetPolicySnapshotAsync(
+        ResourceScopeKey scope,
+        CancellationToken ct = default)
+    {
+        QuotaScopeOccupancy? occupancy = await GetScopeOccupancyAsync(scope, ct).ConfigureAwait(false);
+        if (occupancy is null)
+        {
+            return null;
+        }
+
+        ResourceQuotaPolicy policy = new(
+            occupancy.Scope,
+            occupancy.PolicyRevision,
+            occupancy.MaxConcurrency,
+            occupancy.MaxRequestsPerSecond,
+            occupancy.MaxBufferedBytes,
+            occupancy.EnforcementState);
+
+        int occupied = occupancy.ActiveConcurrency + occupancy.FrozenConcurrency;
+        ResourceWaitReason waitReason = occupancy.AvailableConcurrency == 0
+            ? MapLimitWaitReason(scope.Kind)
+            : ResourceWaitReason.None;
+
+        return new ResourcePolicySnapshot(policy, occupied, occupancy.AvailableConcurrency, 0, waitReason);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<QuotaScopeOccupancy?> GetScopeOccupancyAsync(
+        ResourceScopeKey scope,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT p.policy_revision, p.max_concurrency, p.max_rps, p.max_buffered_bytes,
+                   p.enforcement_state, p.active_concurrency, p.frozen_concurrency,
+                   b.available_tokens, b.last_refill_at, b.capacity, b.refill_per_sec
+            FROM cluster.resource_policy p
+            LEFT JOIN cluster.rate_bucket b
+                ON b.scope_kind = p.scope_kind AND b.scope_id = p.scope_id
+            WHERE p.scope_kind = @kind AND p.scope_id = @id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@kind", (int)scope.Kind);
+        cmd.Parameters.AddWithValue("@id", scope.ScopeId);
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        PolicyRevision revision = new(reader.GetInt64(0));
+        int maxConcurrency = reader.GetInt32(1);
+        double? maxRps = reader.IsDBNull(2) ? null : reader.GetDouble(2);
+        long? maxBufferedBytes = reader.IsDBNull(3) ? null : reader.GetInt64(3);
+        PolicyEnforcementState state = (PolicyEnforcementState)reader.GetInt32(4);
+        int active = reader.GetInt32(5);
+        int frozen = reader.GetInt32(6);
+
+        double? availableTokens = null;
+        if (!reader.IsDBNull(7))
+        {
+            double stored = reader.GetDouble(7);
+            DateTimeOffset lastRefill = reader.GetFieldValue<DateTimeOffset>(8).ToUniversalTime();
+            double capacity = reader.GetDouble(9);
+            double refill = reader.GetDouble(10);
+            double elapsedSec = Math.Max(0.0, (now - lastRefill).TotalSeconds);
+            availableTokens = Math.Min(capacity, stored + (elapsedSec * refill));
+        }
+
+        int availableConcurrency = Math.Max(0, maxConcurrency - (active + frozen));
+        return new QuotaScopeOccupancy(
+            scope,
+            revision,
+            maxConcurrency,
+            maxRps,
+            maxBufferedBytes,
+            state,
+            active,
+            frozen,
+            availableConcurrency,
+            availableTokens);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<QuotaGrantReceipt> TryAcquireGrantAsync(
+        QuotaGrantRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(request.RequestedCount);
+
+        List<ResourceScopeKey> canonicalScopes = CanonicalizeScopes(request.Scopes);
+        DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+        TimeSpan ttl = request.GrantTtl ?? TimeSpan.FromSeconds(30);
+        if (ttl <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request), "GrantTtl must be positive.");
+        }
+
+        DateTimeOffset expiresAt = now.Add(ttl);
+        string grantId = string.IsNullOrWhiteSpace(request.GrantId)
+            ? $"grant-{Guid.NewGuid():N}"
+            : request.GrantId.Trim();
+
+        int[] kinds = canonicalScopes.Select(static s => (int)s.Kind).ToArray();
+        string[] ids = canonicalScopes.Select(static s => s.ScopeId).ToArray();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        // 1. Reject grants from any fenced worker incarnation.
+        await using (NpgsqlCommand fenceCmd = new("""
+            SELECT max_fenced_incarnation
+            FROM cluster.fenced_worker
+            WHERE worker_id = @worker_id
+            FOR SHARE;
+            """, conn, tx))
+        {
+            fenceCmd.Parameters.AddWithValue("@worker_id", request.Worker.WorkerId.Value);
+            object? scalar = await fenceCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (scalar is long maxFenced && request.Worker.Incarnation <= maxFenced)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return new QuotaGrantReceipt(
+                    grantId,
+                    0,
+                    PolicyRevision.Zero,
+                    ResourceWaitReason.GrantUnavailable,
+                    expiresAt,
+                    QuotaGrantState.ReclaimedAfterFence);
+            }
+        }
+
+        // 2. Lock all matching policy rows in canonical (scope_kind, scope_id) order.
+        List<LockedPolicyRow> lockedPolicies = [];
+        if (canonicalScopes.Count > 0)
+        {
+            await using NpgsqlCommand policyCmd = new("""
+                SELECT p.scope_kind, p.scope_id, p.policy_revision, p.max_concurrency,
+                       p.active_concurrency, p.frozen_concurrency
+                FROM cluster.resource_policy p
+                INNER JOIN UNNEST(@kinds, @ids) AS req(k, i)
+                    ON p.scope_kind = req.k AND p.scope_id = req.i
+                ORDER BY p.scope_kind, p.scope_id
+                FOR UPDATE OF p;
+                """, conn, tx);
+            policyCmd.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+            policyCmd.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
+
+            await using NpgsqlDataReader reader = await policyCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                lockedPolicies.Add(new LockedPolicyRow(
+                    new ResourceScopeKey((ResourceScopeKind)reader.GetInt32(0), reader.GetString(1)),
+                    new PolicyRevision(reader.GetInt64(2)),
+                    reader.GetInt32(3),
+                    reader.GetInt32(4),
+                    reader.GetInt32(5)));
+            }
+        }
+
+        int grantedCount = request.RequestedCount;
+        long minRevision = long.MaxValue;
+        Dictionary<ResourceScopeKey, PolicyRevision> scopeRevisions = new(lockedPolicies.Count);
+
+        foreach (LockedPolicyRow row in lockedPolicies)
+        {
+            if (row.Revision.Value < minRevision)
+            {
+                minRevision = row.Revision.Value;
+            }
+
+            scopeRevisions[row.Scope] = row.Revision;
+            int occupied = row.ActiveConcurrency + row.FrozenConcurrency;
+            int available = row.MaxConcurrency - occupied;
+            if (row.MaxConcurrency == 0 || available <= 0)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return new QuotaGrantReceipt(
+                    grantId,
+                    0,
+                    new PolicyRevision(minRevision == long.MaxValue ? 0 : minRevision),
+                    MapLimitWaitReason(row.Scope.Kind),
+                    expiresAt,
+                    QuotaGrantState.Active,
+                    TimeSpan.FromMilliseconds(20),
+                    scopeRevisions);
+            }
+
+            grantedCount = Math.Min(grantedCount, available);
+        }
+
+        PolicyRevision effectiveMinRevision = minRevision == long.MaxValue
+            ? PolicyRevision.Zero
+            : new PolicyRevision(minRevision);
+
+        // 3. Lock all matching rate buckets in the same canonical order if rate tokens are consumed.
+        List<LockedRateBucket> lockedBuckets = [];
+        if (request.ConsumeRateTokens && canonicalScopes.Count > 0)
+        {
+            await using NpgsqlCommand rateCmd = new("""
+                SELECT b.scope_kind, b.scope_id, b.available_tokens, b.last_refill_at, b.capacity, b.refill_per_sec
+                FROM cluster.rate_bucket b
+                INNER JOIN UNNEST(@kinds, @ids) AS req(k, i)
+                    ON b.scope_kind = req.k AND b.scope_id = req.i
+                ORDER BY b.scope_kind, b.scope_id
+                FOR UPDATE OF b;
+                """, conn, tx);
+            rateCmd.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+            rateCmd.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
+
+            await using NpgsqlDataReader reader = await rateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                double stored = reader.GetDouble(2);
+                DateTimeOffset lastRefill = reader.GetFieldValue<DateTimeOffset>(3).ToUniversalTime();
+                double capacity = reader.GetDouble(4);
+                double refill = reader.GetDouble(5);
+                double elapsedSec = Math.Max(0.0, (now - lastRefill).TotalSeconds);
+                double refilled = Math.Min(capacity, stored + (elapsedSec * refill));
+                int wholeTokens = (int)Math.Floor(refilled + 1e-9);
+
+                lockedBuckets.Add(new LockedRateBucket(
+                    (ResourceScopeKind)reader.GetInt32(0),
+                    reader.GetString(1),
+                    refilled,
+                    wholeTokens,
+                    refill));
+            }
+
+            foreach (LockedRateBucket bucket in lockedBuckets)
+            {
+                if (bucket.WholeTokens <= 0)
+                {
+                    TimeSpan retryDelay = bucket.RefillPerSec > 0
+                        ? TimeSpan.FromSeconds(Math.Max(0.005, (1.0 - bucket.RefilledTokens) / bucket.RefillPerSec))
+                        : TimeSpan.FromMilliseconds(50);
+
+                    await tx.RollbackAsync(ct).ConfigureAwait(false);
+                    return new QuotaGrantReceipt(
+                        grantId,
+                        0,
+                        effectiveMinRevision,
+                        ResourceWaitReason.RateLimit,
+                        expiresAt,
+                        QuotaGrantState.Active,
+                        retryDelay,
+                        scopeRevisions);
+                }
+
+                grantedCount = Math.Min(grantedCount, bucket.WholeTokens);
+            }
+        }
+
+        // 4. Atomically deduct concurrency and rate tokens across all locked scopes.
+        if (lockedPolicies.Count > 0)
+        {
+            int[] policyKinds = lockedPolicies.Select(static p => (int)p.Scope.Kind).ToArray();
+            string[] policyIds = lockedPolicies.Select(static p => p.Scope.ScopeId).ToArray();
+
+            await using NpgsqlCommand updatePolicies = new("""
+                UPDATE cluster.resource_policy p
+                SET active_concurrency = p.active_concurrency + @granted,
+                    updated_at = @now
+                FROM UNNEST(@kinds, @ids) AS req(k, i)
+                WHERE p.scope_kind = req.k AND p.scope_id = req.i;
+                """, conn, tx);
+            updatePolicies.Parameters.AddWithValue("@granted", grantedCount);
+            updatePolicies.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+            updatePolicies.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = policyKinds });
+            updatePolicies.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = policyIds });
+            await updatePolicies.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (lockedBuckets.Count > 0)
+        {
+            int[] bucketKinds = lockedBuckets.Select(static b => (int)b.Kind).ToArray();
+            string[] bucketIds = lockedBuckets.Select(static b => b.ScopeId).ToArray();
+            double[] remainingTokens = lockedBuckets.Select(b => Math.Max(0.0, b.RefilledTokens - grantedCount)).ToArray();
+
+            await using NpgsqlCommand updateRates = new("""
+                UPDATE cluster.rate_bucket b
+                SET available_tokens = req.tokens,
+                    last_refill_at = @now
+                FROM UNNEST(@kinds, @ids, @tokens) AS req(k, i, tokens)
+                WHERE b.scope_kind = req.k AND b.scope_id = req.i;
+                """, conn, tx);
+            updateRates.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+            updateRates.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = bucketKinds });
+            updateRates.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = bucketIds });
+            updateRates.Parameters.Add(new NpgsqlParameter("@tokens", NpgsqlDbType.Array | NpgsqlDbType.Double) { Value = remainingTokens });
+            await updateRates.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        List<ResourceScopeKey> policyScopes = lockedPolicies.Select(static p => p.Scope).ToList();
+        string scopeKeysJson = SerializeScopes(policyScopes);
+        string scopeVectorRef = policyScopes.Count == 0
+            ? "unconstrained"
+            : string.Join('|', policyScopes.Select(static s => $"{(int)s.Kind}:{s.ScopeId}"));
+
+        await using (NpgsqlCommand insertGrant = new("""
+            INSERT INTO cluster.quota_grant (
+                grant_id, resource_kind, scope_vector_ref, window_id, worker_id, worker_incarnation,
+                policy_revision, quota_epoch, granted, consumed_or_returned, expires_at,
+                safe_reclaim_state, returned_unused, completed, scope_keys_json)
+            VALUES (
+                @grant_id, 'http', @scope_ref, 'default', @worker_id, @incarnation,
+                @policy_rev, @policy_rev, @granted, 0, @expires_at,
+                0, 0, 0, @scope_keys_json);
+            """, conn, tx))
+        {
+            insertGrant.Parameters.AddWithValue("@grant_id", grantId);
+            insertGrant.Parameters.AddWithValue("@scope_ref", scopeVectorRef);
+            insertGrant.Parameters.AddWithValue("@worker_id", request.Worker.WorkerId.Value);
+            insertGrant.Parameters.AddWithValue("@incarnation", request.Worker.Incarnation);
+            insertGrant.Parameters.AddWithValue("@policy_rev", effectiveMinRevision.Value);
+            insertGrant.Parameters.AddWithValue("@granted", (long)grantedCount);
+            insertGrant.Parameters.Add(new NpgsqlParameter("@expires_at", NpgsqlDbType.TimestampTz) { Value = expiresAt });
+            insertGrant.Parameters.AddWithValue("@scope_keys_json", scopeKeysJson);
+            await insertGrant.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        return new QuotaGrantReceipt(
+            grantId,
+            grantedCount,
+            effectiveMinRevision,
+            ResourceWaitReason.None,
+            expiresAt,
+            QuotaGrantState.Active,
+            null,
+            scopeRevisions);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask ReturnCreditsAsync(
+        string grantId,
+        WorkerIdentity worker,
+        int completedCount,
+        int unusedReturnedCount,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(grantId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(completedCount);
+        ArgumentOutOfRangeException.ThrowIfNegative(unusedReturnedCount);
+
+        DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        await using (NpgsqlCommand fenceCmd = new("""
+            SELECT max_fenced_incarnation
+            FROM cluster.fenced_worker
+            WHERE worker_id = @worker_id
+            FOR SHARE;
+            """, conn, tx))
+        {
+            fenceCmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+            object? scalar = await fenceCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (scalar is long maxFenced && worker.Incarnation <= maxFenced)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        string? dbWorkerId = null;
+        long dbIncarnation = 0;
+        long granted = 0;
+        long oldCompleted = 0;
+        long oldUnused = 0;
+        int oldState = 0;
+        string scopeKeysJson = "[]";
+
+        await using (NpgsqlCommand selectGrant = new("""
+            SELECT worker_id, worker_incarnation, granted, completed, returned_unused, safe_reclaim_state, scope_keys_json
+            FROM cluster.quota_grant
+            WHERE grant_id = @grant_id
+            FOR UPDATE;
+            """, conn, tx))
+        {
+            selectGrant.Parameters.AddWithValue("@grant_id", grantId.Trim());
+            await using NpgsqlDataReader reader = await selectGrant.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                await reader.CloseAsync().ConfigureAwait(false);
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return;
+            }
+
+            dbWorkerId = reader.GetString(0);
+            dbIncarnation = reader.GetInt64(1);
+            granted = reader.GetInt64(2);
+            oldCompleted = reader.GetInt64(3);
+            oldUnused = reader.GetInt64(4);
+            oldState = reader.GetInt32(5);
+            scopeKeysJson = reader.GetString(6);
+        }
+
+        if (!string.Equals(dbWorkerId, worker.WorkerId.Value, StringComparison.Ordinal) ||
+            dbIncarnation != worker.Incarnation ||
+            oldState is (int)QuotaGrantState.ReclaimedAfterFence or (int)QuotaGrantState.Completed)
+        {
+            await tx.RollbackAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        long oldSettled = oldCompleted + oldUnused;
+        long newCompleted = Math.Max(oldCompleted, completedCount);
+        long newUnused = Math.Max(oldUnused, unusedReturnedCount);
+
+        if (newCompleted + newUnused > granted)
+        {
+            newUnused = Math.Max(oldUnused, Math.Min(newUnused, granted - newCompleted));
+            newCompleted = Math.Min(newCompleted, granted - newUnused);
+        }
+
+        long newSettled = newCompleted + newUnused;
+        int delta = (int)(newSettled - oldSettled);
+        int newState = newSettled >= granted ? (int)QuotaGrantState.Completed : oldState;
+
+        if (delta == 0 && newState == oldState)
+        {
+            await tx.RollbackAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (delta > 0)
+        {
+            List<ResourceScopeKey> scopes = DeserializeScopes(scopeKeysJson);
+            if (scopes.Count > 0)
+            {
+                int[] kinds = scopes.Select(static s => (int)s.Kind).ToArray();
+                string[] ids = scopes.Select(static s => s.ScopeId).ToArray();
+
+                // Lock scopes in canonical order before adjusting occupancy & Draining->Satisfied state.
+                await using NpgsqlCommand lockPolicies = new("""
+                    SELECT scope_kind, scope_id
+                    FROM cluster.resource_policy
+                    INNER JOIN UNNEST(@kinds, @ids) AS req(k, i)
+                        ON scope_kind = req.k AND scope_id = req.i
+                    ORDER BY scope_kind, scope_id
+                    FOR UPDATE;
+                    """, conn, tx);
+                lockPolicies.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+                lockPolicies.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
+                await using (NpgsqlDataReader r = await lockPolicies.ExecuteReaderAsync(ct).ConfigureAwait(false))
+                {
+                    while (await r.ReadAsync(ct).ConfigureAwait(false))
+                    {
+                    }
+                }
+
+                bool wasFrozen = oldState == (int)QuotaGrantState.FrozenInFlight;
+                string updateSql = wasFrozen
+                    ? """
+                      UPDATE cluster.resource_policy p
+                      SET frozen_concurrency = GREATEST(0, p.frozen_concurrency - @delta),
+                          enforcement_state = CASE
+                              WHEN p.enforcement_state = 1 AND (p.active_concurrency + GREATEST(0, p.frozen_concurrency - @delta)) <= p.max_concurrency THEN 2
+                              ELSE p.enforcement_state
+                          END,
+                          updated_at = @now
+                      FROM UNNEST(@kinds, @ids) AS req(k, i)
+                      WHERE p.scope_kind = req.k AND p.scope_id = req.i;
+                      """
+                    : """
+                      UPDATE cluster.resource_policy p
+                      SET active_concurrency = GREATEST(0, p.active_concurrency - @delta),
+                          enforcement_state = CASE
+                              WHEN p.enforcement_state = 1 AND (GREATEST(0, p.active_concurrency - @delta) + p.frozen_concurrency) <= p.max_concurrency THEN 2
+                              ELSE p.enforcement_state
+                          END,
+                          updated_at = @now
+                      FROM UNNEST(@kinds, @ids) AS req(k, i)
+                      WHERE p.scope_kind = req.k AND p.scope_id = req.i;
+                      """;
+
+                await using NpgsqlCommand updatePolicies = new(updateSql, conn, tx);
+                updatePolicies.Parameters.AddWithValue("@delta", delta);
+                updatePolicies.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+                updatePolicies.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+                updatePolicies.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
+                await updatePolicies.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        await using (NpgsqlCommand updateGrant = new("""
+            UPDATE cluster.quota_grant
+            SET completed = @completed,
+                returned_unused = @returned_unused,
+                consumed_or_returned = @total_settled,
+                safe_reclaim_state = @new_state
+            WHERE grant_id = @grant_id;
+            """, conn, tx))
+        {
+            updateGrant.Parameters.AddWithValue("@grant_id", grantId.Trim());
+            updateGrant.Parameters.AddWithValue("@completed", newCompleted);
+            updateGrant.Parameters.AddWithValue("@returned_unused", newUnused);
+            updateGrant.Parameters.AddWithValue("@total_settled", newSettled);
+            updateGrant.Parameters.AddWithValue("@new_state", newState);
+            await updateGrant.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<int> SweepExpiredGrantsAsync(DateTimeOffset utcNow, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        DateTimeOffset utc = utcNow.ToUniversalTime();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        List<(string GrantId, int Unreturned, List<ResourceScopeKey> Scopes)> expired = [];
+        await using (NpgsqlCommand selectCmd = new("""
+            SELECT grant_id, granted, completed, returned_unused, scope_keys_json
+            FROM cluster.quota_grant
+            WHERE safe_reclaim_state = 0 AND expires_at <= @utc_now
+            ORDER BY grant_id
+            FOR UPDATE;
+            """, conn, tx))
+        {
+            selectCmd.Parameters.Add(new NpgsqlParameter("@utc_now", NpgsqlDbType.TimestampTz) { Value = utc });
+            await using NpgsqlDataReader reader = await selectCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string grantId = reader.GetString(0);
+                long granted = reader.GetInt64(1);
+                long completed = reader.GetInt64(2);
+                long unused = reader.GetInt64(3);
+                int unreturned = (int)Math.Max(0, granted - (completed + unused));
+                List<ResourceScopeKey> scopes = DeserializeScopes(reader.GetString(4));
+                expired.Add((grantId, unreturned, scopes));
+            }
+        }
+
+        if (expired.Count == 0)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return 0;
+        }
+
+        int frozenGrantCount = 0;
+        Dictionary<ResourceScopeKey, int> freezeByScope = new();
+        List<string> completedIds = [];
+        List<string> frozenIds = [];
+
+        foreach ((string grantId, int unreturned, List<ResourceScopeKey> scopes) in expired)
+        {
+            if (unreturned <= 0)
+            {
+                completedIds.Add(grantId);
+                continue;
+            }
+
+            frozenIds.Add(grantId);
+            frozenGrantCount++;
+            foreach (ResourceScopeKey scope in scopes)
+            {
+                freezeByScope[scope] = freezeByScope.TryGetValue(scope, out int acc) ? acc + unreturned : unreturned;
+            }
+        }
+
+        if (completedIds.Count > 0)
+        {
+            await using NpgsqlCommand completeCmd = new("""
+                UPDATE cluster.quota_grant
+                SET safe_reclaim_state = 1
+                WHERE grant_id = ANY(@ids);
+                """, conn, tx);
+            completeCmd.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = completedIds.ToArray() });
+            await completeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (frozenIds.Count > 0)
+        {
+            await using NpgsqlCommand freezeCmd = new("""
+                UPDATE cluster.quota_grant
+                SET safe_reclaim_state = 2
+                WHERE grant_id = ANY(@ids);
+                """, conn, tx);
+            freezeCmd.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = frozenIds.ToArray() });
+            await freezeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (freezeByScope.Count > 0)
+        {
+            List<KeyValuePair<ResourceScopeKey, int>> ordered = freezeByScope
+                .OrderBy(static kv => kv.Key.Kind)
+                .ThenBy(static kv => kv.Key.ScopeId, StringComparer.Ordinal)
+                .ToList();
+
+            int[] kinds = ordered.Select(static kv => (int)kv.Key.Kind).ToArray();
+            string[] ids = ordered.Select(static kv => kv.Key.ScopeId).ToArray();
+            int[] deltas = ordered.Select(static kv => kv.Value).ToArray();
+
+            await using NpgsqlCommand lockPolicies = new("""
+                SELECT scope_kind, scope_id
+                FROM cluster.resource_policy
+                INNER JOIN UNNEST(@kinds, @ids) AS req(k, i)
+                    ON scope_kind = req.k AND scope_id = req.i
+                ORDER BY scope_kind, scope_id
+                FOR UPDATE;
+                """, conn, tx);
+            lockPolicies.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+            lockPolicies.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
+            await using (NpgsqlDataReader r = await lockPolicies.ExecuteReaderAsync(ct).ConfigureAwait(false))
+            {
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                {
+                }
+            }
+
+            // Move active -> frozen concurrency so total occupied remains unchanged (A01 invariant).
+            await using NpgsqlCommand moveCmd = new("""
+                UPDATE cluster.resource_policy p
+                SET active_concurrency = GREATEST(0, p.active_concurrency - req.delta),
+                    frozen_concurrency = p.frozen_concurrency + req.delta,
+                    updated_at = @now
+                FROM UNNEST(@kinds, @ids, @deltas) AS req(k, i, delta)
+                WHERE p.scope_kind = req.k AND p.scope_id = req.i;
+                """, conn, tx);
+            moveCmd.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = utc });
+            moveCmd.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+            moveCmd.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
+            moveCmd.Parameters.Add(new NpgsqlParameter("@deltas", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = deltas });
+            await moveCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return frozenGrantCount;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<int> ConfirmWorkerStoppedAsync(WorkerIdentity stoppedWorker, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        await using (NpgsqlCommand upsertFence = new("""
+            INSERT INTO cluster.fenced_worker (worker_id, max_fenced_incarnation, fenced_at)
+            VALUES (@worker_id, @incarnation, @now)
+            ON CONFLICT (worker_id) DO UPDATE
+                SET max_fenced_incarnation = GREATEST(cluster.fenced_worker.max_fenced_incarnation, EXCLUDED.max_fenced_incarnation),
+                    fenced_at = EXCLUDED.fenced_at;
+            """, conn, tx))
+        {
+            upsertFence.Parameters.AddWithValue("@worker_id", stoppedWorker.WorkerId.Value);
+            upsertFence.Parameters.AddWithValue("@incarnation", stoppedWorker.Incarnation);
+            upsertFence.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+            await upsertFence.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        List<(string GrantId, int Unreturned, int State, List<ResourceScopeKey> Scopes)> toReclaim = [];
+        await using (NpgsqlCommand selectGrants = new("""
+            SELECT grant_id, granted, completed, returned_unused, safe_reclaim_state, scope_keys_json
+            FROM cluster.quota_grant
+            WHERE worker_id = @worker_id
+              AND worker_incarnation <= @incarnation
+              AND safe_reclaim_state IN (0, 2)
+            ORDER BY grant_id
+            FOR UPDATE;
+            """, conn, tx))
+        {
+            selectGrants.Parameters.AddWithValue("@worker_id", stoppedWorker.WorkerId.Value);
+            selectGrants.Parameters.AddWithValue("@incarnation", stoppedWorker.Incarnation);
+
+            await using NpgsqlDataReader reader = await selectGrants.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string grantId = reader.GetString(0);
+                long granted = reader.GetInt64(1);
+                long completed = reader.GetInt64(2);
+                long unused = reader.GetInt64(3);
+                int state = reader.GetInt32(4);
+                int unreturned = (int)Math.Max(0, granted - (completed + unused));
+                List<ResourceScopeKey> scopes = DeserializeScopes(reader.GetString(5));
+                toReclaim.Add((grantId, unreturned, state, scopes));
+            }
+        }
+
+        if (toReclaim.Count == 0)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return 0;
+        }
+
+        Dictionary<ResourceScopeKey, (int ActiveDelta, int FrozenDelta)> releaseByScope = new();
+        List<string> reclaimIds = new(toReclaim.Count);
+
+        foreach ((string grantId, int unreturned, int state, List<ResourceScopeKey> scopes) in toReclaim)
+        {
+            reclaimIds.Add(grantId);
+            if (unreturned <= 0)
+            {
+                continue;
+            }
+
+            foreach (ResourceScopeKey scope in scopes)
+            {
+                (int act, int frz) = releaseByScope.TryGetValue(scope, out (int, int) existing) ? existing : (0, 0);
+                if (state == (int)QuotaGrantState.FrozenInFlight)
+                {
+                    frz += unreturned;
+                }
+                else
+                {
+                    act += unreturned;
+                }
+
+                releaseByScope[scope] = (act, frz);
+            }
+        }
+
+        await using (NpgsqlCommand markReclaimed = new("""
+            UPDATE cluster.quota_grant
+            SET safe_reclaim_state = 3
+            WHERE grant_id = ANY(@ids);
+            """, conn, tx))
+        {
+            markReclaimed.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = reclaimIds.ToArray() });
+            await markReclaimed.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (releaseByScope.Count > 0)
+        {
+            List<KeyValuePair<ResourceScopeKey, (int ActiveDelta, int FrozenDelta)>> ordered = releaseByScope
+                .OrderBy(static kv => kv.Key.Kind)
+                .ThenBy(static kv => kv.Key.ScopeId, StringComparer.Ordinal)
+                .ToList();
+
+            int[] kinds = ordered.Select(static kv => (int)kv.Key.Kind).ToArray();
+            string[] ids = ordered.Select(static kv => kv.Key.ScopeId).ToArray();
+            int[] activeDeltas = ordered.Select(static kv => kv.Value.ActiveDelta).ToArray();
+            int[] frozenDeltas = ordered.Select(static kv => kv.Value.FrozenDelta).ToArray();
+
+            await using NpgsqlCommand lockPolicies = new("""
+                SELECT scope_kind, scope_id
+                FROM cluster.resource_policy
+                INNER JOIN UNNEST(@kinds, @ids) AS req(k, i)
+                    ON scope_kind = req.k AND scope_id = req.i
+                ORDER BY scope_kind, scope_id
+                FOR UPDATE;
+                """, conn, tx);
+            lockPolicies.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+            lockPolicies.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
+            await using (NpgsqlDataReader r = await lockPolicies.ExecuteReaderAsync(ct).ConfigureAwait(false))
+            {
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                {
+                }
+            }
+
+            await using NpgsqlCommand releaseCmd = new("""
+                UPDATE cluster.resource_policy p
+                SET active_concurrency = GREATEST(0, p.active_concurrency - req.act_delta),
+                    frozen_concurrency = GREATEST(0, p.frozen_concurrency - req.frz_delta),
+                    enforcement_state = CASE
+                        WHEN p.enforcement_state = 1
+                         AND (GREATEST(0, p.active_concurrency - req.act_delta) + GREATEST(0, p.frozen_concurrency - req.frz_delta)) <= p.max_concurrency
+                        THEN 2
+                        ELSE p.enforcement_state
+                    END,
+                    updated_at = @now
+                FROM UNNEST(@kinds, @ids, @act_deltas, @frz_deltas) AS req(k, i, act_delta, frz_delta)
+                WHERE p.scope_kind = req.k AND p.scope_id = req.i;
+                """, conn, tx);
+            releaseCmd.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+            releaseCmd.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+            releaseCmd.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
+            releaseCmd.Parameters.Add(new NpgsqlParameter("@act_deltas", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = activeDeltas });
+            releaseCmd.Parameters.Add(new NpgsqlParameter("@frz_deltas", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = frozenDeltas });
+            await releaseCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return reclaimIds.Count;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        CancellationTokenSource? cts;
+        Task? listenerTask;
+        lock (_listenerLock)
+        {
+            cts = _listenerCts;
+            listenerTask = _listenerTask;
+            _listenerCts = null;
+            _listenerTask = null;
+        }
+
+        if (cts is not null)
+        {
+            await cts.CancelAsync().ConfigureAwait(false);
+            if (listenerTask is not null)
+            {
+                try
+                {
+                    await listenerTask.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch
+                {
+                }
+            }
+
+            cts.Dispose();
+        }
+
+        if (_ownsDataSource)
+        {
+            await _dataSource.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private void EnsurePolicyListenerStarted()
+    {
+        if (!_options.EnablePolicyNotifications || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (_listenerLock)
+        {
+            if (_listenerTask is not null || Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            _listenerCts = new CancellationTokenSource();
+            _listenerTask = Task.Run(() => RunPolicyListenerLoopAsync(_listenerCts.Token));
+        }
+    }
+
+    private async Task RunPolicyListenerLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+                conn.Notification += (_, args) =>
+                {
+                    if (TryParseNotification(args.Payload, out ResourceScopeKey scope, out PolicyRevision revision))
+                    {
+                        _policyUpdated?.Invoke(scope, revision);
+                    }
+                };
+
+                await using (NpgsqlCommand listenCmd = new($"LISTEN {NotifyChannel};", conn))
+                {
+                    await listenCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+
+                while (!ct.IsCancellationRequested)
+                {
+                    await conn.WaitAsync(ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                try
+                {
+                    await Task.Delay(100, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    private static bool TryParseNotification(string payload, out ResourceScopeKey scope, out PolicyRevision revision)
+    {
+        scope = default;
+        revision = default;
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            return false;
+        }
+
+        int firstSep = payload.IndexOf('|');
+        if (firstSep <= 0)
+        {
+            return false;
+        }
+
+        int secondSep = payload.IndexOf('|', firstSep + 1);
+        if (secondSep <= firstSep + 1)
+        {
+            return false;
+        }
+
+        if (!int.TryParse(payload.AsSpan(0, firstSep), NumberStyles.Integer, CultureInfo.InvariantCulture, out int kindInt) ||
+            !Enum.IsDefined((ResourceScopeKind)kindInt) ||
+            !long.TryParse(payload.AsSpan(firstSep + 1, secondSep - firstSep - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out long rev))
+        {
+            return false;
+        }
+
+        string scopeId = payload[(secondSep + 1)..];
+        scope = new ResourceScopeKey((ResourceScopeKind)kindInt, scopeId);
+        revision = new PolicyRevision(rev);
+        return true;
+    }
+
+    private static void ValidatePolicy(ResourceQuotaPolicy policy)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(policy.MaxConcurrency);
+        if (policy.MaxRequestsPerSecond is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(policy), "MaxRequestsPerSecond must be positive when specified.");
+        }
+
+        if (policy.MaxBufferedBytes is < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(policy), "MaxBufferedBytes cannot be negative.");
+        }
+    }
+
+    private static List<ResourceScopeKey> CanonicalizeScopes(IReadOnlyList<ResourceScopeKey> scopes)
+    {
+        List<ResourceScopeKey> list = new(scopes.Count);
+        foreach (ResourceScopeKey scope in scopes)
+        {
+            list.Add(scope);
+        }
+
+        list.Sort(static (a, b) =>
+        {
+            int kindCmp = a.Kind.CompareTo(b.Kind);
+            return kindCmp != 0 ? kindCmp : StringComparer.Ordinal.Compare(a.ScopeId, b.ScopeId);
+        });
+
+        for (int i = list.Count - 1; i > 0; i--)
+        {
+            if (list[i] == list[i - 1])
+            {
+                list.RemoveAt(i);
+            }
+        }
+
+        return list;
+    }
+
+    private static string SerializeScopes(IReadOnlyList<ResourceScopeKey> scopes)
+    {
+        if (scopes.Count == 0)
+        {
+            return "[]";
+        }
+
+        List<SerializedScope> dto = new(scopes.Count);
+        foreach (ResourceScopeKey s in scopes)
+        {
+            dto.Add(new SerializedScope((int)s.Kind, s.ScopeId));
+        }
+
+        return JsonSerializer.Serialize(dto);
+    }
+
+    private static List<ResourceScopeKey> DeserializeScopes(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json) || json == "[]")
+        {
+            return [];
+        }
+
+        List<SerializedScope>? items = JsonSerializer.Deserialize<List<SerializedScope>>(json);
+        if (items is null || items.Count == 0)
+        {
+            return [];
+        }
+
+        List<ResourceScopeKey> result = new(items.Count);
+        foreach (SerializedScope item in items)
+        {
+            result.Add(new ResourceScopeKey((ResourceScopeKind)item.K, item.I));
+        }
+
+        result.Sort(static (a, b) =>
+        {
+            int kindCmp = a.Kind.CompareTo(b.Kind);
+            return kindCmp != 0 ? kindCmp : StringComparer.Ordinal.Compare(a.ScopeId, b.ScopeId);
+        });
+        return result;
+    }
+
+    private static ResourceWaitReason MapLimitWaitReason(ResourceScopeKind kind) => kind switch
+    {
+        ResourceScopeKind.Global => ResourceWaitReason.GlobalLimit,
+        ResourceScopeKind.Tenant => ResourceWaitReason.TenantLimit,
+        ResourceScopeKind.Solution => ResourceWaitReason.SolutionLimit,
+        ResourceScopeKind.Spider => ResourceWaitReason.SpiderLimit,
+        ResourceScopeKind.Run => ResourceWaitReason.RunLimit,
+        ResourceScopeKind.Source => ResourceWaitReason.SourceLimit,
+        ResourceScopeKind.Domain => ResourceWaitReason.DomainLimit,
+        ResourceScopeKind.Ip => ResourceWaitReason.IpLimit,
+        ResourceScopeKind.Worker => ResourceWaitReason.WorkerCapacity,
+        _ => ResourceWaitReason.WorkerCapacity,
+    };
+
+    private readonly record struct SerializedScope(int K, string I);
+
+    private readonly record struct LockedPolicyRow(
+        ResourceScopeKey Scope,
+        PolicyRevision Revision,
+        int MaxConcurrency,
+        int ActiveConcurrency,
+        int FrozenConcurrency);
+
+    private readonly record struct LockedRateBucket(
+        ResourceScopeKind Kind,
+        string ScopeId,
+        double RefilledTokens,
+        int WholeTokens,
+        double RefillPerSec);
+}

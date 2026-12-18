@@ -1,0 +1,382 @@
+using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Models;
+
+namespace Maguire.Abstractions.Ports;
+
+/// <summary>
+/// Exception thrown when an idempotent operation is retried with the same <c>Idempotency-Key</c>
+/// but a conflicting request payload digest (<c>TECHNICAL-SPEC.md</c> §13.1, <c>09-OPERATION-API.md</c>).
+/// </summary>
+public sealed class IdempotencyConflictException : InvalidOperationException
+{
+    /// <summary>
+    /// Initializes a new <see cref="IdempotencyConflictException"/>.
+    /// </summary>
+    public IdempotencyConflictException(string idempotencyKey, string? existingResourceId = null, string? message = null)
+        : base(message ?? $"Idempotency-Key '{idempotencyKey}' was previously used with a different request payload.")
+    {
+        IdempotencyKey = idempotencyKey;
+        ExistingResourceId = existingResourceId;
+    }
+
+    /// <summary>
+    /// Gets the conflicting idempotency key.
+    /// </summary>
+    public string IdempotencyKey { get; }
+
+    /// <summary>
+    /// Gets the existing resource identifier bound to the original request payload, when known.
+    /// </summary>
+    public string? ExistingResourceId { get; }
+}
+
+/// <summary>
+/// Lifecycle status of a durable asynchronous control operation (<c>GET /v1/operations/{id}</c>).
+/// </summary>
+public enum ControlOperationStatus
+{
+    /// <summary>
+    /// Operation has been accepted and is awaiting distributed barrier completion.
+    /// </summary>
+    Pending = 0,
+
+    /// <summary>
+    /// Operation barrier has completed.
+    /// </summary>
+    Completed = 1,
+
+    /// <summary>
+    /// Operation failed.
+    /// </summary>
+    Failed = 2,
+}
+
+/// <summary>
+/// Authoritative persisted correlation record mapping an external <see cref="InvocationId"/>
+/// to its underlying <see cref="RunId"/> and root <see cref="GlobalTaskId"/> (<c>09-OPERATION-API.md</c> §1).
+/// </summary>
+public sealed record InvocationRecord(
+    InvocationId InvocationId,
+    TenantId TenantId,
+    SolutionId SolutionId,
+    SpiderId SpiderId,
+    string OperationId,
+    RunId RunId,
+    GlobalTaskId RootTaskId,
+    string? BusinessKey,
+    string IdempotencyKey,
+    string RequestBodySha256,
+    DateTimeOffset CreatedAtUtc);
+
+/// <summary>
+/// Authoritative persisted record for a control plane operation (<c>GET /v1/operations/{id}</c>).
+/// </summary>
+public sealed record ControlOperationRecord(
+    string OperationId,
+    TenantId TenantId,
+    string OperationKind,
+    string TargetId,
+    string? IdempotencyKey,
+    string RequestBodySha256,
+    ControlOperationStatus Status,
+    string TargetState,
+    long? AppliedRevision,
+    string DetailJson,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset? CompletedAtUtc);
+
+/// <summary>
+/// Durable monotonic Run/Task lifecycle event row backing <c>GET /v1/runs/{id}/events</c> SSE cursor resume (<c>R14</c>).
+/// </summary>
+public sealed record RunEventRecord(
+    long EventSeq,
+    RunId RunId,
+    TenantId TenantId,
+    string EventType,
+    ReadOnlyMemory<byte> PayloadUtf8Json,
+    DateTimeOffset OccurredAtUtc);
+
+/// <summary>
+/// Authoritative worker node registration summary from <c>cluster.worker</c>.
+/// </summary>
+public sealed record WorkerNodeRecord(
+    WorkerId WorkerId,
+    long Incarnation,
+    string? Zone,
+    WorkerState State,
+    DateTimeOffset LastSeenUtc,
+    long TelemetrySequence,
+    string PluginVersionsJson);
+
+/// <summary>
+/// Keyset-cursor paged result slice returned by <see cref="IOpenControlStore"/> queries.
+/// </summary>
+public sealed record PagedQueryResult<T>(
+    IReadOnlyList<T> Items,
+    string? NextCursor,
+    bool HasMore);
+
+/// <summary>
+/// Result of replaying a failed or cancelled durable Task while preserving all historical <c>runtime.attempt</c> rows.
+/// </summary>
+public sealed record TaskReplayResult(
+    GlobalTaskId TaskId,
+    RunId RunId,
+    TaskState PreviousState,
+    TaskState CurrentState,
+    AttemptEpoch CurrentEpoch,
+    bool RunReopened);
+
+/// <summary>
+/// Request payload for atomically creating or replaying an external Spider Operation invocation
+/// (<c>POST /v1/spiders/{id}/operations/{operation}/invoke</c>) inside a single ACID transaction (<c>Q02</c>).
+/// </summary>
+public sealed record AtomicInvocationRequest(
+    TenantId TenantId,
+    SolutionId SolutionId,
+    SpiderId SpiderId,
+    SpiderVersionId SpiderVersion,
+    string OperationId,
+    string SourceId,
+    string AuthorizationScope,
+    string? BusinessKey,
+    ReadOnlyMemory<byte> CanonicalInputUtf8Json,
+    string IdempotencyKey,
+    string RequestBodySha256,
+    int MaxAttempts,
+    int PartitionCount = 1);
+
+/// <summary>
+/// Result of <see cref="IOpenControlStore.GetOrCreateAtomicInvocationAsync"/> indicating whether a new
+/// <c>Run</c>/<c>Task</c>/<c>Invocation</c> triplet was created or an existing idempotent invocation was returned.
+/// </summary>
+public sealed record AtomicInvocationResult(
+    InvocationRecord Invocation,
+    bool CreatedNew);
+
+/// <summary>
+/// Request payload for atomically creating or replaying a Run (<c>POST /v1/runs</c>) inside a single ACID transaction.
+/// </summary>
+public sealed record AtomicRunRequest(
+    TenantId TenantId,
+    SolutionId SolutionId,
+    SpiderId SpiderId,
+    SpiderVersionId SpiderVersion,
+    RunState InitialState,
+    bool SealInput,
+    string? IdempotencyKey,
+    string RequestBodySha256,
+    IReadOnlyList<TaskSubmissionItem>? InitialTasks = null,
+    int PartitionCount = 1);
+
+/// <summary>
+/// Result of <see cref="IOpenControlStore.GetOrCreateAtomicRunAsync"/>.
+/// </summary>
+public sealed record AtomicRunResult(
+    RunRecord Run,
+    bool CreatedNew);
+
+/// <summary>
+/// Authoritative L2 persistence port supporting the <c>/v1</c> Open Control API, idempotency replay/conflict detection,
+/// keyset-cursor Run task/result queries, SSE monotonic event log, task replay, and worker/plan/delivery inspection
+/// (<c>TECHNICAL-SPEC.md</c> §13.1–13.2, <c>09-OPERATION-API.md</c>, <c>ADR-0006</c>).
+/// </summary>
+public interface IOpenControlStore
+{
+    /// <summary>
+    /// Verifies authoritative database connectivity for readiness probes (<c>/health/ready</c>).
+    /// </summary>
+    ValueTask CheckConnectivityAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// Atomically checks or creates an invocation together with its sealed <c>runtime.run</c>,
+    /// root <c>runtime.task</c>, <c>frontier.key_index</c>, and <c>runtime.run_event</c> rows
+    /// inside a single serialized transaction on <c>(TenantId, IdempotencyKey)</c>.
+    /// Throws <see cref="IdempotencyConflictException"/> if an existing invocation has a different
+    /// <see cref="AtomicInvocationRequest.RequestBodySha256"/>.
+    /// </summary>
+    ValueTask<AtomicInvocationResult> GetOrCreateAtomicInvocationAsync(
+        AtomicInvocationRequest request,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Performs a read-only idempotency lookup for <c>POST /v1/runs</c> prior to plugin admission checks,
+    /// returning the existing <see cref="RunRecord"/> when <paramref name="requestBodySha256"/> matches,
+    /// <see langword="null"/> when no receipt exists, or throwing <see cref="IdempotencyConflictException"/>
+    /// when the key was previously bound to a different payload digest (<c>P1-3</c>, <c>ADR-0010</c>).
+    /// </summary>
+    ValueTask<RunRecord?> TryGetRunIdempotencyAsync(
+        TenantId tenantId,
+        string idempotencyKey,
+        string requestBodySha256,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Atomically checks or creates a Run (and any initial tasks) inside a single serialized transaction
+    /// on <c>(TenantId, IdempotencyKey)</c> when an idempotency key is provided.
+    /// Throws <see cref="IdempotencyConflictException"/> if an existing Run creation used a different payload digest.
+    /// </summary>
+    ValueTask<AtomicRunResult> GetOrCreateAtomicRunAsync(
+        AtomicRunRequest request,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Atomically records an invocation or returns the existing record if <c>(TenantId, IdempotencyKey)</c> matches
+    /// with the same <c>RequestBodySha256</c>; throws <see cref="IdempotencyConflictException"/> if the body digest differs.
+    /// </summary>
+    ValueTask<InvocationRecord> RecordInvocationAsync(
+        InvocationRecord record,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Retrieves an invocation record by <see cref="InvocationId"/>.
+    /// </summary>
+    ValueTask<InvocationRecord?> GetInvocationAsync(
+        InvocationId invocationId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Retrieves an invocation record by <c>(TenantId, IdempotencyKey)</c>.
+    /// </summary>
+    ValueTask<InvocationRecord?> GetInvocationByIdempotencyKeyAsync(
+        TenantId tenantId,
+        string idempotencyKey,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Atomically creates or updates a durable control operation, enforcing idempotency payload hash equivalence
+    /// when <see cref="ControlOperationRecord.IdempotencyKey"/> is specified.
+    /// </summary>
+    ValueTask<ControlOperationRecord> UpsertControlOperationAsync(
+        ControlOperationRecord record,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Retrieves a durable control operation by <paramref name="operationId"/>.
+    /// </summary>
+    ValueTask<ControlOperationRecord?> GetControlOperationAsync(
+        string operationId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Appends a monotonic Run lifecycle/progress event and returns its assigned sequence number.
+    /// </summary>
+    ValueTask<long> AppendRunEventAsync(
+        RunId runId,
+        TenantId tenantId,
+        string eventType,
+        ReadOnlyMemory<byte> payloadUtf8Json,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries monotonic Run events strictly after <paramref name="afterEventSeq"/> ordered ascending by <c>event_seq</c>.
+    /// </summary>
+    ValueTask<IReadOnlyList<RunEventRecord>> QueryRunEventsAsync(
+        RunId runId,
+        long afterEventSeq,
+        int limit = 100,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries tasks belonging to <paramref name="runId"/> using keyset pagination and optional state/businessKey filters.
+    /// </summary>
+    ValueTask<PagedQueryResult<TaskQueryRecord>> QueryRunTasksPagedAsync(
+        RunId runId,
+        TaskState? state = null,
+        string? businessKey = null,
+        long? cursorTaskId = null,
+        int limit = 50,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries committed results belonging to <paramref name="runId"/> using keyset pagination and optional businessKey filter.
+    /// </summary>
+    ValueTask<PagedQueryResult<CommittedResultRecord>> QueryRunResultsPagedAsync(
+        RunId runId,
+        string? businessKey = null,
+        long? cursorResultId = null,
+        int limit = 50,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Replays a <see cref="TaskState.Dead"/> or <see cref="TaskState.Cancelled"/> task back to <see cref="TaskState.Ready"/>
+    /// while preserving all historical <c>runtime.attempt</c> rows and appending an audited <c>task.replayed</c> event.
+    /// </summary>
+    ValueTask<TaskReplayResult> ReplayFailedTaskAsync(
+        GlobalTaskId taskId,
+        string actor,
+        string? reason = null,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists registered workers from <c>cluster.worker</c>.
+    /// </summary>
+    ValueTask<IReadOnlyList<WorkerNodeRecord>> ListWorkersAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// Retrieves a single worker registration record by <paramref name="workerId"/>.
+    /// </summary>
+    ValueTask<WorkerNodeRecord?> GetWorkerAsync(WorkerId workerId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Transitions a worker to <see cref="WorkerState.Draining"/>.
+    /// </summary>
+    ValueTask<WorkerNodeRecord?> DrainWorkerAsync(WorkerId workerId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Completes graceful drain for <paramref name="workerId"/> at <paramref name="incarnation"/>,
+    /// transitioning <see cref="WorkerState.Draining"/> to <see cref="WorkerState.Offline"/> and releasing
+    /// any held partition leases.
+    /// </summary>
+    ValueTask<WorkerNodeRecord?> CompleteWorkerDrainAsync(
+        WorkerId workerId,
+        long incarnation,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists non-terminal Runs (<c>Created</c>, <c>Running</c>, <c>Pausing</c>, <c>Paused</c>, <c>Cancelling</c>)
+    /// ordered by <c>run_id</c>.
+    /// </summary>
+    ValueTask<IReadOnlyList<RunRecord>> ListActiveRunsAsync(
+        int limit = 200,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists all Runs currently awaiting a pause or cancel barrier (<see cref="RunState.Pausing"/> or
+    /// <see cref="RunState.Cancelling"/>) without a fixed row cap so barrier completion cannot starve.
+    /// </summary>
+    ValueTask<IReadOnlyList<RunRecord>> ListPendingBarrierRunsAsync(
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists non-terminal Runs with <c>run_id &gt; afterRunId</c> in ascending keyset order for zero-starvation sweeping.
+    /// </summary>
+    ValueTask<IReadOnlyList<RunRecord>> ListActiveRunsKeysetAsync(
+        long afterRunId,
+        int limit = 200,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists scheduled trigger plans, optionally filtered by tenant.
+    /// </summary>
+    ValueTask<IReadOnlyList<TriggerPlanStateRecord>> ListPlansAsync(
+        TenantId? tenantId = null,
+        int limit = 100,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Retrieves a delivery subscription by identifier.
+    /// </summary>
+    ValueTask<DeliverySubscription?> GetSubscriptionAsync(
+        string subscriptionId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries delivery audit records associated with <paramref name="subscriptionId"/>.
+    /// </summary>
+    ValueTask<IReadOnlyList<DeliveryAttemptRecord>> ListSubscriptionDeliveriesAsync(
+        string subscriptionId,
+        int limit = 100,
+        CancellationToken ct = default);
+}

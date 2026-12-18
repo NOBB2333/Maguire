@@ -1,0 +1,1238 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Models;
+using Maguire.Abstractions.Ports;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace Maguire.Persistence.PostgreSql;
+
+/// <summary>
+/// Authoritative PostgreSQL 16 implementation of <see cref="ITriggerStore"/> (<c>TECHNICAL-SPEC.md</c> §8.3, <c>A09</c>, <c>P17</c>).
+/// Persists <c>(plan_id, scheduled_fire_utc)</c> uniqueness, enforces <see cref="OverlapPolicy"/>, creates the <c>Run</c>
+/// in <c>runtime.run</c>, and advances <c>runtime.plan.next_fire_at</c> in a single database transaction.
+/// </summary>
+public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
+{
+    private readonly NpgsqlDataSource _dataSource;
+    private readonly bool _ownsDataSource;
+    private readonly TimeProvider _timeProvider;
+    private readonly int _partitionCount;
+    private readonly ISpiderPackageExecutor? _embeddedExecutor;
+    private readonly ConcurrentDictionary<InMemoryOpKey, (bool IsOpenApi, bool IsRetryable)> _inMemoryOps = new();
+    private int _disposed;
+
+    /// <summary>
+    /// Initializes a new <see cref="PostgresTriggerStore"/> creating an owned <see cref="NpgsqlDataSource"/>.
+    /// </summary>
+    public PostgresTriggerStore(
+        string connectionString,
+        TimeProvider? timeProvider = null,
+        int partitionCount = 1,
+        ISpiderPackageExecutor? embeddedExecutor = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        ArgumentOutOfRangeException.ThrowIfLessThan(partitionCount, 1);
+        _dataSource = NpgsqlDataSource.Create(connectionString);
+        _ownsDataSource = true;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _partitionCount = partitionCount;
+        _embeddedExecutor = embeddedExecutor;
+    }
+
+    /// <summary>
+    /// Initializes a new <see cref="PostgresTriggerStore"/> wrapping an existing <see cref="NpgsqlDataSource"/>.
+    /// </summary>
+    public PostgresTriggerStore(
+        NpgsqlDataSource dataSource,
+        TimeProvider? timeProvider = null,
+        int partitionCount = 1,
+        ISpiderPackageExecutor? embeddedExecutor = null)
+    {
+        ArgumentNullException.ThrowIfNull(dataSource);
+        ArgumentOutOfRangeException.ThrowIfLessThan(partitionCount, 1);
+        _dataSource = dataSource;
+        _ownsDataSource = false;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _partitionCount = partitionCount;
+        _embeddedExecutor = embeddedExecutor;
+    }
+
+    /// <summary>
+    /// Registers operation metadata for embedded non-packaged execution when <c>runtime.plugin_version</c> is absent.
+    /// </summary>
+    public void RegisterInMemoryOperationMetadata(
+        SpiderVersionId versionId,
+        SpiderId spiderId,
+        string operationId,
+        bool isOpenApi,
+        bool isRetryable)
+    {
+        ArgumentNullException.ThrowIfNull(versionId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        _inMemoryOps[new InMemoryOpKey(
+            versionId.PackageId,
+            versionId.Version,
+            versionId.ContentHash,
+            spiderId.Value,
+            operationId.Trim())] = (isOpenApi, isRetryable);
+    }
+
+    /// <summary>
+    /// Applies idempotent multi-schema DDL migrations.
+    /// </summary>
+    public ValueTask InitializeAsync(CancellationToken ct = default) =>
+        PostgresDatabaseMigrator.MigrateAsync(_dataSource, ct);
+
+    /// <inheritdoc />
+    public async ValueTask UpsertPlanAsync(
+        TriggerPlanSpec plan,
+        DateTimeOffset? initialNextFireAtUtc,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentException.ThrowIfNullOrWhiteSpace(plan.PlanId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        DateTimeOffset now = _timeProvider.GetUtcNow().ToUniversalTime();
+        SolutionId solutionId = plan.SolutionId ?? new SolutionId("default");
+        SpiderVersionId? version = plan.SpiderVersion;
+        string excludedJson = SerializeExcludedDates(plan.ExcludedDates);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        await using (NpgsqlCommand checkTenant = new(
+            "SELECT tenant_id FROM runtime.plan WHERE plan_id = @plan_id FOR UPDATE;",
+            conn,
+            tx))
+        {
+            checkTenant.Parameters.AddWithValue("@plan_id", plan.PlanId.Trim());
+            object? existingTenantObj = await checkTenant.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (existingTenantObj is string existingTenant &&
+                !string.Equals(existingTenant, plan.TenantId.Value, StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+            }
+        }
+
+        await using NpgsqlCommand cmd = new("""
+            INSERT INTO runtime.plan (
+                plan_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
+                cron_expression, interval_ms, one_shot_at, timezone_id, enabled,
+                misfire_policy, overlap_policy, max_catchup_count, excluded_dates_json,
+                schedule_revision, idempotency_prefix, next_fire_at, last_fire_at, active_run_id, updated_at,
+                target_operation, input_json, source_id, authorization_scope, seal_input, root_max_attempts)
+            VALUES (
+                @plan_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
+                @cron_expression, @interval_ms, @one_shot_at, @timezone_id, @enabled,
+                @misfire_policy, @overlap_policy, @max_catchup_count, @excluded_dates_json,
+                @schedule_revision, @idempotency_prefix, @next_fire_at, NULL, NULL, @updated_at,
+                @target_operation, @input_json, @source_id, @authorization_scope, @seal_input, @root_max_attempts)
+            ON CONFLICT (plan_id) DO UPDATE
+                SET solution_id = EXCLUDED.solution_id,
+                    spider_id = EXCLUDED.spider_id,
+                    package_id = EXCLUDED.package_id,
+                    spider_version = EXCLUDED.spider_version,
+                    content_hash = EXCLUDED.content_hash,
+                    cron_expression = EXCLUDED.cron_expression,
+                    interval_ms = EXCLUDED.interval_ms,
+                    one_shot_at = EXCLUDED.one_shot_at,
+                    timezone_id = EXCLUDED.timezone_id,
+                    enabled = EXCLUDED.enabled,
+                    misfire_policy = EXCLUDED.misfire_policy,
+                    overlap_policy = EXCLUDED.overlap_policy,
+                    max_catchup_count = EXCLUDED.max_catchup_count,
+                    excluded_dates_json = EXCLUDED.excluded_dates_json,
+                    schedule_revision = EXCLUDED.schedule_revision,
+                    idempotency_prefix = EXCLUDED.idempotency_prefix,
+                    next_fire_at = EXCLUDED.next_fire_at,
+                    updated_at = EXCLUDED.updated_at,
+                    target_operation = EXCLUDED.target_operation,
+                    input_json = EXCLUDED.input_json,
+                    source_id = EXCLUDED.source_id,
+                    authorization_scope = EXCLUDED.authorization_scope,
+                    seal_input = EXCLUDED.seal_input,
+                    root_max_attempts = EXCLUDED.root_max_attempts
+            WHERE runtime.plan.tenant_id = EXCLUDED.tenant_id;
+            """, conn, tx);
+
+        cmd.Parameters.AddWithValue("@plan_id", plan.PlanId.Trim());
+        cmd.Parameters.AddWithValue("@tenant_id", plan.TenantId.Value);
+        cmd.Parameters.AddWithValue("@solution_id", solutionId.Value);
+        cmd.Parameters.AddWithValue("@spider_id", plan.SpiderId.Value);
+        cmd.Parameters.AddWithValue("@package_id", version?.PackageId ?? string.Empty);
+        cmd.Parameters.AddWithValue("@spider_version", version?.Version ?? string.Empty);
+        cmd.Parameters.AddWithValue("@content_hash", version?.ContentHash ?? string.Empty);
+        cmd.Parameters.Add(new NpgsqlParameter("@cron_expression", NpgsqlDbType.Text) { Value = (object?)plan.CronExpression ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@interval_ms", NpgsqlDbType.Bigint) { Value = plan.Interval.HasValue ? (long)plan.Interval.Value.TotalMilliseconds : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@one_shot_at", NpgsqlDbType.TimestampTz) { Value = plan.OneShotAtUtc.HasValue ? plan.OneShotAtUtc.Value.ToUniversalTime() : DBNull.Value });
+        cmd.Parameters.AddWithValue("@timezone_id", plan.TimeZoneId);
+        cmd.Parameters.AddWithValue("@enabled", plan.Enabled);
+        cmd.Parameters.AddWithValue("@misfire_policy", (int)plan.MisfirePolicy);
+        cmd.Parameters.AddWithValue("@overlap_policy", (int)plan.OverlapPolicy);
+        cmd.Parameters.AddWithValue("@max_catchup_count", Math.Max(1, plan.MaxCatchUpCount));
+        cmd.Parameters.AddWithValue("@excluded_dates_json", excludedJson);
+        cmd.Parameters.AddWithValue("@schedule_revision", plan.ScheduleRevision);
+        cmd.Parameters.Add(new NpgsqlParameter("@idempotency_prefix", NpgsqlDbType.Text) { Value = (object?)plan.IdempotencyPrefix ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@next_fire_at", NpgsqlDbType.TimestampTz) { Value = initialNextFireAtUtc.HasValue ? initialNextFireAtUtc.Value.ToUniversalTime() : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@updated_at", NpgsqlDbType.TimestampTz) { Value = now });
+        cmd.Parameters.Add(new NpgsqlParameter("@target_operation", NpgsqlDbType.Text) { Value = string.IsNullOrWhiteSpace(plan.TargetOperation) ? DBNull.Value : plan.TargetOperation.Trim() });
+        cmd.Parameters.Add(new NpgsqlParameter("@input_json", NpgsqlDbType.Bytea) { Value = plan.InputUtf8Json is { IsEmpty: false } mem ? mem.ToArray() : DBNull.Value });
+        cmd.Parameters.AddWithValue("@source_id", string.IsNullOrWhiteSpace(plan.SourceId) ? "scheduled" : plan.SourceId.Trim());
+        cmd.Parameters.AddWithValue("@authorization_scope", string.IsNullOrWhiteSpace(plan.AuthorizationScope) ? "default" : plan.AuthorizationScope.Trim());
+        cmd.Parameters.AddWithValue("@seal_input", plan.SealInput);
+        cmd.Parameters.AddWithValue("@root_max_attempts", Math.Max(1, plan.RootMaxAttempts));
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<TriggerPlanStateRecord?> GetPlanAsync(string planId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT plan_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
+                   cron_expression, interval_ms, one_shot_at, timezone_id, enabled,
+                   misfire_policy, overlap_policy, max_catchup_count, excluded_dates_json,
+                   schedule_revision, idempotency_prefix, next_fire_at, last_fire_at, active_run_id, updated_at,
+                   target_operation, input_json, source_id, authorization_scope, seal_input, root_max_attempts
+            FROM runtime.plan
+            WHERE plan_id = @plan_id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@plan_id", planId.Trim());
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        return await reader.ReadAsync(ct).ConfigureAwait(false) ? ReadPlanState(reader) : null;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<TriggerPlanStateRecord>> GetDuePlansAsync(
+        DateTimeOffset utcNow,
+        int maxPlans = 100,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxPlans);
+
+        DateTimeOffset utc = utcNow.ToUniversalTime();
+        List<TriggerPlanStateRecord> results = [];
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT plan_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
+                   cron_expression, interval_ms, one_shot_at, timezone_id, enabled,
+                   misfire_policy, overlap_policy, max_catchup_count, excluded_dates_json,
+                   schedule_revision, idempotency_prefix, next_fire_at, last_fire_at, active_run_id, updated_at,
+                   target_operation, input_json, source_id, authorization_scope, seal_input, root_max_attempts
+            FROM runtime.plan
+            WHERE enabled = TRUE
+              AND next_fire_at IS NOT NULL
+              AND next_fire_at <= @utc_now
+            ORDER BY next_fire_at ASC, plan_id ASC
+            LIMIT @limit;
+            """, conn);
+        cmd.Parameters.Add(new NpgsqlParameter("@utc_now", NpgsqlDbType.TimestampTz) { Value = utc });
+        cmd.Parameters.AddWithValue("@limit", maxPlans);
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            results.Add(ReadPlanState(reader));
+        }
+
+        return results;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> SetPlanEnabledAsync(string planId, bool enabled, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        DateTimeOffset now = _timeProvider.GetUtcNow().ToUniversalTime();
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            UPDATE runtime.plan
+            SET enabled = @enabled,
+                updated_at = @now
+            WHERE plan_id = @plan_id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@plan_id", planId.Trim());
+        cmd.Parameters.AddWithValue("@enabled", enabled);
+        cmd.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+        int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return rows > 0;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<TriggeredOccurrenceRecord?> TryFireOccurrenceAsync(
+        TriggerFireRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        DateTimeOffset scheduledUtc = request.ScheduledFireUtc.ToUniversalTime();
+        DateTimeOffset firedAtUtc = request.FiredAtUtc.ToUniversalTime();
+        DateTimeOffset? nextFireUtc = request.NextFireAtUtc?.ToUniversalTime();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        bool enabled;
+        long scheduleRev;
+        long? activeRunId;
+        string planPackageId;
+        string planSpiderVersion;
+        string planContentHash;
+        string? targetOperation;
+        byte[]? seedInputJson;
+        string planSourceId;
+        string planAuthScope;
+        bool planSealInput;
+        int planRootMaxAttempts;
+        await using (NpgsqlCommand lockPlan = new("""
+            SELECT enabled, schedule_revision, active_run_id, package_id, spider_version, content_hash,
+                   target_operation, input_json, source_id, authorization_scope, seal_input, root_max_attempts
+            FROM runtime.plan
+            WHERE plan_id = @plan_id
+            FOR UPDATE;
+            """, conn, tx))
+        {
+            lockPlan.Parameters.AddWithValue("@plan_id", request.PlanId);
+            await using NpgsqlDataReader reader = await lockPlan.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                await reader.CloseAsync().ConfigureAwait(false);
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+
+            enabled = reader.GetBoolean(0);
+            scheduleRev = reader.GetInt64(1);
+            activeRunId = reader.IsDBNull(2) ? null : reader.GetInt64(2);
+            planPackageId = reader.GetString(3);
+            planSpiderVersion = reader.GetString(4);
+            planContentHash = reader.GetString(5);
+            targetOperation = reader.IsDBNull(6) ? null : reader.GetString(6);
+            seedInputJson = reader.IsDBNull(7) ? null : reader.GetFieldValue<byte[]>(7);
+            planSourceId = reader.GetString(8);
+            planAuthScope = reader.GetString(9);
+            planSealInput = reader.GetBoolean(10);
+            planRootMaxAttempts = Math.Max(1, reader.GetInt32(11));
+        }
+
+        if (!enabled || scheduleRev != request.ExpectedScheduleRevision)
+        {
+            await tx.RollbackAsync(ct).ConfigureAwait(false);
+            return null;
+        }
+
+        // Insert occurrence first; PK (plan_id, scheduled_fire_utc) prevents duplicate fires across coordinators.
+        await using (NpgsqlCommand insertOcc = new("""
+            INSERT INTO runtime.plan_occurrence (
+                plan_id, scheduled_fire_utc, run_id, replaced_run_id, status, fired_at)
+            VALUES (@plan_id, @scheduled_fire_utc, NULL, NULL, 'Pending', @fired_at)
+            ON CONFLICT (plan_id, scheduled_fire_utc) DO NOTHING;
+            """, conn, tx))
+        {
+            insertOcc.Parameters.AddWithValue("@plan_id", request.PlanId);
+            insertOcc.Parameters.Add(new NpgsqlParameter("@scheduled_fire_utc", NpgsqlDbType.TimestampTz) { Value = scheduledUtc });
+            insertOcc.Parameters.Add(new NpgsqlParameter("@fired_at", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
+            int inserted = await insertOcc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            if (inserted == 0)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+        }
+
+        bool hasActiveRun = false;
+        if (activeRunId.HasValue)
+        {
+            await using NpgsqlCommand checkRun = new("""
+                SELECT state
+                FROM runtime.run
+                WHERE run_id = @run_id
+                FOR UPDATE;
+                """, conn, tx);
+            checkRun.Parameters.AddWithValue("@run_id", activeRunId.Value);
+            object? stateObj = await checkRun.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (stateObj is int runStateInt)
+            {
+                RunState runState = (RunState)runStateInt;
+                hasActiveRun = runState is RunState.Created or RunState.Running or RunState.Pausing or RunState.Paused;
+            }
+        }
+
+        RunId? createdRunId = null;
+        RunId? replacedRunId = null;
+        RunId? nextActiveRunId = activeRunId.HasValue ? new RunId(activeRunId.Value) : null;
+        string status;
+
+        if (request.RunRequest is null)
+        {
+            status = "SkippedMisfire";
+        }
+        else if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.Forbid)
+        {
+            status = "SkippedOverlap";
+        }
+        else
+        {
+            bool pluginActiveForFire = true;
+            bool foundPluginRow = false;
+            string? resolvedManifestJson = null;
+            string? resolvedOpsMetadataJson = null;
+            SpiderVersionId effectiveVersion = request.RunRequest.SpiderVersion;
+            bool hasRegisteredVersions = await HasAnyRegisteredSpiderVersionInTxAsync(conn, tx, request.RunRequest.SpiderId, ct)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(planPackageId) &&
+                !string.IsNullOrEmpty(planSpiderVersion) &&
+                !string.IsNullOrEmpty(planContentHash))
+            {
+                effectiveVersion = new SpiderVersionId(planPackageId, planSpiderVersion, planContentHash);
+                (pluginActiveForFire, foundPluginRow, resolvedManifestJson, resolvedOpsMetadataJson) =
+                    await CheckPinnedVersionActiveInTxAsync(conn, tx, effectiveVersion, hasRegisteredVersions, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                (SpiderVersionId VersionId, string ManifestJson, string? OpsMetadataJson)? resolved =
+                    await TryResolveActiveSpiderVersionInTxAsync(conn, tx, request.RunRequest.SpiderId, ct).ConfigureAwait(false);
+                if (resolved is not null)
+                {
+                    effectiveVersion = resolved.Value.VersionId;
+                    resolvedManifestJson = resolved.Value.ManifestJson;
+                    resolvedOpsMetadataJson = resolved.Value.OpsMetadataJson;
+                    foundPluginRow = true;
+                }
+                else if (hasRegisteredVersions)
+                {
+                    pluginActiveForFire = false;
+                }
+            }
+
+            bool hasSeedOp = !string.IsNullOrWhiteSpace(targetOperation);
+            int effectiveRootMaxAttempts = planRootMaxAttempts;
+            string? metadataRejectionStatus = null;
+
+            if (pluginActiveForFire && hasSeedOp)
+            {
+                string trimmedOp = targetOperation!.Trim();
+                bool isPackagedPlugin = hasRegisteredVersions || foundPluginRow || resolvedOpsMetadataJson is not null || resolvedManifestJson is not null;
+                if (isPackagedPlugin)
+                {
+                    OperationMetadataLookup lookup = ResolveOperationMetadataFromPersistence(
+                        resolvedOpsMetadataJson,
+                        resolvedManifestJson,
+                        request.RunRequest.SpiderId.Value,
+                        trimmedOp);
+                    if (lookup.Kind == OperationMetadataLookupKind.MetadataMissing)
+                    {
+                        metadataRejectionStatus = "SkippedUnverifiedMetadata";
+                    }
+                    else if (lookup.Kind == OperationMetadataLookupKind.OperationMissing)
+                    {
+                        metadataRejectionStatus = "SkippedOperationNotFound";
+                    }
+                    else if (!lookup.IsOpenApi)
+                    {
+                        metadataRejectionStatus = "SkippedOperationNotOpenApi";
+                    }
+                    else
+                    {
+                        effectiveRootMaxAttempts = !lookup.IsRetryable ? 1 : Math.Max(1, planRootMaxAttempts);
+                    }
+                }
+                else
+                {
+                    (bool IsOpenApi, bool IsRetryable)? embeddedMeta = null;
+                    if (_inMemoryOps.TryGetValue(
+                            new InMemoryOpKey(
+                                effectiveVersion.PackageId,
+                                effectiveVersion.Version,
+                                effectiveVersion.ContentHash,
+                                request.RunRequest.SpiderId.Value,
+                                trimmedOp),
+                            out (bool IsOpenApi, bool IsRetryable) inMem))
+                    {
+                        embeddedMeta = inMem;
+                    }
+                    else if (_embeddedExecutor is not null)
+                    {
+                        embeddedMeta = _embeddedExecutor.TryGetOperationMetadata(effectiveVersion, request.RunRequest.SpiderId, trimmedOp);
+                    }
+
+                    if (embeddedMeta.HasValue)
+                    {
+                        if (!embeddedMeta.Value.IsOpenApi)
+                        {
+                            metadataRejectionStatus = "SkippedOperationNotOpenApi";
+                        }
+                        else
+                        {
+                            effectiveRootMaxAttempts = !embeddedMeta.Value.IsRetryable ? 1 : Math.Max(1, planRootMaxAttempts);
+                        }
+                    }
+                    else if (_embeddedExecutor is not null &&
+                             !_embeddedExecutor.IsOperationRetryable(effectiveVersion, request.RunRequest.SpiderId, trimmedOp))
+                    {
+                        effectiveRootMaxAttempts = 1;
+                    }
+                }
+            }
+
+            if (!pluginActiveForFire)
+            {
+                status = "SkippedPluginNotActive";
+            }
+            else if (metadataRejectionStatus is not null)
+            {
+                status = metadataRejectionStatus;
+            }
+            else
+            {
+                RunState effectiveInitialState = request.RunRequest.InitialState;
+                if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.ReplaceCancelActive && activeRunId.HasValue)
+                {
+                    await using (NpgsqlCommand cancelRun = new("""
+                        UPDATE runtime.run
+                        SET state = @cancelled_state,
+                            command_revision = command_revision + 1,
+                            updated_at = @now
+                        WHERE run_id = @run_id;
+                        """, conn, tx))
+                    {
+                        cancelRun.Parameters.AddWithValue("@cancelled_state", (int)RunState.Cancelled);
+                        cancelRun.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
+                        cancelRun.Parameters.AddWithValue("@run_id", activeRunId.Value);
+                        await cancelRun.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    }
+
+                    await using (NpgsqlCommand cancelTasks = new("""
+                        UPDATE runtime.task
+                        SET state = @cancelled_task_state,
+                            lease_owner = NULL,
+                            lease_owner_incarnation = NULL,
+                            lease_partition_epoch = 0,
+                            lease_epoch = lease_epoch + 1,
+                            lease_until = NULL,
+                            updated_at = @now
+                        WHERE run_id = @run_id
+                          AND state IN (@blocked, @ready, @leased, @running, @retry_wait);
+                        """, conn, tx))
+                    {
+                        cancelTasks.Parameters.AddWithValue("@cancelled_task_state", (int)TaskState.Cancelled);
+                        cancelTasks.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
+                        cancelTasks.Parameters.AddWithValue("@run_id", activeRunId.Value);
+                        cancelTasks.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
+                        cancelTasks.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+                        cancelTasks.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
+                        cancelTasks.Parameters.AddWithValue("@running", (int)TaskState.Running);
+                        cancelTasks.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
+                        await cancelTasks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    }
+
+                    replacedRunId = new RunId(activeRunId.Value);
+                    status = "Replaced";
+                }
+                else if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.Queue)
+                {
+                    effectiveInitialState = RunState.Created;
+                    status = "Queued";
+                }
+                else
+                {
+                    status = "Fired";
+                }
+
+                RunId allocatedRunId = request.RunRequest.RunId ?? new RunId(await AllocateIdInTxAsync(conn, tx, "run", ct).ConfigureAwait(false));
+                string? idem = string.IsNullOrWhiteSpace(request.RunRequest.IdempotencyKey)
+                    ? null
+                    : request.RunRequest.IdempotencyKey.Trim();
+
+                bool effectiveSealed = request.RunRequest.IsInputSealed || (hasSeedOp && planSealInput);
+                long initialDiscovered = hasSeedOp ? 1L : 0L;
+
+                await using NpgsqlCommand insertRun = new("""
+                    INSERT INTO runtime.run (
+                        run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
+                        state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
+                        discovered_count, duplicate_count, created_at, updated_at)
+                    VALUES (
+                        @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
+                        @state, NULL, @generation, @command_revision, @is_input_sealed, @idempotency_key,
+                        @discovered_count, 0, @now, @now);
+                    """, conn, tx);
+                insertRun.Parameters.AddWithValue("@run_id", allocatedRunId.Value);
+                insertRun.Parameters.AddWithValue("@tenant_id", request.RunRequest.TenantId.Value);
+                insertRun.Parameters.AddWithValue("@solution_id", request.RunRequest.SolutionId.Value);
+                insertRun.Parameters.AddWithValue("@spider_id", request.RunRequest.SpiderId.Value);
+                insertRun.Parameters.AddWithValue("@package_id", effectiveVersion.PackageId);
+                insertRun.Parameters.AddWithValue("@spider_version", effectiveVersion.Version);
+                insertRun.Parameters.AddWithValue("@content_hash", effectiveVersion.ContentHash);
+                insertRun.Parameters.AddWithValue("@state", (int)effectiveInitialState);
+                insertRun.Parameters.AddWithValue("@generation", RunGeneration.Initial.Value);
+                insertRun.Parameters.AddWithValue("@command_revision", 1L);
+                insertRun.Parameters.AddWithValue("@is_input_sealed", effectiveSealed);
+                insertRun.Parameters.Add(new NpgsqlParameter("@idempotency_key", NpgsqlDbType.Text) { Value = (object?)idem ?? DBNull.Value });
+                insertRun.Parameters.AddWithValue("@discovered_count", initialDiscovered);
+                insertRun.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
+                await insertRun.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                if (hasSeedOp)
+                {
+                    await InsertScheduledSeedTaskInTxAsync(
+                        conn,
+                        tx,
+                        allocatedRunId,
+                        request.PlanId,
+                        scheduledUtc,
+                        firedAtUtc,
+                        request.RunRequest,
+                        effectiveVersion,
+                        targetOperation!.Trim(),
+                        seedInputJson,
+                        planSourceId,
+                        planAuthScope,
+                        effectiveRootMaxAttempts,
+                        _partitionCount,
+                        ct).ConfigureAwait(false);
+                }
+
+                createdRunId = allocatedRunId;
+                nextActiveRunId = allocatedRunId;
+            }
+        }
+
+        await using (NpgsqlCommand updateOcc = new("""
+            UPDATE runtime.plan_occurrence
+            SET run_id = @run_id,
+                replaced_run_id = @replaced_run_id,
+                status = @status
+            WHERE plan_id = @plan_id AND scheduled_fire_utc = @scheduled_fire_utc;
+            """, conn, tx))
+        {
+            updateOcc.Parameters.AddWithValue("@plan_id", request.PlanId);
+            updateOcc.Parameters.Add(new NpgsqlParameter("@scheduled_fire_utc", NpgsqlDbType.TimestampTz) { Value = scheduledUtc });
+            updateOcc.Parameters.Add(new NpgsqlParameter("@run_id", NpgsqlDbType.Bigint) { Value = createdRunId.HasValue ? createdRunId.Value.Value : DBNull.Value });
+            updateOcc.Parameters.Add(new NpgsqlParameter("@replaced_run_id", NpgsqlDbType.Bigint) { Value = replacedRunId.HasValue ? replacedRunId.Value.Value : DBNull.Value });
+            updateOcc.Parameters.AddWithValue("@status", status);
+            await updateOcc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await using (NpgsqlCommand updatePlan = new("""
+            UPDATE runtime.plan
+            SET last_fire_at = @last_fire_at,
+                next_fire_at = @next_fire_at,
+                active_run_id = @active_run_id,
+                enabled = CASE WHEN @mark_completed THEN FALSE ELSE enabled END,
+                updated_at = @updated_at
+            WHERE plan_id = @plan_id;
+            """, conn, tx))
+        {
+            updatePlan.Parameters.AddWithValue("@plan_id", request.PlanId);
+            updatePlan.Parameters.Add(new NpgsqlParameter("@last_fire_at", NpgsqlDbType.TimestampTz) { Value = scheduledUtc });
+            updatePlan.Parameters.Add(new NpgsqlParameter("@next_fire_at", NpgsqlDbType.TimestampTz) { Value = nextFireUtc.HasValue ? nextFireUtc.Value : DBNull.Value });
+            updatePlan.Parameters.Add(new NpgsqlParameter("@active_run_id", NpgsqlDbType.Bigint) { Value = nextActiveRunId.HasValue ? nextActiveRunId.Value.Value : DBNull.Value });
+            updatePlan.Parameters.AddWithValue("@mark_completed", request.MarkPlanCompleted);
+            updatePlan.Parameters.Add(new NpgsqlParameter("@updated_at", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
+            await updatePlan.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        return new TriggeredOccurrenceRecord(
+            request.PlanId,
+            scheduledUtc,
+            firedAtUtc,
+            createdRunId,
+            replacedRunId,
+            status);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0 && _ownsDataSource)
+        {
+            await _dataSource.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static async ValueTask<long> AllocateIdInTxAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        string idNamespace,
+        CancellationToken ct)
+    {
+        await using NpgsqlCommand cmd = new("""
+            INSERT INTO runtime.id_allocator (namespace, next_id)
+            VALUES (@ns, 2)
+            ON CONFLICT (namespace) DO UPDATE
+                SET next_id = runtime.id_allocator.next_id + 1
+            RETURNING next_id - 1;
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("@ns", idNamespace);
+        object? result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return Convert.ToInt64(result, CultureInfo.InvariantCulture);
+    }
+
+    private static async ValueTask<(bool IsActive, bool FoundRow, string? ManifestJson, string? OpsMetadataJson)> CheckPinnedVersionActiveInTxAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        SpiderVersionId versionId,
+        bool hasRegisteredVersionsForSpider,
+        CancellationToken ct)
+    {
+        await using NpgsqlCommand cmd = new("""
+            SELECT lifecycle_state, manifest_json, operations_metadata_json
+            FROM runtime.plugin_version
+            WHERE package_id = @package_id
+              AND version = @version
+              AND content_hash = @content_hash
+            FOR SHARE;
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("@package_id", versionId.PackageId);
+        cmd.Parameters.AddWithValue("@version", versionId.Version);
+        cmd.Parameters.AddWithValue("@content_hash", versionId.ContentHash);
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            // Reject missing pinned version whenever the spider has any registered versions in plugin registry.
+            return (!hasRegisteredVersionsForSpider, false, null, null);
+        }
+
+        PluginLifecycleState state = (PluginLifecycleState)reader.GetInt32(0);
+        string manifestJson = reader.GetString(1);
+        string? opsMetaJson = reader.IsDBNull(2) ? null : reader.GetString(2);
+        return (state == PluginLifecycleState.Active, true, manifestJson, opsMetaJson);
+    }
+
+    private static async ValueTask<bool> HasAnyRegisteredSpiderVersionInTxAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        SpiderId spiderId,
+        CancellationToken ct)
+    {
+        await using NpgsqlCommand cmd = new("""
+            SELECT spider_ids_json
+            FROM runtime.plugin_version
+            WHERE is_dev_session = FALSE
+            FOR SHARE;
+            """, conn, tx);
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            string[]? spiderIds = JsonSerializer.Deserialize<string[]>(reader.GetString(0));
+            if (spiderIds is not null &&
+                spiderIds.Any(id => string.Equals(id, spiderId.Value, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static async ValueTask<(SpiderVersionId VersionId, string ManifestJson, string? OpsMetadataJson)?> TryResolveActiveSpiderVersionInTxAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        SpiderId spiderId,
+        CancellationToken ct)
+    {
+        await using NpgsqlCommand cmd = new("""
+            SELECT package_id, version, content_hash, spider_ids_json, manifest_json, operations_metadata_json
+            FROM runtime.plugin_version
+            WHERE lifecycle_state = @active
+              AND is_dev_session = FALSE
+            ORDER BY is_default_active DESC, revision DESC
+            FOR SHARE;
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("@active", (int)PluginLifecycleState.Active);
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            string[]? spiderIds = JsonSerializer.Deserialize<string[]>(reader.GetString(3));
+            if (spiderIds is not null &&
+                spiderIds.Any(id => string.Equals(id, spiderId.Value, StringComparison.Ordinal)))
+            {
+                return (
+                    new SpiderVersionId(reader.GetString(0), reader.GetString(1), reader.GetString(2)),
+                    reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5));
+            }
+        }
+
+        return null;
+    }
+
+    private enum OperationMetadataLookupKind
+    {
+        MetadataMissing = 0,
+        OperationMissing = 1,
+        Verified = 2,
+    }
+
+    private readonly record struct OperationMetadataLookup(
+        OperationMetadataLookupKind Kind,
+        bool IsOpenApi,
+        bool IsRetryable);
+
+    private readonly record struct InMemoryOpKey(
+        string PackageId,
+        string Version,
+        string ContentHash,
+        string SpiderId,
+        string OperationId);
+
+    private static OperationMetadataLookup ResolveOperationMetadataFromPersistence(
+        string? operationsMetadataJson,
+        string? manifestJson,
+        string spiderId,
+        string operationId)
+    {
+        if (!string.IsNullOrWhiteSpace(operationsMetadataJson))
+        {
+            try
+            {
+                using JsonDocument opsDoc = JsonDocument.Parse(operationsMetadataJson);
+                if (TryValidateAndSearchMetadataArray(
+                        opsDoc.RootElement,
+                        spiderId,
+                        operationId,
+                        spiderAlreadyMatched: false,
+                        out bool found,
+                        out bool isOpenApi,
+                        out bool isRetryable))
+                {
+                    return found
+                        ? new OperationMetadataLookup(OperationMetadataLookupKind.Verified, isOpenApi, isRetryable)
+                        : new OperationMetadataLookup(OperationMetadataLookupKind.OperationMissing, IsOpenApi: false, IsRetryable: false);
+                }
+            }
+            catch (JsonException)
+            {
+            }
+
+            // Fail closed on corrupt/incomplete operations_metadata_json without falling back to manifest_json.
+            return new OperationMetadataLookup(OperationMetadataLookupKind.MetadataMissing, IsOpenApi: false, IsRetryable: false);
+        }
+
+        if (!string.IsNullOrWhiteSpace(manifestJson))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(manifestJson);
+                if (doc.RootElement.TryGetProperty("operationMetadata", out JsonElement rootOpMetas) &&
+                    rootOpMetas.ValueKind != JsonValueKind.Null)
+                {
+                    if (TryValidateAndSearchMetadataArray(
+                            rootOpMetas,
+                            spiderId,
+                            operationId,
+                            spiderAlreadyMatched: false,
+                            out bool found,
+                            out bool isOpenApi,
+                            out bool isRetryable))
+                    {
+                        return found
+                            ? new OperationMetadataLookup(OperationMetadataLookupKind.Verified, isOpenApi, isRetryable)
+                            : new OperationMetadataLookup(OperationMetadataLookupKind.OperationMissing, IsOpenApi: false, IsRetryable: false);
+                    }
+
+                    return new OperationMetadataLookup(OperationMetadataLookupKind.MetadataMissing, IsOpenApi: false, IsRetryable: false);
+                }
+
+                if (doc.RootElement.TryGetProperty("spiders", out JsonElement spiders) &&
+                    spiders.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement spider in spiders.EnumerateArray())
+                    {
+                        if (!spider.TryGetProperty("id", out JsonElement idEl) ||
+                            !string.Equals(idEl.GetString(), spiderId, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        if (spider.TryGetProperty("operationMetadata", out JsonElement opMetas) &&
+                            opMetas.ValueKind != JsonValueKind.Null)
+                        {
+                            if (TryValidateAndSearchMetadataArray(
+                                    opMetas,
+                                    spiderId,
+                                    operationId,
+                                    spiderAlreadyMatched: true,
+                                    out bool found,
+                                    out bool isOpenApi,
+                                    out bool isRetryable))
+                            {
+                                return found
+                                    ? new OperationMetadataLookup(OperationMetadataLookupKind.Verified, isOpenApi, isRetryable)
+                                    : new OperationMetadataLookup(OperationMetadataLookupKind.OperationMissing, IsOpenApi: false, IsRetryable: false);
+                            }
+
+                            return new OperationMetadataLookup(OperationMetadataLookupKind.MetadataMissing, IsOpenApi: false, IsRetryable: false);
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return new OperationMetadataLookup(
+            OperationMetadataLookupKind.MetadataMissing,
+            IsOpenApi: false,
+            IsRetryable: false);
+    }
+
+    private static bool TryValidateAndSearchMetadataArray(
+        JsonElement opMetas,
+        string spiderId,
+        string operationId,
+        bool spiderAlreadyMatched,
+        out bool found,
+        out bool isOpenApi,
+        out bool isRetryable)
+    {
+        found = false;
+        isOpenApi = false;
+        isRetryable = false;
+
+        if (opMetas.ValueKind != JsonValueKind.Array || opMetas.GetArrayLength() == 0)
+        {
+            return false;
+        }
+
+        HashSet<(string SpiderId, string OperationId)> seenScopedOps = [];
+        HashSet<string> seenWildcardOps = new(StringComparer.Ordinal);
+        HashSet<string> seenAllOps = new(StringComparer.Ordinal);
+
+        foreach (JsonElement opMeta in opMetas.EnumerateArray())
+        {
+            if (opMeta.ValueKind != JsonValueKind.Object)
+            {
+                found = false;
+                return false;
+            }
+
+            if (!opMeta.TryGetProperty("operationId", out JsonElement opIdEl) ||
+                opIdEl.ValueKind != JsonValueKind.String)
+            {
+                found = false;
+                return false;
+            }
+
+            string? opName = opIdEl.GetString();
+            if (string.IsNullOrWhiteSpace(opName))
+            {
+                found = false;
+                return false;
+            }
+
+            string? entrySpiderId = null;
+            if (opMeta.TryGetProperty("spiderId", out JsonElement entrySpiderEl))
+            {
+                if (entrySpiderEl.ValueKind != JsonValueKind.String)
+                {
+                    found = false;
+                    return false;
+                }
+
+                entrySpiderId = entrySpiderEl.GetString();
+                if (string.IsNullOrWhiteSpace(entrySpiderId))
+                {
+                    found = false;
+                    return false;
+                }
+            }
+
+            if (spiderAlreadyMatched &&
+                entrySpiderId is not null &&
+                !string.Equals(entrySpiderId, spiderId, StringComparison.Ordinal))
+            {
+                found = false;
+                return false;
+            }
+
+            if (!opMeta.TryGetProperty("isOpenApi", out JsonElement openApiEl) ||
+                openApiEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                found = false;
+                return false;
+            }
+
+            if (!opMeta.TryGetProperty("isRetryable", out JsonElement retryEl) ||
+                retryEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                found = false;
+                return false;
+            }
+
+            if (entrySpiderId is null)
+            {
+                if (!seenAllOps.Add(opName))
+                {
+                    found = false;
+                    return false;
+                }
+
+                seenWildcardOps.Add(opName);
+            }
+            else
+            {
+                if (seenWildcardOps.Contains(opName) || !seenScopedOps.Add((entrySpiderId, opName)))
+                {
+                    found = false;
+                    return false;
+                }
+
+                seenAllOps.Add(opName);
+            }
+
+            bool spiderMatches = spiderAlreadyMatched ||
+                entrySpiderId is null ||
+                string.Equals(entrySpiderId, spiderId, StringComparison.Ordinal);
+            if (!found && spiderMatches && string.Equals(opName, operationId, StringComparison.Ordinal))
+            {
+                found = true;
+                isOpenApi = openApiEl.ValueKind == JsonValueKind.True;
+                isRetryable = retryEl.ValueKind == JsonValueKind.True;
+            }
+        }
+
+        return true;
+    }
+
+    private static async ValueTask InsertScheduledSeedTaskInTxAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        RunId runId,
+        string planId,
+        DateTimeOffset scheduledUtc,
+        DateTimeOffset firedAtUtc,
+        CreateRunRequest runRequest,
+        SpiderVersionId effectiveVersion,
+        string targetOperation,
+        byte[]? inputJson,
+        string sourceId,
+        string authorizationScope,
+        int rootMaxAttempts,
+        int configuredPartitionCount,
+        CancellationToken ct)
+    {
+        long taskId = await AllocateIdInTxAsync(conn, tx, "task", ct).ConfigureAwait(false);
+        int partitionCount = Math.Max(1, configuredPartitionCount);
+        await using (NpgsqlCommand partCmd = new(
+            "SELECT COALESCE(MAX(partition_id) + 1, 1) FROM cluster.partition;",
+            conn,
+            tx))
+        {
+            object? scalar = await partCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (scalar is not null and not DBNull)
+            {
+                partitionCount = Math.Max(partitionCount, Convert.ToInt32(scalar, CultureInfo.InvariantCulture));
+            }
+        }
+
+        int effectiveMaxAttempts = Math.Max(1, rootMaxAttempts);
+        RetryPolicy seedRetryPolicy = effectiveMaxAttempts <= 1
+            ? RetryPolicy.None
+            : new RetryPolicy(
+                effectiveMaxAttempts,
+                RetryPolicy.Default.InitialDelay,
+                RetryPolicy.Default.MaxDelay,
+                RetryPolicy.Default.BackoffMultiplier,
+                RetryPolicy.Default.RespectRetryAfter);
+
+        ReadOnlyMemory<byte> payload = inputJson is { Length: > 0 } ? inputJson : "{}"u8.ToArray();
+        TaskSpec seedSpec = new(
+            TaskKind.Operation,
+            runRequest.SpiderId,
+            effectiveVersion,
+            targetOperation,
+            "plan.trigger",
+            payload,
+            largeInputRef: null,
+            declarativeRequest: null,
+            businessKey: $"plan:{planId}:{scheduledUtc.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture)}",
+            tenantId: runRequest.TenantId,
+            solutionId: runRequest.SolutionId,
+            sourceId: sourceId,
+            authorizationScope: authorizationScope,
+            dedupPolicy: DedupPolicy.Default,
+            retryPolicy: seedRetryPolicy);
+
+        byte[] specBytes = TaskSpecJsonCodec.Serialize(seedSpec);
+        byte[] hash = SHA256.HashData(specBytes);
+        UInt128 fp = BinaryPrimitives.ReadUInt128BigEndian(hash.AsSpan(0, 16));
+        (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(fp);
+        int partitionId = partitionCount == 1 ? 0 : (int)((ulong)fp % (uint)partitionCount);
+
+        await using (NpgsqlCommand taskCmd = new("""
+            INSERT INTO runtime.task (
+                task_id, partition_id, run_id, parent_task_id, task_kind, state, priority_bucket,
+                available_at, deadline_at, lease_owner, lease_owner_incarnation,
+                lease_epoch, lease_until, attempt_count, max_attempts, business_key,
+                source_id, authorization_scope, session_affinity_key, target_name, schema_id,
+                spec_json, block_id, block_ordinal, last_error_category, last_error_message, created_at, updated_at)
+            VALUES (
+                @task_id, @partition_id, @run_id, NULL, @task_kind, @ready, 0,
+                @now, NULL, NULL, NULL,
+                0, NULL, 0, @max_attempts, @business_key,
+                @source_id, @auth_scope, NULL, @target_name, 'plan.trigger',
+                @spec_json, NULL, NULL, NULL, NULL, @now, @now);
+            """, conn, tx))
+        {
+            taskCmd.Parameters.AddWithValue("@task_id", taskId);
+            taskCmd.Parameters.AddWithValue("@partition_id", partitionId);
+            taskCmd.Parameters.AddWithValue("@run_id", runId.Value);
+            taskCmd.Parameters.AddWithValue("@task_kind", (int)TaskKind.Operation);
+            taskCmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+            taskCmd.Parameters.AddWithValue("@now", firedAtUtc);
+            taskCmd.Parameters.AddWithValue("@max_attempts", Math.Max(1, seedSpec.RetryPolicy.MaxAttempts));
+            taskCmd.Parameters.Add(new NpgsqlParameter("@business_key", NpgsqlDbType.Text) { Value = (object?)seedSpec.BusinessKey ?? DBNull.Value });
+            taskCmd.Parameters.AddWithValue("@source_id", seedSpec.SourceId);
+            taskCmd.Parameters.AddWithValue("@auth_scope", seedSpec.AuthorizationScope);
+            taskCmd.Parameters.AddWithValue("@target_name", seedSpec.TargetName);
+            taskCmd.Parameters.AddWithValue("@spec_json", specBytes);
+            await taskCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        DedupScope rootScope = new(
+            runRequest.TenantId,
+            DedupScopeKind.Run,
+            runId.Value.ToString(CultureInfo.InvariantCulture),
+            seedSpec.SourceId,
+            seedSpec.AuthorizationScope,
+            seedSpec.TargetName);
+        string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(rootScope);
+
+        await using (NpgsqlCommand keyCmd = new("""
+            INSERT INTO frontier.key_index (
+                scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal, canonical_key, task_id, created_at)
+            VALUES (@scope, @hi, @lo, 0, @key, @task_id, @now)
+            ON CONFLICT (scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal) DO NOTHING;
+            """, conn, tx))
+        {
+            keyCmd.Parameters.AddWithValue("@scope", scopeKey);
+            keyCmd.Parameters.AddWithValue("@hi", fpHi);
+            keyCmd.Parameters.AddWithValue("@lo", fpLo);
+            keyCmd.Parameters.AddWithValue("@key", specBytes);
+            keyCmd.Parameters.AddWithValue("@task_id", taskId);
+            keyCmd.Parameters.AddWithValue("@now", firedAtUtc);
+            await keyCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static TriggerPlanStateRecord ReadPlanState(NpgsqlDataReader reader)
+    {
+        string planId = reader.GetString(0);
+        TenantId tenantId = new(reader.GetString(1));
+        SolutionId solutionId = new(reader.GetString(2));
+        SpiderId spiderId = new(reader.GetString(3));
+        string pkg = reader.GetString(4);
+        string ver = reader.GetString(5);
+        string hash = reader.GetString(6);
+        SpiderVersionId? version = string.IsNullOrEmpty(pkg) || string.IsNullOrEmpty(ver) || string.IsNullOrEmpty(hash)
+            ? null
+            : new SpiderVersionId(pkg, ver, hash);
+        string? cronExpr = reader.IsDBNull(7) ? null : reader.GetString(7);
+        TimeSpan? interval = reader.IsDBNull(8) ? null : TimeSpan.FromMilliseconds(reader.GetInt64(8));
+        DateTimeOffset? oneShotAt = reader.IsDBNull(9) ? null : reader.GetFieldValue<DateTimeOffset>(9).ToUniversalTime();
+        string tzId = reader.GetString(10);
+        bool enabled = reader.GetBoolean(11);
+        MisfirePolicy misfire = (MisfirePolicy)reader.GetInt32(12);
+        OverlapPolicy overlap = (OverlapPolicy)reader.GetInt32(13);
+        int maxCatchUp = reader.GetInt32(14);
+        IReadOnlyList<DateOnly>? excludedDates = DeserializeExcludedDates(reader.GetString(15));
+        long scheduleRevision = reader.GetInt64(16);
+        string? idempotencyPrefix = reader.IsDBNull(17) ? null : reader.GetString(17);
+        DateTimeOffset? nextFireAt = reader.IsDBNull(18) ? null : reader.GetFieldValue<DateTimeOffset>(18).ToUniversalTime();
+        DateTimeOffset? lastFireAt = reader.IsDBNull(19) ? null : reader.GetFieldValue<DateTimeOffset>(19).ToUniversalTime();
+        RunId? activeRunId = reader.IsDBNull(20) ? null : new RunId(reader.GetInt64(20));
+        DateTimeOffset updatedAt = reader.GetFieldValue<DateTimeOffset>(21).ToUniversalTime();
+        string? targetOperation = reader.IsDBNull(22) ? null : reader.GetString(22);
+        ReadOnlyMemory<byte>? inputJson = reader.IsDBNull(23) ? null : reader.GetFieldValue<byte[]>(23);
+        string sourceId = reader.GetString(24);
+        string authorizationScope = reader.GetString(25);
+        bool sealInput = reader.GetBoolean(26);
+        int rootMaxAttempts = Math.Max(1, reader.GetInt32(27));
+
+        TriggerPlanSpec spec = new(
+            planId,
+            tenantId,
+            spiderId,
+            cronExpr,
+            interval,
+            tzId,
+            enabled,
+            solutionId,
+            version,
+            oneShotAt,
+            misfire,
+            overlap,
+            maxCatchUp,
+            excludedDates,
+            scheduleRevision,
+            idempotencyPrefix,
+            targetOperation,
+            inputJson,
+            sourceId,
+            authorizationScope,
+            sealInput,
+            rootMaxAttempts);
+
+        return new TriggerPlanStateRecord(spec, nextFireAt, lastFireAt, activeRunId, updatedAt);
+    }
+
+    private static string SerializeExcludedDates(IReadOnlyList<DateOnly>? dates)
+    {
+        if (dates is null || dates.Count == 0)
+        {
+            return "[]";
+        }
+
+        string[] strings = dates.Select(static d => d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        return JsonSerializer.Serialize(strings);
+    }
+
+    private static IReadOnlyList<DateOnly>? DeserializeExcludedDates(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json) || json == "[]")
+        {
+            return null;
+        }
+
+        string[]? raw = JsonSerializer.Deserialize<string[]>(json);
+        if (raw is null || raw.Length == 0)
+        {
+            return null;
+        }
+
+        List<DateOnly> list = new(raw.Length);
+        foreach (string item in raw)
+        {
+            if (DateOnly.TryParseExact(item, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out DateOnly parsed))
+            {
+                list.Add(parsed);
+            }
+        }
+
+        return list;
+    }
+}

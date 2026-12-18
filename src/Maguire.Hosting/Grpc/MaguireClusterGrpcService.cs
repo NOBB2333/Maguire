@@ -1,0 +1,803 @@
+using System.Globalization;
+using System.Text;
+using Google.Protobuf;
+using Grpc.Core;
+using Maguire.Abstractions;
+using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Models;
+using Maguire.Abstractions.Ports;
+using Maguire.Cluster;
+using Maguire.Hosting.Api;
+
+namespace Maguire.Hosting.Grpc;
+
+/// <summary>
+/// gRPC <c>MaguireClusterControl</c> endpoint implementing worker registration, heartbeats,
+/// partition lease acquisition/renewal, capability discovery, run event streaming, and
+/// cluster data-plane task claim/renew/release/commit RPCs
+/// (<c>TECHNICAL-SPEC.md</c> §12.4, §13.1, <c>ADR-0006</c>, <c>ADR-0015</c>, <c>Q-07</c>).
+/// </summary>
+internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireClusterControlBase
+{
+    private readonly IClusterCoordinator _coordinator;
+    private readonly IOpenControlStore _openControlStore;
+    private readonly IRunStore _runStore;
+    private readonly MaguireApiSecurityOptions _securityOptions;
+    private readonly IFrontierStore? _frontierStore;
+
+    public MaguireClusterGrpcService(
+        IClusterCoordinator coordinator,
+        IOpenControlStore openControlStore,
+        IRunStore runStore,
+        MaguireApiSecurityOptions securityOptions,
+        IFrontierStore? frontierStore = null)
+    {
+        _coordinator = coordinator;
+        _openControlStore = openControlStore;
+        _runStore = runStore;
+        _securityOptions = securityOptions;
+        _frontierStore = frontierStore;
+    }
+
+    public override async Task<RegisterWorkerReply> RegisterWorker(
+        RegisterWorkerRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "worker_id and positive incarnation are required."));
+        }
+
+        List<SpiderVersionId> versions = [];
+        foreach (string raw in request.PluginVersions)
+        {
+            if (TryParsePluginVersion(raw, out SpiderVersionId? parsed) && parsed is not null)
+            {
+                versions.Add(parsed);
+            }
+        }
+
+        WorkerState state = await _coordinator.RegisterWorkerAsync(
+            new WorkerIdentity(new WorkerId(request.WorkerId.Trim()), request.Incarnation),
+            versions,
+            context.CancellationToken).ConfigureAwait(false);
+
+        return new RegisterWorkerReply
+        {
+            State = state.ToString(),
+            ConfigRevision = 1,
+        };
+    }
+
+    public override async Task<HeartbeatReply> Heartbeat(
+        HeartbeatRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "worker_id and positive incarnation are required."));
+        }
+
+        bool accepted = await _coordinator.HeartbeatAsync(
+            new WorkerIdentity(new WorkerId(request.WorkerId.Trim()), request.Incarnation),
+            request.TelemetrySequence,
+            context.CancellationToken).ConfigureAwait(false);
+
+        return new HeartbeatReply { Accepted = accepted };
+    }
+
+    public override async Task<AcquirePartitionReply> AcquirePartition(
+        AcquirePartitionRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.PartitionId < 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id, positive incarnation, and non-negative partition_id are required."));
+        }
+
+        TimeSpan lease = request.LeaseDurationMs > 0
+            ? TimeSpan.FromMilliseconds(request.LeaseDurationMs)
+            : TimeSpan.FromSeconds(30);
+
+        PartitionOwnership? owned = await _coordinator.AcquirePartitionAsync(
+            new PartitionId(request.PartitionId),
+            new WorkerIdentity(new WorkerId(request.WorkerId.Trim()), request.Incarnation),
+            lease,
+            context.CancellationToken).ConfigureAwait(false);
+
+        if (owned is null)
+        {
+            return new AcquirePartitionReply
+            {
+                Acquired = false,
+                PartitionId = request.PartitionId,
+            };
+        }
+
+        return new AcquirePartitionReply
+        {
+            Acquired = true,
+            PartitionId = owned.PartitionId.Value,
+            OwnerWorkerId = owned.OwnerWorkerId.Value,
+            OwnerEpoch = owned.OwnerEpoch.Value,
+            LeaseExpiresAtUtc = owned.LeaseExpiresAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            Phase = owned.Phase.ToString(),
+        };
+    }
+
+    public override async Task<RenewPartitionReply> RenewPartition(
+        RenewPartitionRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.ExpectedEpoch <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id, incarnation, and expected_epoch are required."));
+        }
+
+        TimeSpan ext = request.LeaseExtensionMs > 0
+            ? TimeSpan.FromMilliseconds(request.LeaseExtensionMs)
+            : TimeSpan.FromSeconds(30);
+
+        PartitionOwnership? renewed = await _coordinator.RenewPartitionAsync(
+            new PartitionId(request.PartitionId),
+            new WorkerIdentity(new WorkerId(request.WorkerId.Trim()), request.Incarnation),
+            new OwnerEpoch(request.ExpectedEpoch),
+            ext,
+            context.CancellationToken).ConfigureAwait(false);
+
+        if (renewed is null)
+        {
+            return new RenewPartitionReply { Renewed = false };
+        }
+
+        return new RenewPartitionReply
+        {
+            Renewed = true,
+            OwnerEpoch = renewed.OwnerEpoch.Value,
+            LeaseExpiresAtUtc = renewed.LeaseExpiresAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+        };
+    }
+
+    public override Task<GetCapabilitiesReply> GetCapabilities(
+        GetCapabilitiesRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: false);
+
+        GetCapabilitiesReply reply = new()
+        {
+            ProductName = MaguireFrameworkVersion.ProductName,
+            TargetFramework = MaguireFrameworkVersion.TargetFramework,
+            ProtocolVersion = "v1",
+        };
+        reply.Capabilities.Add("rest-v1");
+        reply.Capabilities.Add("sse-last-event-id");
+        reply.Capabilities.Add("grpc-cluster-v1");
+        reply.Capabilities.Add("grpc-dataplane-v1");
+        reply.Capabilities.Add("prometheus-metrics");
+        reply.Capabilities.Add("collectible-alc-plugins");
+        return Task.FromResult(reply);
+    }
+
+    public override async Task WatchRun(
+        WatchRunRequest request,
+        IServerStreamWriter<WatchRunEvent> responseStream,
+        ServerCallContext context)
+    {
+        CallerPrincipal caller = AuthenticateCaller(context, requireClusterWrite: false);
+
+        if (!RunId.TryParse(request.RunId, CultureInfo.InvariantCulture, out RunId runId))
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid decimal run_id."));
+        }
+
+        RunRecord? run = await _runStore.GetRunAsync(runId, context.CancellationToken).ConfigureAwait(false);
+        if (run is null)
+        {
+            throw new RpcException(new Status(StatusCode.NotFound, $"Run '{request.RunId}' was not found."));
+        }
+
+        if (!caller.CanAccessTenant(run.TenantId))
+        {
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Access to another tenant's run stream is forbidden."));
+        }
+
+        long cursor = Math.Max(0L, request.AfterEventSeq);
+        while (!context.CancellationToken.IsCancellationRequested)
+        {
+            IReadOnlyList<RunEventRecord> events = await _openControlStore
+                .QueryRunEventsAsync(runId, cursor, 100, context.CancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (RunEventRecord ev in events)
+            {
+                cursor = ev.EventSeq;
+                await responseStream.WriteAsync(new WatchRunEvent
+                {
+                    EventSeq = ev.EventSeq,
+                    RunId = ev.RunId.ToString(),
+                    EventType = ev.EventType,
+                    PayloadJson = Encoding.UTF8.GetString(ev.PayloadUtf8Json.Span),
+                    OccurredAtUtc = ev.OccurredAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                }, context.CancellationToken).ConfigureAwait(false);
+            }
+
+            await Task.Delay(100, context.CancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public override async Task<PullTasksGrpcReply> PullTasks(
+        PullTasksGrpcRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+        IFrontierStore frontier = RequireFrontierStore();
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.PartitionId < 0 || request.MaxBatch <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id, positive incarnation, non-negative partition_id, and positive max_batch are required."));
+        }
+
+        RunId? runId = null;
+        if (!string.IsNullOrWhiteSpace(request.RunId))
+        {
+            if (!RunId.TryParse(request.RunId, CultureInfo.InvariantCulture, out RunId parsedRunId))
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid decimal run_id."));
+            }
+
+            runId = parsedRunId;
+        }
+
+        TaskKind[]? allowedKinds = null;
+        if (request.AllowedKinds.Count > 0)
+        {
+            allowedKinds = new TaskKind[request.AllowedKinds.Count];
+            for (int i = 0; i < request.AllowedKinds.Count; i++)
+            {
+                TaskKind kind = (TaskKind)request.AllowedKinds[i];
+                if (!Enum.IsDefined(kind))
+                {
+                    throw new RpcException(new Status(StatusCode.InvalidArgument, $"Invalid TaskKind {request.AllowedKinds[i]}."));
+                }
+
+                allowedKinds[i] = kind;
+            }
+        }
+
+        List<SpiderVersionId>? availableVersions = null;
+        if (request.AvailablePluginVersions.Count > 0)
+        {
+            availableVersions = new List<SpiderVersionId>(request.AvailablePluginVersions.Count);
+            foreach (string raw in request.AvailablePluginVersions)
+            {
+                if (TryParsePluginVersion(raw, out SpiderVersionId? parsed) && parsed is not null)
+                {
+                    availableVersions.Add(parsed);
+                }
+            }
+        }
+
+        WorkerIdentity worker = new(new WorkerId(request.WorkerId.Trim()), request.Incarnation);
+        int partitionId = request.HasPartitionFence ? request.FencedPartitionId : request.PartitionId;
+        if (partitionId < 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "fenced_partition_id must be non-negative."));
+        }
+
+        TaskClaimRequest claimRequest = new(
+            new PartitionId(partitionId),
+            worker,
+            request.MaxBatch,
+            allowedKinds,
+            runId,
+            availableVersions);
+
+        TimeSpan leaseDuration = request.LeaseDurationMs > 0
+            ? TimeSpan.FromMilliseconds(request.LeaseDurationMs)
+            : TimeSpan.FromSeconds(30);
+
+        IReadOnlyList<LeasedTask> leased;
+        if (request.HasPartitionFence && frontier is IPartitionFencedFrontierStore fencedStore)
+        {
+            if (request.FencedOwnerEpoch <= 0)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "fenced_owner_epoch must be positive when has_partition_fence is true."));
+            }
+
+            leased = await fencedStore.ClaimFencedAsync(
+                claimRequest,
+                worker.WorkerId,
+                new OwnerEpoch(request.FencedOwnerEpoch),
+                leaseDuration,
+                context.CancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            leased = await frontier.ClaimAsync(claimRequest, leaseDuration, context.CancellationToken).ConfigureAwait(false);
+        }
+
+        PullTasksGrpcReply reply = new();
+        foreach (LeasedTask task in leased)
+        {
+            reply.Tasks.Add(ToGrpc(task));
+        }
+
+        return reply;
+    }
+
+    public override async Task<RenewLeasesGrpcReply> RenewLeases(
+        RenewLeasesGrpcRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+        IFrontierStore frontier = RequireFrontierStore();
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id and positive incarnation are required."));
+        }
+
+        List<LeaseRenewItem> items = new(request.Leases.Count);
+        foreach (LeaseRenewItemGrpc item in request.Leases)
+        {
+            if (item.TaskId <= 0 || item.AttemptEpoch <= 0)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "Each lease renewal item requires positive task_id and attempt_epoch."));
+            }
+
+            items.Add(new LeaseRenewItem(new GlobalTaskId(item.TaskId), new AttemptEpoch(item.AttemptEpoch)));
+        }
+
+        TimeSpan extension = request.LeaseExtensionMs > 0
+            ? TimeSpan.FromMilliseconds(request.LeaseExtensionMs)
+            : TimeSpan.FromSeconds(30);
+
+        IReadOnlyList<LeaseRenewResult> results = await frontier.RenewLeasesAsync(
+            new WorkerIdentity(new WorkerId(request.WorkerId.Trim()), request.Incarnation),
+            items,
+            extension,
+            context.CancellationToken).ConfigureAwait(false);
+
+        RenewLeasesGrpcReply reply = new();
+        foreach (LeaseRenewResult r in results)
+        {
+            reply.Results.Add(new LeaseRenewResultGrpc
+            {
+                TaskId = r.TaskId.Value,
+                AttemptEpoch = r.AttemptEpoch.Value,
+                Renewed = r.Renewed,
+                RejectionReason = r.RejectionReason ?? string.Empty,
+            });
+        }
+
+        return reply;
+    }
+
+    public override async Task<ReleaseTaskGrpcReply> ReleaseTask(
+        ReleaseTaskGrpcRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+        IFrontierStore frontier = RequireFrontierStore();
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.TaskId <= 0 || request.AttemptEpoch <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id, positive incarnation, task_id, and attempt_epoch are required."));
+        }
+
+        AttemptOutcomeKind outcomeKind = (AttemptOutcomeKind)request.OutcomeKind;
+        if (!Enum.IsDefined(outcomeKind))
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, $"Invalid outcome_kind {request.OutcomeKind}."));
+        }
+
+        AttemptOutcome outcome = new(
+            outcomeKind,
+            TaskEffects.Empty,
+            string.IsNullOrWhiteSpace(request.ErrorCategory) ? null : request.ErrorCategory,
+            string.IsNullOrWhiteSpace(request.ErrorMessage) ? null : request.ErrorMessage,
+            request.RetryDelayMs >= 0 ? TimeSpan.FromMilliseconds(request.RetryDelayMs) : null,
+            DateTimeOffset.UtcNow);
+
+        bool released = await frontier.ReleaseOrFailAsync(
+            new GlobalTaskId(request.TaskId),
+            new AttemptEpoch(request.AttemptEpoch),
+            outcome,
+            context.CancellationToken).ConfigureAwait(false);
+
+        return new ReleaseTaskGrpcReply { Released = released };
+    }
+
+    public override async Task<CommitBatchGrpcReply> CommitBatch(
+        CommitBatchGrpcRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+        IFrontierStore frontier = RequireFrontierStore();
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id and positive incarnation are required."));
+        }
+
+        List<CommitBatchItem> items = new(request.Items.Count);
+        foreach (CommitBatchItemGrpc item in request.Items)
+        {
+            items.Add(FromGrpc(item));
+        }
+
+        IReadOnlyList<CommitItemResult> results;
+        if (request.HasPartitionFence && frontier is IPartitionFencedFrontierStore fencedStore)
+        {
+            if (request.FencedPartitionId < 0 || request.FencedOwnerEpoch <= 0)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "Non-negative fenced_partition_id and positive fenced_owner_epoch are required."));
+            }
+
+            results = await fencedStore.CommitBatchFencedAsync(
+                new PartitionId(request.FencedPartitionId),
+                new WorkerId(request.WorkerId.Trim()),
+                new OwnerEpoch(request.FencedOwnerEpoch),
+                items,
+                outgoingTransfers: null,
+                context.CancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            results = await frontier.CommitBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+        }
+
+        CommitBatchGrpcReply reply = new();
+        foreach (CommitItemResult r in results)
+        {
+            reply.Results.Add(new CommitItemResultGrpc
+            {
+                TaskId = r.TaskId.Value,
+                AttemptEpoch = r.AttemptEpoch.Value,
+                Committed = r.Committed,
+                RejectionReason = r.RejectionReason ?? string.Empty,
+            });
+
+            if (r.Committed)
+            {
+                reply.AcceptedTaskIds.Add(r.TaskId.Value);
+            }
+            else if (IsFencingRejection(r.RejectionReason))
+            {
+                reply.FencedTaskIds.Add(r.TaskId.Value);
+            }
+            else
+            {
+                reply.RejectedTaskIds.Add(r.TaskId.Value);
+            }
+        }
+
+        return reply;
+    }
+
+    private IFrontierStore RequireFrontierStore() =>
+        _frontierStore ?? throw new RpcException(new Status(StatusCode.FailedPrecondition, "Frontier store is not configured on this gRPC host."));
+
+    private static bool IsFencingRejection(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            return false;
+        }
+
+        return reason.Contains("fenc", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("epoch", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("lease", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("generation", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("owner", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("incarnation", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static LeasedTaskGrpc ToGrpc(LeasedTask task) =>
+        new()
+        {
+            TaskId = task.TaskId.Value,
+            AttemptEpoch = task.AttemptEpoch.Value,
+            LeaseExpiresAtUtc = task.LeaseExpiresAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            Spec = ToGrpc(task.Spec),
+            RunId = task.RunId?.Value ?? 0,
+            RunGeneration = task.RunGeneration?.Value ?? 0,
+        };
+
+    private static TaskSpecGrpc ToGrpc(TaskSpec spec)
+    {
+        TaskSpecGrpc grpc = new()
+        {
+            Kind = (int)spec.Kind,
+            SpiderId = spec.SpiderId.Value,
+            Version = spec.SpiderVersion.ToString(),
+            TargetName = spec.TargetName,
+            InputTypeName = spec.SchemaId,
+            InputBytes = ByteString.CopyFrom(spec.InputUtf8Json.Span),
+            DeclarativeRequestJson = spec.DeclarativeRequest is null ? string.Empty : ClusterRequestSpecJsonCodec.Serialize(spec.DeclarativeRequest),
+            BusinessKey = spec.BusinessKey ?? string.Empty,
+            TenantId = spec.TenantId.Value,
+            SolutionId = spec.SolutionId.Value,
+            SourceId = spec.SourceId,
+            AuthorizationScope = spec.AuthorizationScope,
+            SessionAffinityKey = spec.SessionAffinityKey ?? string.Empty,
+            Priority = spec.Priority,
+            MaxAttempts = spec.RetryPolicy.MaxAttempts,
+            PartitionId = 0,
+            ParentTaskId = spec.ParentTaskId?.Value ?? 0,
+            Depth = 0,
+            DueAtUtc = spec.DueAtUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture) ?? string.Empty,
+            DeadlineUtc = spec.DeadlineUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture) ?? string.Empty,
+            DedupPolicy = new DedupPolicyGrpc
+            {
+                ScopeKind = (int)spec.DedupPolicy.ScopeKind,
+                Enabled = spec.DedupPolicy.Enabled,
+                CustomScopeId = spec.DedupPolicy.CustomScopeId ?? string.Empty,
+                RefreshIntervalMs = spec.DedupPolicy.RefreshInterval.HasValue ? (long)spec.DedupPolicy.RefreshInterval.Value.TotalMilliseconds : -1L,
+            },
+            RetryPolicy = new RetryPolicyGrpc
+            {
+                MaxAttempts = spec.RetryPolicy.MaxAttempts,
+                InitialDelayMs = (long)spec.RetryPolicy.InitialDelay.TotalMilliseconds,
+                MaxDelayMs = (long)spec.RetryPolicy.MaxDelay.TotalMilliseconds,
+                BackoffMultiplier = spec.RetryPolicy.BackoffMultiplier,
+                RespectRetryAfter = spec.RetryPolicy.RespectRetryAfter,
+                MaxTotalDurationMs = spec.RetryPolicy.MaxTotalDuration.HasValue ? (long)spec.RetryPolicy.MaxTotalDuration.Value.TotalMilliseconds : -1L,
+            },
+        };
+
+        if (spec.LargeInputRef is not null)
+        {
+            grpc.LargeInputRef = new StoredObjectRefGrpc
+            {
+                StoreId = spec.LargeInputRef.StoreId,
+                Bucket = spec.LargeInputRef.Bucket,
+                Key = spec.LargeInputRef.Key,
+                Digest = spec.LargeInputRef.Digest?.Value ?? string.Empty,
+                LengthBytes = spec.LargeInputRef.LengthBytes,
+                ContentType = spec.LargeInputRef.ContentType ?? string.Empty,
+                VersionId = spec.LargeInputRef.VersionId ?? string.Empty,
+            };
+        }
+
+        return grpc;
+    }
+
+    private static CommitBatchItem FromGrpc(CommitBatchItemGrpc item)
+    {
+        if (item.TaskId <= 0 || item.AttemptEpoch <= 0 || item.RunGeneration <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "CommitBatch item requires positive task_id, attempt_epoch, and run_generation."));
+        }
+
+        AttemptOutcomeKind outcomeKind = (AttemptOutcomeKind)item.OutcomeKind;
+        if (!Enum.IsDefined(outcomeKind))
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, $"Invalid outcome_kind {item.OutcomeKind}."));
+        }
+
+        ResultEffect[] results = new ResultEffect[item.Results.Count];
+        for (int i = 0; i < item.Results.Count; i++)
+        {
+            ResultEffectGrpc r = item.Results[i];
+            results[i] = new ResultEffect(
+                r.SchemaId,
+                r.PayloadUtf8Json.ToByteArray(),
+                string.IsNullOrWhiteSpace(r.BusinessKey) ? null : r.BusinessKey,
+                string.IsNullOrWhiteSpace(r.IdempotencyKey) ? null : r.IdempotencyKey);
+        }
+
+        ChildTaskEffect[] childTasks = new ChildTaskEffect[item.ChildTasks.Count];
+        for (int i = 0; i < item.ChildTasks.Count; i++)
+        {
+            ChildTaskEffectGrpc c = item.ChildTasks[i];
+            TaskSpec spec = FromGrpc(c.Task);
+            DedupKey? explicitKey = null;
+            if (c.ExplicitDedupKey is { } k && !string.IsNullOrWhiteSpace(k.TenantId))
+            {
+                DedupScope scope = new(
+                    new TenantId(k.TenantId),
+                    (DedupScopeKind)k.ScopeKind,
+                    k.ScopeId,
+                    k.SourceId,
+                    k.AuthorizationScope,
+                    k.TaskKind);
+                UInt128 fp = new(k.FingerprintHigh, k.FingerprintLow);
+                explicitKey = new DedupKey(scope, k.CanonicalKeyBytes.ToByteArray(), fp);
+            }
+
+            childTasks[i] = new ChildTaskEffect(spec, explicitKey);
+        }
+
+        StagedAssetCommitRecord[] stagedAssets = new StagedAssetCommitRecord[item.AssetRefs.Count];
+        for (int i = 0; i < item.AssetRefs.Count; i++)
+        {
+            StagedAssetCommitGrpc a = item.AssetRefs[i];
+            stagedAssets[i] = new StagedAssetCommitRecord(
+                a.ObjectId,
+                new TenantId(a.TenantId),
+                a.StoreId,
+                a.StorageKey,
+                a.ContentSha256,
+                a.SizeBytes,
+                a.ContentType,
+                string.IsNullOrWhiteSpace(a.FileName) ? null : a.FileName,
+                string.IsNullOrWhiteSpace(a.BusinessKey) ? null : a.BusinessKey,
+                a.IdempotencyKey,
+                string.IsNullOrWhiteSpace(a.Bucket) ? "assets" : a.Bucket,
+                string.IsNullOrWhiteSpace(a.SourceUri) ? null : a.SourceUri,
+                string.IsNullOrWhiteSpace(a.AuthorizationScope) ? null : a.AuthorizationScope,
+                string.IsNullOrWhiteSpace(a.Etag) ? null : a.Etag);
+        }
+
+        DomainEventEffect[] domainEvents = new DomainEventEffect[item.OutboxEvents.Count];
+        for (int i = 0; i < item.OutboxEvents.Count; i++)
+        {
+            DomainEventEffectGrpc e = item.OutboxEvents[i];
+            DateTimeOffset occurredAt = string.IsNullOrWhiteSpace(e.OccurredAtUtc)
+                ? DateTimeOffset.UtcNow
+                : DateTimeOffset.Parse(e.OccurredAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+            domainEvents[i] = new DomainEventEffect(
+                new EventId(e.EventId),
+                e.EventType,
+                e.PayloadUtf8Json.ToByteArray(),
+                occurredAt);
+        }
+
+        CheckpointEffect[] checkpoints = new CheckpointEffect[item.Checkpoints.Count];
+        for (int i = 0; i < item.Checkpoints.Count; i++)
+        {
+            CheckpointEffectGrpc cp = item.Checkpoints[i];
+            checkpoints[i] = new CheckpointEffect(cp.CursorName, cp.CursorStateUtf8Json.ToByteArray(), cp.SequenceNumber);
+        }
+
+        TaskEffects effects = new(
+            results,
+            childTasks,
+            Array.Empty<RemoteAssetEffect>(),
+            Array.Empty<InlineAssetEffect>(),
+            domainEvents,
+            checkpoints,
+            stagedAssets);
+
+        DateTimeOffset completedAt = string.IsNullOrWhiteSpace(item.CompletedAtUtc)
+            ? DateTimeOffset.UtcNow
+            : DateTimeOffset.Parse(item.CompletedAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
+        AttemptOutcome outcome = new(
+            outcomeKind,
+            effects,
+            string.IsNullOrWhiteSpace(item.ErrorCategory) ? null : item.ErrorCategory,
+            string.IsNullOrWhiteSpace(item.ErrorMessage) ? null : item.ErrorMessage,
+            item.RetryDelayMs >= 0 ? TimeSpan.FromMilliseconds(item.RetryDelayMs) : null,
+            completedAt);
+
+        return new CommitBatchItem(
+            new GlobalTaskId(item.TaskId),
+            new AttemptEpoch(item.AttemptEpoch),
+            new RunGeneration(item.RunGeneration),
+            outcome);
+    }
+
+    private static TaskSpec FromGrpc(TaskSpecGrpc grpc)
+    {
+        if (!TryParsePluginVersion(grpc.Version, out SpiderVersionId? version) || version is null)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, $"Invalid SpiderVersionId '{grpc.Version}'."));
+        }
+
+        StoredObjectRef? largeInputRef = null;
+        if (grpc.LargeInputRef is not null && !string.IsNullOrWhiteSpace(grpc.LargeInputRef.StoreId))
+        {
+            largeInputRef = new StoredObjectRef(
+                grpc.LargeInputRef.StoreId,
+                grpc.LargeInputRef.Bucket,
+                grpc.LargeInputRef.Key,
+                string.IsNullOrWhiteSpace(grpc.LargeInputRef.Digest) ? null : new AssetId(grpc.LargeInputRef.Digest),
+                grpc.LargeInputRef.LengthBytes,
+                string.IsNullOrWhiteSpace(grpc.LargeInputRef.ContentType) ? null : grpc.LargeInputRef.ContentType,
+                string.IsNullOrWhiteSpace(grpc.LargeInputRef.VersionId) ? null : grpc.LargeInputRef.VersionId);
+        }
+
+        RequestSpec? declarativeRequest = string.IsNullOrWhiteSpace(grpc.DeclarativeRequestJson)
+            ? null
+            : ClusterRequestSpecJsonCodec.Deserialize(grpc.DeclarativeRequestJson);
+
+        DedupPolicy dedup = grpc.DedupPolicy is null
+            ? DedupPolicy.Default
+            : new DedupPolicy(
+                (DedupScopeKind)grpc.DedupPolicy.ScopeKind,
+                grpc.DedupPolicy.Enabled,
+                string.IsNullOrWhiteSpace(grpc.DedupPolicy.CustomScopeId) ? null : grpc.DedupPolicy.CustomScopeId,
+                grpc.DedupPolicy.RefreshIntervalMs >= 0 ? TimeSpan.FromMilliseconds(grpc.DedupPolicy.RefreshIntervalMs) : null);
+
+        RetryPolicy retry = grpc.RetryPolicy is null
+            ? new RetryPolicy(Math.Max(1, grpc.MaxAttempts), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30))
+            : new RetryPolicy(
+                grpc.RetryPolicy.MaxAttempts,
+                TimeSpan.FromMilliseconds(grpc.RetryPolicy.InitialDelayMs),
+                TimeSpan.FromMilliseconds(grpc.RetryPolicy.MaxDelayMs),
+                grpc.RetryPolicy.BackoffMultiplier,
+                grpc.RetryPolicy.RespectRetryAfter,
+                grpc.RetryPolicy.MaxTotalDurationMs >= 0 ? TimeSpan.FromMilliseconds(grpc.RetryPolicy.MaxTotalDurationMs) : null);
+
+        DateTimeOffset? dueAt = string.IsNullOrWhiteSpace(grpc.DueAtUtc)
+            ? null
+            : DateTimeOffset.Parse(grpc.DueAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        DateTimeOffset? deadline = string.IsNullOrWhiteSpace(grpc.DeadlineUtc)
+            ? null
+            : DateTimeOffset.Parse(grpc.DeadlineUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
+        return new TaskSpec(
+            (TaskKind)grpc.Kind,
+            new SpiderId(grpc.SpiderId),
+            version,
+            grpc.TargetName,
+            grpc.InputTypeName,
+            grpc.InputBytes.ToByteArray(),
+            largeInputRef,
+            declarativeRequest,
+            string.IsNullOrWhiteSpace(grpc.BusinessKey) ? null : grpc.BusinessKey,
+            new TenantId(grpc.TenantId),
+            new SolutionId(grpc.SolutionId),
+            grpc.SourceId,
+            grpc.AuthorizationScope,
+            string.IsNullOrWhiteSpace(grpc.SessionAffinityKey) ? null : grpc.SessionAffinityKey,
+            grpc.Priority,
+            dueAt,
+            deadline,
+            dedup,
+            retry,
+            grpc.ParentTaskId > 0 ? new GlobalTaskId(grpc.ParentTaskId) : null);
+    }
+
+    private CallerPrincipal AuthenticateCaller(ServerCallContext context, bool requireClusterWrite)
+    {
+        if (_securityOptions.ApiKeys.Count == 0)
+        {
+            throw new RpcException(new Status(StatusCode.Unauthenticated, "Cluster gRPC authentication failed: no API keys are configured (fail-closed)."));
+        }
+
+        string? token = MaguireAuthHttpContextExtensions.ExtractCredentialToken(context.GetHttpContext().Request);
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            Metadata.Entry? authEntry = context.RequestHeaders.FirstOrDefault(
+                static h => string.Equals(h.Key, "authorization", StringComparison.OrdinalIgnoreCase));
+            if (authEntry is not null && authEntry.Value.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                token = authEntry.Value[7..].Trim();
+            }
+            else
+            {
+                Metadata.Entry? keyEntry = context.RequestHeaders.FirstOrDefault(
+                    static h => string.Equals(h.Key, "x-maguire-api-key", StringComparison.OrdinalIgnoreCase));
+                token = keyEntry?.Value.Trim();
+            }
+        }
+
+        if (!_securityOptions.TryAuthenticate(token, out CallerPrincipal? principal) || principal is null)
+        {
+            throw new RpcException(new Status(StatusCode.Unauthenticated, "Valid cluster credentials required."));
+        }
+
+        if (requireClusterWrite && !principal.HasScope("cluster:write"))
+        {
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Caller lacks cluster:write permission."));
+        }
+
+        return principal;
+    }
+
+    internal static bool TryParsePluginVersion(string? raw, out SpiderVersionId? parsed) =>
+        ClusterRequestSpecJsonCodec.TryParseSpiderVersion(raw, out parsed);
+}

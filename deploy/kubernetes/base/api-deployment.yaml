@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maguire-api
+  namespace: maguire
+  labels:
+    app.kubernetes.io/name: maguire-api
+    app.kubernetes.io/component: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: maguire-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maguire-api
+        app.kubernetes.io/component: api
+    spec:
+      terminationGracePeriodSeconds: 45
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: maguire-api
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: maguire-api
+          image: ghcr.io/maguire-framework/maguire-host:1.0.0
+          args:
+            - serve
+            - --role
+            - api
+            - --storage
+            - postgres
+            - --connection
+            - $(MAGUIRE_PG_CONNECTION)
+            - --packages-root
+            - /var/lib/maguire/packages
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8080"
+            - --grpc-port
+            - "8081"
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: grpc
+              containerPort: 8081
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          env:
+            - name: MAGUIRE_PG_CONNECTION
+              valueFrom:
+                secretKeyRef:
+                  name: maguire-runtime-secrets
+                  key: pg-connection-string
+            - name: MAGUIRE_API_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: maguire-runtime-secrets
+                  key: api-keys
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: packages
+              mountPath: /var/lib/maguire/packages
+      volumes:
+        - name: packages
+          emptyDir: {}

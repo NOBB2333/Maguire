@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\Maguire.Abstractions\Maguire.Abstractions.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.Net.Client" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="All" />
+    <PackageReference Include="System.IO.Hashing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="..\Maguire.Hosting\Protos\maguire_cluster.proto"
+              GrpcServices="Client"
+              Link="Protos\maguire_cluster.proto"
+              Access="Internal" />
+  </ItemGroup>
+
+  <Target Name="_RewriteClusterProtoNamespace" BeforeTargets="Protobuf_BeforeCompile">
+    <PropertyGroup>
+      <_ClusterProtoSrc>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\Maguire.Hosting\Protos\maguire_cluster.proto'))</_ClusterProtoSrc>
+      <_ClusterProtoDst>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)maguire_cluster.proto'))</_ClusterProtoDst>
+      <_ClusterProtoText>$([System.IO.File]::ReadAllText('$(_ClusterProtoSrc)').Replace('option csharp_namespace = "Maguire.Hosting.Grpc";', 'option csharp_namespace = "Maguire.Cluster.Grpc.Internal";'))</_ClusterProtoText>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <WriteLinesToFile File="$(_ClusterProtoDst)"
+                      Lines="$([MSBuild]::Escape('$(_ClusterProtoText)'))"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Protobuf Remove="..\Maguire.Hosting\Protos\maguire_cluster.proto" />
+      <Protobuf Include="$(IntermediateOutputPath)maguire_cluster.proto"
+                GrpcServices="Client"
+                Access="Internal" />
+    </ItemGroup>
+  </Target>
+</Project>

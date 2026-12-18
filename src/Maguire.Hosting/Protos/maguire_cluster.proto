@@ -1,0 +1,304 @@
+syntax = "proto3";
+
+option csharp_namespace = "Maguire.Hosting.Grpc";
+
+package maguire.cluster.v1;
+
+service MaguireClusterControl {
+  rpc RegisterWorker (RegisterWorkerRequest) returns (RegisterWorkerReply);
+  rpc Heartbeat (HeartbeatRequest) returns (HeartbeatReply);
+  rpc AcquirePartition (AcquirePartitionRequest) returns (AcquirePartitionReply);
+  rpc RenewPartition (RenewPartitionRequest) returns (RenewPartitionReply);
+  rpc GetCapabilities (GetCapabilitiesRequest) returns (GetCapabilitiesReply);
+  rpc WatchRun (WatchRunRequest) returns (stream WatchRunEvent);
+
+  rpc PullTasks (PullTasksGrpcRequest) returns (PullTasksGrpcReply);
+  rpc RenewLeases (RenewLeasesGrpcRequest) returns (RenewLeasesGrpcReply);
+  rpc ReleaseTask (ReleaseTaskGrpcRequest) returns (ReleaseTaskGrpcReply);
+  rpc CommitBatch (CommitBatchGrpcRequest) returns (CommitBatchGrpcReply);
+}
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  int64 incarnation = 2;
+  repeated string plugin_versions = 3;
+}
+
+message RegisterWorkerReply {
+  string state = 1;
+  int64 config_revision = 2;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  int64 incarnation = 2;
+  int64 telemetry_sequence = 3;
+}
+
+message HeartbeatReply {
+  bool accepted = 1;
+}
+
+message AcquirePartitionRequest {
+  int32 partition_id = 1;
+  string worker_id = 2;
+  int64 incarnation = 3;
+  int64 lease_duration_ms = 4;
+}
+
+message AcquirePartitionReply {
+  bool acquired = 1;
+  int32 partition_id = 2;
+  string owner_worker_id = 3;
+  int64 owner_epoch = 4;
+  string lease_expires_at_utc = 5;
+  string phase = 6;
+}
+
+message RenewPartitionRequest {
+  int32 partition_id = 1;
+  string worker_id = 2;
+  int64 incarnation = 3;
+  int64 expected_epoch = 4;
+  int64 lease_extension_ms = 5;
+}
+
+message RenewPartitionReply {
+  bool renewed = 1;
+  int64 owner_epoch = 2;
+  string lease_expires_at_utc = 3;
+}
+
+message GetCapabilitiesRequest {
+}
+
+message GetCapabilitiesReply {
+  string product_name = 1;
+  string target_framework = 2;
+  string protocol_version = 3;
+  repeated string capabilities = 4;
+}
+
+message WatchRunRequest {
+  string run_id = 1;
+  int64 after_event_seq = 2;
+}
+
+message WatchRunEvent {
+  int64 event_seq = 1;
+  string run_id = 2;
+  string event_type = 3;
+  string payload_json = 4;
+  string occurred_at_utc = 5;
+}
+
+message StoredObjectRefGrpc {
+  string store_id = 1;
+  string bucket = 2;
+  string key = 3;
+  string digest = 4;
+  int64 length_bytes = 5;
+  string content_type = 6;
+  string version_id = 7;
+}
+
+message DedupPolicyGrpc {
+  int32 scope_kind = 1;
+  bool enabled = 2;
+  string custom_scope_id = 3;
+  int64 refresh_interval_ms = 4;
+}
+
+message RetryPolicyGrpc {
+  int32 max_attempts = 1;
+  int64 initial_delay_ms = 2;
+  int64 max_delay_ms = 3;
+  double backoff_multiplier = 4;
+  bool respect_retry_after = 5;
+  int64 max_total_duration_ms = 6;
+}
+
+message TaskSpecGrpc {
+  int32 kind = 1;
+  string spider_id = 2;
+  string version = 3;
+  string target_name = 4;
+  string input_type_name = 5;
+  bytes input_bytes = 6;
+  StoredObjectRefGrpc large_input_ref = 7;
+  string declarative_request_json = 8;
+  string business_key = 9;
+  string tenant_id = 10;
+  string solution_id = 11;
+  string source_id = 12;
+  string authorization_scope = 13;
+  string session_affinity_key = 14;
+  int32 priority = 15;
+  int32 max_attempts = 16;
+  int32 partition_id = 17;
+  int64 parent_task_id = 18;
+  int32 depth = 19;
+  string due_at_utc = 20;
+  string deadline_utc = 21;
+  DedupPolicyGrpc dedup_policy = 22;
+  RetryPolicyGrpc retry_policy = 23;
+}
+
+message LeasedTaskGrpc {
+  int64 task_id = 1;
+  int64 attempt_epoch = 2;
+  string lease_expires_at_utc = 3;
+  TaskSpecGrpc spec = 4;
+  int64 run_id = 5;
+  int64 run_generation = 6;
+}
+
+message PullTasksGrpcRequest {
+  int32 partition_id = 1;
+  string worker_id = 2;
+  int64 incarnation = 3;
+  int32 max_batch = 4;
+  int64 lease_duration_ms = 5;
+  repeated int32 allowed_kinds = 6;
+  string run_id = 7;
+  repeated string available_plugin_versions = 8;
+  bool has_partition_fence = 9;
+  int32 fenced_partition_id = 10;
+  int64 fenced_owner_epoch = 11;
+}
+
+message PullTasksGrpcReply {
+  repeated LeasedTaskGrpc tasks = 1;
+}
+
+message LeaseRenewItemGrpc {
+  int64 task_id = 1;
+  int64 attempt_epoch = 2;
+}
+
+message RenewLeasesGrpcRequest {
+  string worker_id = 1;
+  int64 incarnation = 2;
+  repeated LeaseRenewItemGrpc leases = 3;
+  int64 lease_extension_ms = 4;
+}
+
+message LeaseRenewResultGrpc {
+  int64 task_id = 1;
+  int64 attempt_epoch = 2;
+  bool renewed = 3;
+  string rejection_reason = 4;
+}
+
+message RenewLeasesGrpcReply {
+  repeated LeaseRenewResultGrpc results = 1;
+}
+
+message ReleaseTaskGrpcRequest {
+  int64 task_id = 1;
+  int64 attempt_epoch = 2;
+  string worker_id = 3;
+  int64 incarnation = 4;
+  int32 outcome_kind = 5;
+  int64 retry_delay_ms = 6;
+  string error_category = 7;
+  string error_message = 8;
+}
+
+message ReleaseTaskGrpcReply {
+  bool released = 1;
+}
+
+message ResultEffectGrpc {
+  string schema_id = 1;
+  bytes payload_utf8_json = 2;
+  string business_key = 3;
+  string idempotency_key = 4;
+}
+
+message ExplicitDedupKeyGrpc {
+  string tenant_id = 1;
+  int32 scope_kind = 2;
+  string scope_id = 3;
+  string source_id = 4;
+  string authorization_scope = 5;
+  string task_kind = 6;
+  bytes canonical_key_bytes = 7;
+  uint64 fingerprint_high = 8;
+  uint64 fingerprint_low = 9;
+}
+
+message ChildTaskEffectGrpc {
+  TaskSpecGrpc task = 1;
+  ExplicitDedupKeyGrpc explicit_dedup_key = 2;
+}
+
+message DomainEventEffectGrpc {
+  int64 event_id = 1;
+  string event_type = 2;
+  bytes payload_utf8_json = 3;
+  string occurred_at_utc = 4;
+}
+
+message CheckpointEffectGrpc {
+  string cursor_name = 1;
+  bytes cursor_state_utf8_json = 2;
+  int64 sequence_number = 3;
+}
+
+message StagedAssetCommitGrpc {
+  string object_id = 1;
+  string tenant_id = 2;
+  string store_id = 3;
+  string storage_key = 4;
+  string content_sha256 = 5;
+  int64 size_bytes = 6;
+  string content_type = 7;
+  string file_name = 8;
+  string business_key = 9;
+  string idempotency_key = 10;
+  string bucket = 11;
+  string source_uri = 12;
+  string authorization_scope = 13;
+  string etag = 14;
+}
+
+message CommitBatchItemGrpc {
+  int64 run_id = 1;
+  int64 run_generation = 2;
+  int64 task_id = 3;
+  int64 attempt_epoch = 4;
+  int32 outcome_kind = 5;
+  repeated ResultEffectGrpc results = 6;
+  repeated ChildTaskEffectGrpc child_tasks = 7;
+  repeated StagedAssetCommitGrpc asset_refs = 8;
+  repeated DomainEventEffectGrpc outbox_events = 9;
+  repeated CheckpointEffectGrpc checkpoints = 10;
+  int64 retry_delay_ms = 11;
+  string error_category = 12;
+  string error_message = 13;
+  string completed_at_utc = 14;
+}
+
+message CommitBatchGrpcRequest {
+  string worker_id = 1;
+  int64 incarnation = 2;
+  bool has_partition_fence = 3;
+  int32 fenced_partition_id = 4;
+  int64 fenced_owner_epoch = 5;
+  repeated CommitBatchItemGrpc items = 6;
+}
+
+message CommitItemResultGrpc {
+  int64 task_id = 1;
+  int64 attempt_epoch = 2;
+  bool committed = 3;
+  string rejection_reason = 4;
+}
+
+message CommitBatchGrpcReply {
+  repeated CommitItemResultGrpc results = 1;
+  repeated int64 accepted_task_ids = 2;
+  repeated int64 fenced_task_ids = 3;
+  repeated int64 rejected_task_ids = 4;
+}
