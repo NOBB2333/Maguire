@@ -31,7 +31,7 @@ public sealed class PostgresQuotaGrantAuthorityOptions
 /// Locks all applicable scope rows in deterministic <c>(scope_kind, scope_id)</c> order with <c>FOR UPDATE</c>
 /// inside a single transaction, separates active vs frozen-in-flight concurrency, and enforces worker incarnation fencing.
 /// </summary>
-public sealed class PostgresQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPolicyChangeNotifier, IAsyncDisposable
+public sealed class PostgresQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPolicyChangeNotifier, IQuotaScopeInspector, IAsyncDisposable
 {
     private const string NotifyChannel = "maguire_quota_policy";
 
@@ -346,6 +346,71 @@ public sealed class PostgresQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPo
             frozen,
             availableConcurrency,
             availableTokens);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<QuotaScopeOccupancy>> ListScopeOccupanciesAsync(
+        ResourceScopeKind? kind = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT p.scope_kind, p.scope_id, p.policy_revision, p.max_concurrency, p.max_rps, p.max_buffered_bytes,
+                   p.enforcement_state, p.active_concurrency, p.frozen_concurrency,
+                   b.available_tokens, b.last_refill_at, b.capacity, b.refill_per_sec
+            FROM cluster.resource_policy p
+            LEFT JOIN cluster.rate_bucket b
+                ON b.scope_kind = p.scope_kind AND b.scope_id = p.scope_id
+            WHERE (@kind IS NULL OR p.scope_kind = @kind)
+            ORDER BY p.scope_kind ASC, p.scope_id ASC;
+            """, conn);
+        cmd.Parameters.Add(new NpgsqlParameter("@kind", NpgsqlDbType.Integer)
+        {
+            Value = kind.HasValue ? (int)kind.Value : DBNull.Value,
+        });
+
+        List<QuotaScopeOccupancy> list = [];
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            ResourceScopeKey scope = new((ResourceScopeKind)reader.GetInt32(0), reader.GetString(1));
+            PolicyRevision revision = new(reader.GetInt64(2));
+            int maxConcurrency = reader.GetInt32(3);
+            double? maxRps = reader.IsDBNull(4) ? null : reader.GetDouble(4);
+            long? maxBufferedBytes = reader.IsDBNull(5) ? null : reader.GetInt64(5);
+            PolicyEnforcementState state = (PolicyEnforcementState)reader.GetInt32(6);
+            int active = reader.GetInt32(7);
+            int frozen = reader.GetInt32(8);
+
+            double? availableTokens = null;
+            if (!reader.IsDBNull(9))
+            {
+                double stored = reader.GetDouble(9);
+                DateTimeOffset lastRefill = reader.GetFieldValue<DateTimeOffset>(10).ToUniversalTime();
+                double capacity = reader.GetDouble(11);
+                double refill = reader.GetDouble(12);
+                double elapsedSec = Math.Max(0.0, (now - lastRefill).TotalSeconds);
+                availableTokens = Math.Min(capacity, stored + (elapsedSec * refill));
+            }
+
+            int availableConcurrency = Math.Max(0, maxConcurrency - (active + frozen));
+            list.Add(new QuotaScopeOccupancy(
+                scope,
+                revision,
+                maxConcurrency,
+                maxRps,
+                maxBufferedBytes,
+                state,
+                active,
+                frozen,
+                availableConcurrency,
+                availableTokens));
+        }
+
+        return list;
     }
 
     /// <inheritdoc />

@@ -334,3 +334,17 @@ public interface IQuotaPolicyChangeNotifier
     /// </summary>
     event Action<ResourceScopeKey, PolicyRevision>? PolicyUpdated;
 }
+
+/// <summary>
+/// Optional read-only inspection surface exposed by <see cref="IQuotaGrantAuthority"/> implementations (<c>F03</c>).
+/// Implementations must never acquire permits or mutate rate tokens when listing scope occupancies.
+/// </summary>
+public interface IQuotaScopeInspector
+{
+    /// <summary>
+    /// Lists read-only occupancy snapshots for configured quota scopes, optionally filtered by <paramref name="kind"/>.
+    /// </summary>
+    ValueTask<IReadOnlyList<QuotaScopeOccupancy>> ListScopeOccupanciesAsync(
+        ResourceScopeKind? kind = null,
+        CancellationToken ct = default);
+}

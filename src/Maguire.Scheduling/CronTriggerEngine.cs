@@ -221,7 +221,7 @@ public sealed class CronTriggerEngine : ITriggerEngine
                 ? null
                 : ComputeNextNonExcludedOccurrence(plan, nowUtc, tz, excluded);
 
-            await _store.TryFireOccurrenceAsync(new TriggerFireRequest(
+            TriggeredOccurrenceRecord? committed = await _store.TryFireOccurrenceAsync(new TriggerFireRequest(
                 plan.PlanId,
                 plan.ScheduleRevision,
                 firstDueUtc,
@@ -229,7 +229,35 @@ public sealed class CronTriggerEngine : ITriggerEngine
                 nowUtc,
                 RunRequest: null,
                 plan.OverlapPolicy,
-                MarkPlanCompleted: isOneShot), ct).ConfigureAwait(false);
+                MarkPlanCompleted: isOneShot,
+                SkipStatus: "Skipped",
+                Reason: "MisfireSkipped",
+                AdvancePlanCursor: true), ct).ConfigureAwait(false);
+
+            if (committed is not null)
+            {
+                foreach (DateTimeOffset extra in dueOccurrences)
+                {
+                    if (extra == firstDueUtc)
+                    {
+                        continue;
+                    }
+
+                    await _store.TryFireOccurrenceAsync(new TriggerFireRequest(
+                        plan.PlanId,
+                        plan.ScheduleRevision,
+                        extra,
+                        NextFireAtUtc: null,
+                        nowUtc,
+                        RunRequest: null,
+                        plan.OverlapPolicy,
+                        MarkPlanCompleted: false,
+                        SkipStatus: "Skipped",
+                        Reason: "MisfireSkipped",
+                        AdvancePlanCursor: false), ct).ConfigureAwait(false);
+                }
+            }
+
             return 0;
         }
 
@@ -240,15 +268,38 @@ public sealed class CronTriggerEngine : ITriggerEngine
                 ? null
                 : ComputeNextNonExcludedOccurrence(plan, nowUtc, tz, excluded);
 
-            TriggeredOccurrenceRecord? committed = await _store.TryFireOccurrenceAsync(new TriggerFireRequest(
-                plan.PlanId,
-                plan.ScheduleRevision,
-                coalescedSlot,
-                afterNow,
-                nowUtc,
-                BuildRunRequest(plan, coalescedSlot),
-                plan.OverlapPolicy,
-                MarkPlanCompleted: isOneShot), ct).ConfigureAwait(false);
+            TriggeredOccurrenceRecord? committed = await TryFireOrRecordFailureAsync(
+                plan,
+                new TriggerFireRequest(
+                    plan.PlanId,
+                    plan.ScheduleRevision,
+                    coalescedSlot,
+                    afterNow,
+                    nowUtc,
+                    BuildRunRequest(plan, coalescedSlot),
+                    plan.OverlapPolicy,
+                    MarkPlanCompleted: isOneShot,
+                    AdvancePlanCursor: true),
+                ct).ConfigureAwait(false);
+
+            if (committed is not null)
+            {
+                for (int i = 0; i < dueOccurrences.Count - 1; i++)
+                {
+                    await _store.TryFireOccurrenceAsync(new TriggerFireRequest(
+                        plan.PlanId,
+                        plan.ScheduleRevision,
+                        dueOccurrences[i],
+                        NextFireAtUtc: null,
+                        nowUtc,
+                        RunRequest: null,
+                        plan.OverlapPolicy,
+                        MarkPlanCompleted: false,
+                        SkipStatus: "Skipped",
+                        Reason: "MisfireCoalesced",
+                        AdvancePlanCursor: false), ct).ConfigureAwait(false);
+                }
+            }
 
             if (committed is not null && committed.CreatedRunId is RunId createdRunId)
             {
@@ -266,6 +317,7 @@ public sealed class CronTriggerEngine : ITriggerEngine
 
         int limit = Math.Min(dueOccurrences.Count, maxToFire);
         int createdRuns = 0;
+        bool abortedByConcurrentCoordinator = false;
 
         for (int i = 0; i < limit; i++)
         {
@@ -300,19 +352,24 @@ public sealed class CronTriggerEngine : ITriggerEngine
                 nextAfterThis = dueOccurrences[i + 1];
             }
 
-            TriggeredOccurrenceRecord? committed = await _store.TryFireOccurrenceAsync(new TriggerFireRequest(
-                plan.PlanId,
-                plan.ScheduleRevision,
-                occ,
-                nextAfterThis,
-                nowUtc,
-                BuildRunRequest(plan, occ),
-                plan.OverlapPolicy,
-                MarkPlanCompleted: isOneShot), ct).ConfigureAwait(false);
+            TriggeredOccurrenceRecord? committed = await TryFireOrRecordFailureAsync(
+                plan,
+                new TriggerFireRequest(
+                    plan.PlanId,
+                    plan.ScheduleRevision,
+                    occ,
+                    nextAfterThis,
+                    nowUtc,
+                    BuildRunRequest(plan, occ),
+                    plan.OverlapPolicy,
+                    MarkPlanCompleted: isOneShot,
+                    AdvancePlanCursor: true),
+                ct).ConfigureAwait(false);
 
             if (committed is null)
             {
                 // Another coordinator already committed this occurrence; stop processing stale snapshot.
+                abortedByConcurrentCoordinator = true;
                 break;
             }
 
@@ -323,7 +380,63 @@ public sealed class CronTriggerEngine : ITriggerEngine
             }
         }
 
+        if (!abortedByConcurrentCoordinator && dueOccurrences.Count > limit)
+        {
+            for (int i = limit; i < dueOccurrences.Count; i++)
+            {
+                await _store.TryFireOccurrenceAsync(new TriggerFireRequest(
+                    plan.PlanId,
+                    plan.ScheduleRevision,
+                    dueOccurrences[i],
+                    NextFireAtUtc: null,
+                    nowUtc,
+                    RunRequest: null,
+                    plan.OverlapPolicy,
+                    MarkPlanCompleted: false,
+                    SkipStatus: "Skipped",
+                    Reason: "MisfireCoalesced",
+                    AdvancePlanCursor: false), ct).ConfigureAwait(false);
+            }
+        }
+
         return createdRuns;
+    }
+
+    private async ValueTask<TriggeredOccurrenceRecord?> TryFireOrRecordFailureAsync(
+        TriggerPlanSpec plan,
+        TriggerFireRequest fireRequest,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await _store.TryFireOccurrenceAsync(fireRequest, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is PluginVersionConflictException or ArgumentException or UnauthorizedAccessException)
+        {
+            string reason = SanitizeFailureReason($"{ex.GetType().Name}: {ex.Message}");
+            return await _store.TryFireOccurrenceAsync(
+                fireRequest with
+                {
+                    RunRequest = null,
+                    SkipStatus = "Failed",
+                    Reason = reason,
+                },
+                ct).ConfigureAwait(false);
+        }
+    }
+
+    private static string SanitizeFailureReason(string raw)
+    {
+        Span<char> buffer = raw.Length <= 256 ? stackalloc char[raw.Length] : new char[256];
+        int len = 0;
+        for (int i = 0; i < raw.Length && len < 256; i++)
+        {
+            char c = raw[i];
+            buffer[len++] = char.IsControl(c) ? ' ' : c;
+        }
+
+        string cleaned = new string(buffer[..len]).Trim();
+        return cleaned.Length == 0 ? "TriggerFailed" : cleaned;
     }
 
     private static List<DateTimeOffset> CollectDueOccurrences(
@@ -484,7 +597,9 @@ public sealed class CronTriggerEngine : ITriggerEngine
             RunId: null,
             IsInputSealed: plan.SealInput && !string.IsNullOrWhiteSpace(plan.TargetOperation),
             InitialState: RunState.Running,
-            IdempotencyKey: idemKey);
+            IdempotencyKey: idemKey,
+            SourceKind: "Plan",
+            PlanId: plan.PlanId);
     }
 
     private static CronExpression ParseCron(string expression)

@@ -12,7 +12,7 @@ public static class PostgresDatabaseMigrator
     /// <summary>
     /// Current schema migration version applied by this migrator.
     /// </summary>
-    public const int CurrentSchemaVersion = 10;
+    public const int CurrentSchemaVersion = 11;
 
     /// <summary>
     /// Applies idempotent multi-schema DDL migrations using <paramref name="connectionString"/>.
@@ -743,8 +743,64 @@ public static class PostgresDatabaseMigrator
                 ON assets.reference (tenant_id, run_id, idempotency_key)
                 WHERE run_id IS NOT NULL AND idempotency_key IS NOT NULL;
 
+            -- Schema V11: additive lifecycle attribution, plan execution decisions, durable failure facts, run asset index, and worker activity columns.
+            ALTER TABLE runtime.run
+                ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NULL;
+            ALTER TABLE runtime.run
+                ADD COLUMN IF NOT EXISTS terminal_at TIMESTAMPTZ NULL;
+            ALTER TABLE runtime.run
+                ADD COLUMN IF NOT EXISTS source_kind TEXT NULL;
+            ALTER TABLE runtime.run
+                ADD COLUMN IF NOT EXISTS plan_id TEXT NULL;
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_run_tenant_created
+                ON runtime.run (tenant_id, created_at DESC, run_id DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_run_state_created
+                ON runtime.run (state, created_at DESC);
+
+            ALTER TABLE runtime.plan_occurrence
+                ADD COLUMN IF NOT EXISTS fire_id TEXT NULL;
+            ALTER TABLE runtime.plan_occurrence
+                ADD COLUMN IF NOT EXISTS reason TEXT NULL;
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_plan_occurrence_plan_fire
+                ON runtime.plan_occurrence (plan_id, scheduled_fire_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS runtime.task_failure_event (
+                failure_event_id BIGSERIAL PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                run_id BIGINT NOT NULL,
+                spider_id TEXT NOT NULL,
+                spider_version TEXT NOT NULL,
+                task_id BIGINT NOT NULL,
+                attempt_epoch BIGINT NOT NULL,
+                event_kind TEXT NOT NULL,
+                worker_id TEXT NULL,
+                worker_incarnation BIGINT NULL,
+                business_key TEXT NULL,
+                error_category TEXT NULL,
+                error_message TEXT NULL,
+                occurred_at TIMESTAMPTZ NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_task_failure_event_tenant_occurred
+                ON runtime.task_failure_event (tenant_id, occurred_at DESC, failure_event_id DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_task_failure_event_run_occurred
+                ON runtime.task_failure_event (run_id, occurred_at DESC, failure_event_id DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_assets_reference_run
+                ON assets.reference (tenant_id, run_id, reference_id)
+                WHERE run_id IS NOT NULL;
+
+            ALTER TABLE cluster.worker
+                ADD COLUMN IF NOT EXISTS activity_json JSONB NULL;
+            ALTER TABLE cluster.worker
+                ADD COLUMN IF NOT EXISTS telemetry_updated_at TIMESTAMPTZ NULL;
+
             INSERT INTO runtime.schema_migrations (version)
-            VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)
+            VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11)
             ON CONFLICT (version) DO NOTHING;
             """;
 

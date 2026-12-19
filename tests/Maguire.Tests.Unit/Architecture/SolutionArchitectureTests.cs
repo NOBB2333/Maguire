@@ -309,6 +309,7 @@ public sealed class SolutionArchitectureTests
             "AWSSDK",
             "Downloader",
             "Microsoft.Playwright",
+            "Hardware.Info",
         ];
 
         Assembly[] targetAssemblies =

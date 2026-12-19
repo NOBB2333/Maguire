@@ -130,7 +130,11 @@ public sealed record RemoteRunRecord(
     long DiscoveredCount,
     long DuplicateCount,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    DateTimeOffset? StartedAtUtc = null,
+    DateTimeOffset? TerminalAtUtc = null,
+    string? SourceKind = null,
+    string? PlanId = null);
 
 /// <summary>
 /// Remote paged result slice returned by <c>GET /v1/runs/{id}/results</c>.
@@ -402,11 +406,24 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
     /// <summary>
     /// Creates a durable Run via <c>POST /v1/runs</c>.
     /// </summary>
-    public async ValueTask<RemoteRunRecord> CreateRunAsync(
+    public ValueTask<RemoteRunRecord> CreateRunAsync(
         string spiderId,
         bool sealInput = false,
         string? solutionId = null,
         string? idempotencyKey = null,
+        CancellationToken ct = default) =>
+        CreateRunAsync(spiderId, sealInput, solutionId, idempotencyKey, sourceKind: null, planId: null, ct);
+
+    /// <summary>
+    /// Creates a durable Run via <c>POST /v1/runs</c> with optional <paramref name="sourceKind"/> and <paramref name="planId"/> (<c>F02</c>).
+    /// </summary>
+    public async ValueTask<RemoteRunRecord> CreateRunAsync(
+        string spiderId,
+        bool sealInput,
+        string? solutionId,
+        string? idempotencyKey,
+        string? sourceKind,
+        string? planId,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(spiderId);
@@ -416,6 +433,8 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
             solutionId,
             sealInput,
             idempotencyKey,
+            sourceKind,
+            planId,
         };
 
         using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, "/v1/runs", payload, idempotencyKey);
@@ -674,6 +693,338 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
             new { tenantId = tenantId.Trim(), value = secretValue });
         using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Queries the cursor-paginated global Run catalog via <c>GET /v1/runs</c> (<c>F01</c>).
+    /// </summary>
+    public async ValueTask<RemoteRunsCatalogPage> QueryRunsAsync(
+        string? tenantId = null,
+        string? spiderId = null,
+        string? spiderVersion = null,
+        IReadOnlyList<string>? states = null,
+        string? sourceKind = null,
+        string? planId = null,
+        DateTimeOffset? createdFromUtc = null,
+        DateTimeOffset? createdToUtc = null,
+        string? cursor = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        List<string> query = [$"limit={limit.ToString(CultureInfo.InvariantCulture)}"];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "spiderId", spiderId);
+        AddQueryParam(query, "spiderVersion", spiderVersion);
+        if (states is { Count: > 0 })
+        {
+            AddQueryParam(query, "state", string.Join(',', states));
+        }
+
+        AddQueryParam(query, "sourceKind", sourceKind);
+        AddQueryParam(query, "planId", planId);
+        AddQueryParam(query, "createdFromUtc", createdFromUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AddQueryParam(query, "createdToUtc", createdToUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AddQueryParam(query, "cursor", cursor);
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/runs?{string.Join('&', query)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteRunsCatalogPage>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries range-wide Run summary rollups via <c>GET /v1/runs/summary</c> (<c>F01</c>).
+    /// </summary>
+    public async ValueTask<RemoteRunsSummary> GetRunsSummaryAsync(
+        string? tenantId = null,
+        string? spiderId = null,
+        string? spiderVersion = null,
+        IReadOnlyList<string>? states = null,
+        string? sourceKind = null,
+        string? planId = null,
+        DateTimeOffset? createdFromUtc = null,
+        DateTimeOffset? createdToUtc = null,
+        IReadOnlyList<string>? spiderIds = null,
+        CancellationToken ct = default)
+    {
+        List<string> query = [];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "spiderId", spiderId);
+        AddQueryParam(query, "spiderVersion", spiderVersion);
+        if (states is { Count: > 0 })
+        {
+            AddQueryParam(query, "state", string.Join(',', states));
+        }
+
+        AddQueryParam(query, "sourceKind", sourceKind);
+        AddQueryParam(query, "planId", planId);
+        AddQueryParam(query, "createdFromUtc", createdFromUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AddQueryParam(query, "createdToUtc", createdToUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        if (spiderIds is { Count: > 0 })
+        {
+            AddQueryParam(query, "spiderIds", string.Join(',', spiderIds));
+        }
+
+        string path = query.Count == 0 ? "/v1/runs/summary" : $"/v1/runs/summary?{string.Join('&', query)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteRunsSummary>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries current or historical failures via <c>GET /v1/failures</c> (<c>F01</c>).
+    /// </summary>
+    public async ValueTask<RemoteFailuresCatalogPage> QueryFailuresAsync(
+        string mode = "current",
+        string? tenantId = null,
+        string? runId = null,
+        string? spiderId = null,
+        string? businessKey = null,
+        string? eventKind = null,
+        DateTimeOffset? fromUtc = null,
+        DateTimeOffset? toUtc = null,
+        string? cursor = null,
+        int limit = 50,
+        bool includeSummary = true,
+        CancellationToken ct = default)
+    {
+        List<string> query =
+        [
+            $"mode={Uri.EscapeDataString(mode)}",
+            $"limit={limit.ToString(CultureInfo.InvariantCulture)}",
+            $"includeSummary={(includeSummary ? "true" : "false")}",
+        ];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "runId", runId);
+        AddQueryParam(query, "spiderId", spiderId);
+        AddQueryParam(query, "businessKey", businessKey);
+        AddQueryParam(query, "eventKind", eventKind);
+        AddQueryParam(query, "fromUtc", fromUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AddQueryParam(query, "toUtc", toUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AddQueryParam(query, "cursor", cursor);
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/failures?{string.Join('&', query)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteFailuresCatalogPage>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries scheduled trigger plans via <c>GET /v1/plans</c> (<c>F02</c>).
+    /// </summary>
+    public async ValueTask<RemotePlansCatalogPage> QueryPlansAsync(
+        string? tenantId = null,
+        string? spiderId = null,
+        bool? enabled = null,
+        string? cursor = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        List<string> query = [$"limit={limit.ToString(CultureInfo.InvariantCulture)}"];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "spiderId", spiderId);
+        if (enabled.HasValue)
+        {
+            query.Add($"enabled={(enabled.Value ? "true" : "false")}");
+        }
+
+        AddQueryParam(query, "cursor", cursor);
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/plans?{string.Join('&', query)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemotePlansCatalogPage>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries execution decisions for <paramref name="planId"/> via <c>GET /v1/plans/{id}/executions</c> (<c>F02</c>).
+    /// </summary>
+    public async ValueTask<RemotePlanExecutionsPage> GetPlanExecutionsAsync(
+        string planId,
+        DateTimeOffset? fromUtc = null,
+        DateTimeOffset? toUtc = null,
+        string? cursor = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        List<string> query = [$"limit={limit.ToString(CultureInfo.InvariantCulture)}"];
+        AddQueryParam(query, "fromUtc", fromUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AddQueryParam(query, "toUtc", toUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AddQueryParam(query, "cursor", cursor);
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/plans/{Uri.EscapeDataString(planId.Trim())}/executions?{string.Join('&', query)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemotePlanExecutionsPage>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries the read-only resource, quota, stage, waiter, and browser session snapshot via <c>GET /v1/resources/snapshot</c> (<c>F03</c>).
+    /// </summary>
+    public async ValueTask<RemoteResourcesSnapshot> GetResourcesSnapshotAsync(
+        string? scope = null,
+        string? scopeId = null,
+        string? tenantId = null,
+        string? workerId = null,
+        string? runId = null,
+        string? stage = null,
+        CancellationToken ct = default)
+    {
+        List<string> query = [];
+        AddQueryParam(query, "scope", scope);
+        AddQueryParam(query, "scopeId", scopeId);
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "workerId", workerId);
+        AddQueryParam(query, "runId", runId);
+        AddQueryParam(query, "stage", stage);
+
+        string path = query.Count == 0 ? "/v1/resources/snapshot" : $"/v1/resources/snapshot?{string.Join('&', query)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteResourcesSnapshot>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries reported worker activity, plugin diagnostics, and resource samples via <c>GET /v1/workers/{id}/activity</c> (<c>F04</c>).
+    /// </summary>
+    public async ValueTask<RemoteWorkerActivityResponse?> GetWorkerActivityAsync(
+        string workerId,
+        string? stage = null,
+        string? spiderId = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
+        List<string> query = [];
+        AddQueryParam(query, "stage", stage);
+        AddQueryParam(query, "spiderId", spiderId);
+        string suffix = query.Count == 0 ? string.Empty : $"?{string.Join('&', query)}";
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/workers/{Uri.EscapeDataString(workerId.Trim())}/activity{suffix}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<RemoteWorkerActivityResponse>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Queries workers currently reporting activity for <paramref name="runId"/> via <c>GET /v1/runs/{id}/workers</c> (<c>F04</c>).
+    /// </summary>
+    public async ValueTask<RemoteRunWorkersResponse> GetRunWorkersAsync(
+        RunId runId,
+        string? stage = null,
+        string? spiderId = null,
+        CancellationToken ct = default)
+    {
+        List<string> query = [];
+        AddQueryParam(query, "stage", stage);
+        AddQueryParam(query, "spiderId", spiderId);
+        string suffix = query.Count == 0 ? string.Empty : $"?{string.Join('&', query)}";
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/runs/{runId}/workers{suffix}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteRunWorkersResponse>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries sanitized committed asset references for <paramref name="runId"/> via <c>GET /v1/runs/{id}/assets</c> (<c>F05</c>).
+    /// </summary>
+    public async ValueTask<RemoteRunAssetsPage> GetRunAssetsAsync(
+        RunId runId,
+        string? cursor = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        List<string> query = [$"limit={limit.ToString(CultureInfo.InvariantCulture)}"];
+        AddQueryParam(query, "cursor", cursor);
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/runs/{runId}/assets?{string.Join('&', query)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteRunAssetsPage>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Opens a re-authenticated streaming read for a Run asset via <c>GET /v1/runs/{id}/assets/{referenceId}/content</c> (<c>F05</c>).
+    /// </summary>
+    public async ValueTask<RemoteAssetContentStream?> OpenRunAssetContentAsync(
+        RunId runId,
+        long referenceId,
+        CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Get,
+            $"/v1/runs/{runId}/assets/{referenceId.ToString(CultureInfo.InvariantCulture)}/content");
+        HttpResponseMessage resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            resp.Dispose();
+            return null;
+        }
+
+        try
+        {
+            await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+            Stream contentStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            string contentType = resp.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
+            string? fileName = resp.Content.Headers.ContentDisposition?.FileNameStar
+                ?? resp.Content.Headers.ContentDisposition?.FileName?.Trim('"');
+            return new RemoteAssetContentStream(
+                resp,
+                contentStream,
+                contentType,
+                fileName,
+                resp.Content.Headers.ContentLength);
+        }
+        catch
+        {
+            resp.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Streams a <c>.spider</c> archive directly to <c>POST /v1/packages/uploads</c> (<c>F06</c>).
+    /// Defaults to <paramref name="activate"/> = <see langword="false"/> so activation remains explicit.
+    /// </summary>
+    public async ValueTask<RemoteSpiderVersionInfo> UploadSpiderPackageAsync(
+        Stream packageStream,
+        string fileName = "package.spider",
+        bool activate = false,
+        string? activationMode = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(packageStream);
+        string safeFileName = string.IsNullOrWhiteSpace(fileName) ? "package.spider" : Path.GetFileName(fileName);
+        List<string> query = [$"activate={(activate ? "true" : "false")}"];
+        AddQueryParam(query, "activationMode", activationMode);
+
+        using MultipartFormDataContent form = new();
+        StreamContent fileContent = new(packageStream);
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        form.Add(fileContent, "file", safeFileName);
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Post, $"/v1/packages/uploads?{string.Join('&', query)}");
+        req.Content = form;
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteSpiderVersionInfo>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    private static void AddQueryParam(List<string> query, string name, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value))
+        {
+            query.Add($"{name}={Uri.EscapeDataString(value.Trim())}");
+        }
     }
 
     /// <inheritdoc />

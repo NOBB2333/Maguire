@@ -37,7 +37,7 @@ public sealed class RedisQuotaOptions
 /// using single-hash-slot atomic Lua scripts, <see cref="QuotaGrantState.FrozenInFlight"/> on TTL expiry,
 /// conservative restart freeze, and Pub/Sub policy change wakeup (<c>TECHNICAL-SPEC.md</c> §11.3, §12.3.4, <c>A01</c>, <c>A05</c>, <c>A08</c>).
 /// </summary>
-public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPolicyChangeNotifier, IAsyncDisposable
+public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPolicyChangeNotifier, IQuotaScopeInspector, IAsyncDisposable
 {
     private readonly IRedisQuotaDatabase _db;
     private readonly RedisQuotaOptions _options;
@@ -153,6 +153,10 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
     /// <inheritdoc />
     public ValueTask<QuotaScopeOccupancy?> GetScopeOccupancyAsync(ResourceScopeKey scope, CancellationToken ct = default) =>
         _db.GetScopeOccupancyAsync(_options.HashSlotTag, scope, _options.TimeProvider.GetUtcNow().ToUniversalTime(), ct);
+
+    /// <inheritdoc />
+    public ValueTask<IReadOnlyList<QuotaScopeOccupancy>> ListScopeOccupanciesAsync(ResourceScopeKind? kind = null, CancellationToken ct = default) =>
+        _db.ListScopeOccupanciesAsync(_options.HashSlotTag, kind, _options.TimeProvider.GetUtcNow().ToUniversalTime(), ct);
 
     /// <inheritdoc />
     public async ValueTask<QuotaGrantReceipt> TryAcquireGrantAsync(QuotaGrantRequest request, CancellationToken ct = default)

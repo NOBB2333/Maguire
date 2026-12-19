@@ -107,7 +107,9 @@ public sealed record WorkerNodeRecord(
     WorkerState State,
     DateTimeOffset LastSeenUtc,
     long TelemetrySequence,
-    string PluginVersionsJson);
+    string PluginVersionsJson,
+    string? ActivityJson = null,
+    DateTimeOffset? TelemetryUpdatedAtUtc = null);
 
 /// <summary>
 /// Keyset-cursor paged result slice returned by <see cref="IOpenControlStore"/> queries.
@@ -168,7 +170,167 @@ public sealed record AtomicRunRequest(
     string? IdempotencyKey,
     string RequestBodySha256,
     IReadOnlyList<TaskSubmissionItem>? InitialTasks = null,
-    int PartitionCount = 1);
+    int PartitionCount = 1,
+    string? SourceKind = null,
+    string? PlanId = null);
+
+/// <summary>
+/// Filter and keyset-pagination specification for <see cref="IOpenControlStore.QueryRunsCatalogAsync"/> (<c>F01</c>).
+/// </summary>
+public sealed record RunsCatalogQuery(
+    IReadOnlyList<string>? AllowedTenantIds = null,
+    TenantId? TenantId = null,
+    SpiderId? SpiderId = null,
+    string? SpiderVersion = null,
+    IReadOnlyList<RunState>? States = null,
+    string? SourceKind = null,
+    string? PlanId = null,
+    DateTimeOffset? CreatedFromUtc = null,
+    DateTimeOffset? CreatedToUtc = null,
+    string? Cursor = null,
+    int Limit = 50);
+
+/// <summary>
+/// Lightweight per-Run task counts retrieved via a single batched <c>GROUP BY</c> query per catalog page (<c>F01</c>).
+/// </summary>
+public sealed record RunCatalogTaskCounts(
+    long SucceededCount,
+    long DeadCount,
+    long ActiveTaskCount,
+    long TotalMaterializedTaskCount,
+    DateTimeOffset CountsSampledAtUtc);
+
+/// <summary>
+/// Run row returned inside <see cref="RunsCatalogPage"/> (<c>F01</c>).
+/// </summary>
+public sealed record RunCatalogEntry(
+    RunRecord Run,
+    RunCatalogTaskCounts TaskCounts);
+
+/// <summary>
+/// Cursor-paginated global Run catalog page (<c>F01</c>).
+/// </summary>
+public sealed record RunsCatalogPage(
+    IReadOnlyList<RunCatalogEntry> Items,
+    string? NextCursor,
+    bool HasMore,
+    DateTimeOffset AsOfUtc,
+    string Coverage = "complete");
+
+/// <summary>
+/// Filter specification for <see cref="IOpenControlStore.QueryRunsSummaryAsync"/> (<c>F01</c>).
+/// </summary>
+public sealed record RunsSummaryQuery(
+    IReadOnlyList<string>? AllowedTenantIds = null,
+    TenantId? TenantId = null,
+    SpiderId? SpiderId = null,
+    string? SpiderVersion = null,
+    IReadOnlyList<RunState>? States = null,
+    string? SourceKind = null,
+    string? PlanId = null,
+    DateTimeOffset? CreatedFromUtc = null,
+    DateTimeOffset? CreatedToUtc = null,
+    IReadOnlyList<string>? SpiderIds = null);
+
+/// <summary>
+/// Per-Spider rollup within <see cref="RunsSummaryResult"/> supporting P02 catalog pages (<c>F01</c>).
+/// </summary>
+public sealed record SpiderRunSummaryEntry(
+    string SpiderId,
+    long TotalRunCount,
+    long ActiveRunCount,
+    long PausedRunCount,
+    DateTimeOffset? LastStartedAtUtc,
+    DateTimeOffset? LastSucceededTerminalAtUtc,
+    RunState? LatestState,
+    RunId? LatestRunId);
+
+/// <summary>
+/// Range-wide Run summary returned by <see cref="IOpenControlStore.QueryRunsSummaryAsync"/> (<c>F01</c>).
+/// </summary>
+public sealed record RunsSummaryResult(
+    IReadOnlyDictionary<RunState, long> StateCounts,
+    long TotalRunCount,
+    long ActiveRunCount,
+    long ActiveSpiderCount,
+    long PausedOnlySpiderCount,
+    IReadOnlyList<SpiderRunSummaryEntry> Spiders,
+    DateTimeOffset AsOfUtc,
+    string Coverage = "complete");
+
+/// <summary>
+/// Query mode for <see cref="IOpenControlStore.QueryFailuresAsync"/> (<c>F01</c>).
+/// </summary>
+public enum FailureQueryMode
+{
+    /// <summary>
+    /// Currently <see cref="TaskState.Dead"/> tasks deduplicated per task.
+    /// </summary>
+    Current = 0,
+
+    /// <summary>
+    /// Durable append-only failure facts from <c>runtime.task_failure_event</c>.
+    /// </summary>
+    History = 1,
+}
+
+/// <summary>
+/// Filter and keyset-pagination specification for <see cref="IOpenControlStore.QueryFailuresAsync"/> (<c>F01</c>).
+/// </summary>
+public sealed record FailuresCatalogQuery(
+    FailureQueryMode Mode = FailureQueryMode.Current,
+    IReadOnlyList<string>? AllowedTenantIds = null,
+    TenantId? TenantId = null,
+    RunId? RunId = null,
+    SpiderId? SpiderId = null,
+    string? BusinessKey = null,
+    string? EventKind = null,
+    DateTimeOffset? FromUtc = null,
+    DateTimeOffset? ToUtc = null,
+    string? Cursor = null,
+    int Limit = 50,
+    bool IncludeSummary = true);
+
+/// <summary>
+/// Single failure entry returned by <see cref="IOpenControlStore.QueryFailuresAsync"/> (<c>F01</c>).
+/// </summary>
+public sealed record FailureCatalogEntry(
+    long? FailureEventId,
+    string EventKind,
+    TenantId TenantId,
+    RunId RunId,
+    SpiderId SpiderId,
+    string SpiderVersion,
+    GlobalTaskId TaskId,
+    AttemptEpoch AttemptEpoch,
+    string? WorkerId,
+    long? WorkerIncarnation,
+    string? BusinessKey,
+    string? ErrorCategory,
+    string? ErrorMessage,
+    DateTimeOffset OccurredAtUtc,
+    TaskState? CurrentTaskState = null);
+
+/// <summary>
+/// Matching count summary over the same filter predicate as <see cref="FailuresCatalogPage"/> (<c>F01</c>).
+/// </summary>
+public sealed record FailuresCountSummary(
+    long TotalCount,
+    long AttemptFailedCount,
+    long EnteredDeadCount);
+
+/// <summary>
+/// Cursor-paginated current or historical failure catalog result (<c>F01</c>).
+/// </summary>
+public sealed record FailuresCatalogPage(
+    FailureQueryMode Mode,
+    IReadOnlyList<FailureCatalogEntry> Items,
+    string? NextCursor,
+    bool HasMore,
+    DateTimeOffset AsOfUtc,
+    DateTimeOffset? CoverageFromUtc,
+    FailuresCountSummary? Summary = null,
+    string Coverage = "complete");
 
 /// <summary>
 /// Result of <see cref="IOpenControlStore.GetOrCreateAtomicRunAsync"/>.
@@ -378,5 +540,28 @@ public interface IOpenControlStore
     ValueTask<IReadOnlyList<DeliveryAttemptRecord>> ListSubscriptionDeliveriesAsync(
         string subscriptionId,
         int limit = 100,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries the authorized Run catalog using scope-bound keyset pagination and a single batched
+    /// page-level task-count query (never looping <see cref="IFrontierStore.GetRunProgressAsync"/>) (<c>F01</c>).
+    /// </summary>
+    ValueTask<RunsCatalogPage> QueryRunsCatalogAsync(
+        RunsCatalogQuery query,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Computes range-wide status counts, active Run/Spider counts, and per-Spider latest execution rollups (<c>F01</c>).
+    /// </summary>
+    ValueTask<RunsSummaryResult> QueryRunsSummaryAsync(
+        RunsSummaryQuery query,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries either currently <see cref="TaskState.Dead"/> tasks (<see cref="FailureQueryMode.Current"/>)
+    /// or durable append-only failure facts (<see cref="FailureQueryMode.History"/>) (<c>F01</c>).
+    /// </summary>
+    ValueTask<FailuresCatalogPage> QueryFailuresAsync(
+        FailuresCatalogQuery query,
         CancellationToken ct = default);
 }

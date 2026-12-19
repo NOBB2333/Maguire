@@ -251,6 +251,14 @@
           "Grpc.Core.Api": "2.85.0"
         }
       },
+      "Hardware.Info.Core": {
+        "type": "Transitive",
+        "resolved": "101.1.1.1",
+        "contentHash": "jZJoO02tKsimvZLzIyJw1oGWHBAEZPzcAqOV8uzG0IjwGU3MGeC/uK5ezUPH4kMjCYPiQ6B1TxN9n/dXgCOrgw==",
+        "dependencies": {
+          "System.Diagnostics.PerformanceCounter": "8.0.0"
+        }
+      },
       "librdkafka.redist": {
         "type": "Transitive",
         "resolved": "2.16.0",
@@ -406,10 +414,44 @@
           "BouncyCastle.Cryptography": "2.7.0"
         }
       },
+      "System.CodeDom": {
+        "type": "Transitive",
+        "resolved": "8.0.0",
+        "contentHash": "WTlRjL6KWIMr/pAaq3rYqh0TJlzpouaQ/W1eelssHgtlwHAH25jXTkUphTYx9HaIIf7XA6qs/0+YhtLEQRkJ+Q=="
+      },
+      "System.Configuration.ConfigurationManager": {
+        "type": "Transitive",
+        "resolved": "8.0.0",
+        "contentHash": "JlYi9XVvIREURRUlGMr1F6vOFLk7YSY4p1vHo4kX3tQ0AGrjqlRWHDi66ImHhy6qwXBG3BJ6Y1QlYQ+Qz6Xgww==",
+        "dependencies": {
+          "System.Security.Cryptography.ProtectedData": "8.0.0"
+        }
+      },
+      "System.Diagnostics.PerformanceCounter": {
+        "type": "Transitive",
+        "resolved": "8.0.0",
+        "contentHash": "lX6DXxtJqVGWw7N/QmVoiCyVQ+Q/Xp+jVXPr3gLK1jJExSn1qmAjJQeb8gnOYeeBTG3E3PmG1nu92eYj/TEjpg==",
+        "dependencies": {
+          "System.Configuration.ConfigurationManager": "8.0.0"
+        }
+      },
+      "System.Management": {
+        "type": "Transitive",
+        "resolved": "8.0.0",
+        "contentHash": "jrK22i5LRzxZCfGb+tGmke2VH7oE0DvcDlJ1HAKYU8cPmD8XnpUT0bYn2Gy98GEhGjtfbR/sxKTVb+dE770pfA==",
+        "dependencies": {
+          "System.CodeDom": "8.0.0"
+        }
+      },
       "System.Security.AccessControl": {
         "type": "Transitive",
         "resolved": "6.0.1",
         "contentHash": "IQ4NXP/B3Ayzvw0rDQzVTYsCKyy0Jp9KI6aYcK7UnGVlR9+Awz++TIPCQtPYfLJfOpm8ajowMR09V7quD3sEHw=="
+      },
+      "System.Security.Cryptography.ProtectedData": {
+        "type": "Transitive",
+        "resolved": "8.0.0",
+        "contentHash": "+TUFINV2q2ifyXauQXRwy4CiBhqvDEDZeVJU7qfxya4aRYOKzVBpN+4acx25VcPB9ywUN6C0n8drWl110PhZEg=="
       },
       "xunit.analyzers": {
         "type": "Transitive",
@@ -530,6 +572,7 @@
       "maguire.host": {
         "type": "Project",
         "dependencies": {
+          "Hardware.Info": "[101.1.1.1, )",
           "Maguire.Abstractions": "[1.0.0, )",
           "Maguire.Coordination.Redis": "[1.0.0, )",
           "Maguire.Hosting": "[1.0.0, )",
@@ -713,6 +756,16 @@
           "Google.Protobuf": "3.36.2",
           "Grpc.AspNetCore.Server.ClientFactory": "2.85.0",
           "Grpc.Tools": "2.85.0"
+        }
+      },
+      "Hardware.Info": {
+        "type": "CentralTransitive",
+        "requested": "[101.1.1.1, )",
+        "resolved": "101.1.1.1",
+        "contentHash": "BZ7lRM9nvf4iO9VhwaeJRQZP9o94Y2/8LczXP5baxhWIM62vmBnGJld5cXtQmORqjeQl2HRsDc1XvXxWNuHBjg==",
+        "dependencies": {
+          "Hardware.Info.Core": "101.1.1.1",
+          "System.Management": "8.0.0"
         }
       },
       "Microsoft.AspNetCore.OpenApi": {

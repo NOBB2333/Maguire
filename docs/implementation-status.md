@@ -611,3 +611,31 @@ Maguire（马奎尔）按总体 WP00–WP11（`TECHNICAL-SPEC.md` §16）、能�
     - `web/src/views/DataSourcesView.vue` 与 `web/src/views/RunsAndPlansView.vue`：移除 `allowedDomainsText: '127.0.0.1'`、`baseUri: 'http://127.0.0.1:5000'` 与默认回环/测试表单值，改为空白 + placeholder 提示并补齐前端提交前表单校验。
 - **剩余边界 (`BLOCKED` / `NOT_RUN`)**:
   - 同上：`ADR-0008` Vben Admin 壳决策（`WP11`/`F09` 目标全量门禁仍记 `BLOCKED`）、远程 GitHub Actions 运行实绩、跨平台构建、UI 浏览器 E2E、`D07` 云端 SSH DevWorker、真实容器 Redis/RabbitMQ/Kafka/MinIO/SeaweedFS、Linux H2/H3/H4、`R13` PG 备库切换、8h/72h Soak 与目标硬件 W/P 基准继续诚实标注 `NOT_RUN` / `BLOCKED`。
+
+
+## Maguire 增量改造任务（`ADR-0016`：Framework `F01`–`F06` / `M01`–`M02` / `R01` / `R08` 与 Platform `P01`–`P14`）实测证据
+
+> **编号隔离声明**：以下增量改造编号（`F01`–`F06`、`M01`–`M02`、`R01`、`R08`、`P01`–`P14`）源自增量改造清单（`ADR-0016`），**独立于前文 V7 原始验收编号**（不覆盖 V7 `F01`–`F09` / `R01`–`R18` / `P01`–`P18` 任何条目）。
+
+### 1. Framework 增量条目状态（Schema V10 → V11，严格 30 `.csproj`）
+
+| 增量编号 | 内容摘要 | 本机双引擎实测 | 长稳/多机边界 | 实测证据 |
+|---|---|---|---|---|
+| **增量-F01** | `GET /v1/runs`（绑定权限与筛选游标、单次批量任务摘要消除 N+1）、`GET /v1/runs/summary`、`GET /v1/failures`（`mode=current` vs `mode=history`） | **PASS** | — | `Wave1AIncrementalTransformationTests` & `Wave2OpenControlAndClusterTests`（SQLite + PG16）：501 条跨来源/跨租户翻页零重漏，`pg_stat_user_tables` 验证无随行数线性扫描增长；昨日 `Dead` 任务今日重放成功后从 `current` 移除、在 `history` 仍保留原 `EnteredDead` 与 `AttemptFailed` 事实。 |
+| **增量-F02** | `runtime.run` 可空 `started_at`/`terminal_at`/`source_kind`/`plan_id`（重开清空 `terminal_at` 并保留原终结事件，旧行保持 `NULL`）、`GET /v1/plans`、`GET /v1/plans/{id}/executions` | **PASS** | — | `Wave1AIncrementalTransformationTests`（SQLite + PG16）：10 个独立应触发时点（8 次执行 + 2 次重叠跳过）持久化 10 条唯一 `fire_id` 决策与 8 个可追踪 Run；暂停恢复不重置首次 `startedAtUtc`。 |
+| **增量-F03** | `GET /v1/resources/snapshot`（只读快照、多层配额不重复累加、`16→6` 降配不截断在途值）与 `PlaywrightBrowserTransport` 活跃隔离会话精确登记 | **PASS** | — | `Wave2ResourceAndSamplerUnitTests` & `Wave2OpenControlAndClusterTests`：1 Chromium、3 活跃会话、4/30 已占槽位精确输出 `activeSessionCount=3, slots=4/30`；创建失败/超时/取消/`DisposeAsync` 异常均幂等归零且异常文本脱敏。 |
+| **增量-F04** | `GET /v1/workers/{id}/activity`、`GET /v1/runs/{id}/workers`（分列 `leasedPending`/`executing`、会话、下载、节点包版本实际加载与 `UnloadAsync` 返回诊断；补齐 `SqliteClusterCoordinator` 与 gRPC `ReportWorkerTelemetry`） | **PASS** | — | `Wave2OpenControlAndClusterTests`（SQLite + PG16）：1 Spider × 2 Run × 6 Worker 交叉执行双向可查；节点重启升代后旧 `incarnation` 迟到上报被围栏拒绝；6 台节点中 1 台缺包时准确报告 5 台 `Loaded` 与 1 台 `LoadFailed`。 |
+| **增量-F05** | 保留既有结果链路与 `ResultPipeline` 字节预算；条件触发新增 `GET /v1/runs/{id}/assets` 与 `GET /v1/runs/{id}/assets/{referenceId}/content` 重鉴权流式读取 | **PASS** | — | `Wave1AIncrementalTransformationTests` & `Wave2OpenControlAndClusterTests`：单种子派生、合法零结果带附件、同文件 3 次引用（`totalReferenceCount=3, distinctObjectCount=1`）均可查，零存储路径或源站签名泄露。 |
+| **增量-F06** | 保留 `POST /v1/spiders` 路径安装；新增 `POST /v1/packages/uploads` 流式收包（默认 `activate=false`，64 MiB 上传与预解压炸弹防护，`finally` 清理暂存） | **PASS** | — | `Wave2OpenControlAndClusterTests`：无共享目录流式上传成功安装且不篡改默认激活版本；超限返回 `413`、损坏或膨胀包返回 `400` 且 `.upload-staging` 零残留。 |
+| **增量-M01 / M02** | 非重叠 `30s` `Process`（`WorkingSet64`、单调时钟 CPU% 首样本 `null`、GC 增量不触发 GC）、`60s` 配置暂存卷 `DriveInfo` 及默认关闭的 `Hardware.Info 101.1.1.1` 宿主单采样者 | **PASS** | — | `Wave2ResourceAndSamplerUnitTests`：首样本 CPU 为 `null`、模拟采样挂起不阻塞心跳续租且连续 2 轮缺样标 `isStale=true`；本机回环对比（OFF `8265.3 rps / P99 0.19ms / 111MiB` vs 50ms 高频 ON `9600.8 rps / P99 0.17ms / 111MiB`）；`SolutionArchitectureTests` 强制 SDK/Abstractions 零 `Hardware.Info` 依赖。 |
+| **增量-R01** | 核验生产宿主无关键外部 `IResultSink`（保持 `ExecutionEngine`/`ResultPipeline` 提交顺序不变），补失租与回执丢失对账测试 | **PASS** | — | `Wave1AIncrementalTransformationTests`：模拟失租拒绝提交产生 0 外部 Outbox 投递；已提交事件模拟回执丢失重发经 `InboxProcessor` 幂等消费仅生效 1 次。 |
+| **增量-R08** | **72 小时压测** | **NOT_RUN** | **NOT_RUN** | **按增量清单明确约定保留为 `NOT_RUN`，本次改造不安排执行，不宣称已通过长稳规模验收。** |
+
+### 2. Platform 增量模块状态（严格 6 `.csproj` + `web/` 冻结锁 `pnpm` + `vue-router` + Highcharts）
+
+| 增量模块 | 内容摘要 | 本机与真实 Host 联调 | 说明与验证依据 |
+|---|---|---|---|
+| **共用底座** | 切换 `pnpm@12.8.1`（`--frozen-lockfile`）、`vue-router`（环境/租户切换自动中止请求与 SSE、状态/滚动恢复）、统一 **Highcharts** `MetricChart.vue`（`line`/`column`/`bar`/`networkgraph`/`heatmap`、卸载销毁、键盘/表格等价安全下钻）、多运行域 `X-Maguire-Runtime-Id`、5s 授权短缓存与 1m `MetricBucket` 采样（缺样留 `null`） | **PASS** | `pnpm --dir web run build`（0 TS/Vite 错误，0 ECharts 依赖，`EcommerceProductsView`/`heatmap`/`networkgraph` 独立懒加载 chunk）+ `PlatformWave3BackendTests` & `PlatformWave3BClosureTests`。 |
+| **增量-P01 ~ P10** | `P01` 综合看板、 `P02` 多 Spider 包逻辑目录与按版本查能力、`P03` 网页流式上传与节点加载矩阵、`P04` 去电商默认通用运行管理与外部 Run 发现、`P05` 采集计划列表/触发决策/不推游标手动执行、`P06` 跨批当前/历史失败与受控批量重放（拦截已取消父 Run）、`P07` 集群分区热力图与邻接协同关系图、`P08` 多层配额非相加对比与降配收敛、`P09` 三阶段活动监控（区分活跃会话与槽位）、`P10` 分析员独立可读的通用 `schemaId` 结果与 `F05` 文件重鉴权下载 | **PASS** | `PlatformWave3BackendTests` & `PlatformWave3BClosureTests`：在真实双 `Maguire.Host` 进程（PG16 + SQLite）与非电商双 Spider 测试包 `AcademyCoursePackage`（`course.catalog` + `course.detail`）上端到端跑通。 |
+| **增量-P11** | 客户、应用、一次性 API Key（前缀+SHA-256、即时撤销）、代码注册 `ApiEndpoint` 目录、`ApiGrant`、`.NET` `FixedWindowRateLimiter` + 数据库条件原子扣减日月硬额度、幂等键单次扣费、`ApiCallLog`、`/api/data/v1/*`（存量查询 + 实时双 Spider 单次计费 `Invoke` + 异步 `202` `Run`）及过滤管理 API 的客户专属 OpenAPI 3.1 + `Scalar.AspNetCore 3.6.0` 文档 | **PASS** | `PlatformWave3BClosureTests`：双测试客户覆盖 `401`/`403`/`409`/`429`/`200`/`202`，PG16 与 SQLite 并发争抢最后 1 个日额度严格仅 1 请求通过，单次请求触发 2 只 Spider 仅记 1 次客户调用，`/openapi/customer-data-v1.json` 与 `/scalar/customer` 零管理端点与零密钥泄露。 |
+| **增量-P12 ~ P14** | `P12` 类型化时间窗口独立对象去重告警（“5 分钟内 5 个不同任务 Dead”：4 任务 + 1 重复不触发，第 5 任务仅开 1 条告警并支持确认/恢复）、`P13` 多运行域隔离（相同租户与 `RunId=1` 切环境零串数据）与系统设置、`P14` 统一 `Solutions:Ecommerce:Enabled` 开关（通用部署默认 `false`，不新建 `ecommerce.*` 表且保留既有表/数据/代码，重开立即可用） | **PASS** | `PlatformWave3BackendTests` & `PlatformWave3BClosureTests`（PG16 + SQLite + 双 `Maguire.Host` 进程实测通过）。 |

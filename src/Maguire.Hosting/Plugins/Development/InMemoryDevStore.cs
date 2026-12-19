@@ -46,7 +46,11 @@ internal sealed class InMemoryDevStore : IFrontierStore, IRunStore, IPluginRegis
                 0,
                 0,
                 now,
-                now);
+                now,
+                StartedAtUtc: request.InitialState == RunState.Running ? now : null,
+                TerminalAtUtc: null,
+                SourceKind: string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim(),
+                PlanId: string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim());
             _runs[rid] = run;
             return ValueTask.FromResult(run);
         }
@@ -57,7 +61,13 @@ internal sealed class InMemoryDevStore : IFrontierStore, IRunStore, IPluginRegis
         using (_gate.EnterScope())
         {
             RunRecord run = _runs[runId.Value];
-            RunRecord updated = run with { State = RunState.Running, UpdatedAtUtc = DateTimeOffset.UtcNow };
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            RunRecord updated = run with
+            {
+                State = RunState.Running,
+                StartedAtUtc = run.StartedAtUtc ?? now,
+                UpdatedAtUtc = now,
+            };
             _runs[runId.Value] = updated;
             return ValueTask.FromResult(updated);
         }
@@ -94,13 +104,15 @@ internal sealed class InMemoryDevStore : IFrontierStore, IRunStore, IPluginRegis
         using (_gate.EnterScope())
         {
             RunRecord run = _runs[runId.Value];
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             RunRecord updated = run with
             {
                 State = RunState.Running,
                 PauseMode = null,
                 Generation = run.Generation.Next(),
                 CommandRevision = run.CommandRevision.Next(),
-                UpdatedAtUtc = DateTimeOffset.UtcNow,
+                StartedAtUtc = run.StartedAtUtc ?? now,
+                UpdatedAtUtc = now,
             };
             _runs[runId.Value] = updated;
             return ValueTask.FromResult(updated);
@@ -112,11 +124,13 @@ internal sealed class InMemoryDevStore : IFrontierStore, IRunStore, IPluginRegis
         using (_gate.EnterScope())
         {
             RunRecord run = _runs[runId.Value];
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             RunRecord updated = run with
             {
                 State = RunState.Cancelled,
                 CommandRevision = run.CommandRevision.Next(),
-                UpdatedAtUtc = DateTimeOffset.UtcNow,
+                TerminalAtUtc = run.TerminalAtUtc ?? now,
+                UpdatedAtUtc = now,
             };
             _runs[runId.Value] = updated;
             return ValueTask.FromResult(updated);
@@ -152,10 +166,12 @@ internal sealed class InMemoryDevStore : IFrontierStore, IRunStore, IPluginRegis
             }
 
             bool anyDead = _tasks.Values.Any(t => t.RunId.Value == runId.Value && t.State == TaskState.Dead);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             RunRecord finalized = run with
             {
                 State = anyDead ? RunState.CompletedWithErrors : RunState.Succeeded,
-                UpdatedAtUtc = DateTimeOffset.UtcNow,
+                TerminalAtUtc = run.TerminalAtUtc ?? now,
+                UpdatedAtUtc = now,
             };
             _runs[runId.Value] = finalized;
             return ValueTask.FromResult<RunRecord?>(finalized);

@@ -58,7 +58,10 @@ echo "=== [Framework 4/9] Framework Release build (0 warnings / 0 errors) ==="
 dotnet build Maguire.Framework.slnx -c Release --no-restore -warnaserror
 
 echo "=== [Framework 5/9] Framework full Release test suite (Unit + Contract + Fault + Integration) ==="
-dotnet test Maguire.Framework.slnx -c Release --no-build
+dotnet test --project tests/Maguire.Tests.Contract/Maguire.Tests.Contract.csproj -c Release --no-build --minimum-expected-tests 8
+dotnet test --project tests/Maguire.Tests.Unit/Maguire.Tests.Unit.csproj -c Release --no-build --minimum-expected-tests 151
+dotnet test --project tests/Maguire.Tests.Fault/Maguire.Tests.Fault.csproj -c Release --no-build --minimum-expected-tests 62 -- -maxThreads 4
+dotnet test --project tests/Maguire.Tests.Integration/Maguire.Tests.Integration.csproj -c Release --no-build --minimum-expected-tests 165 -- -maxThreads 4
 
 echo "=== [Framework 6/9] Maguire.Samples & Maguire.Host smoke check ==="
 dotnet run --project samples/Maguire.Samples/Maguire.Samples.csproj -c Release --no-build

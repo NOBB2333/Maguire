@@ -14,7 +14,12 @@ internal sealed record HostObservabilityConfig(
     int MaxEventBytes = 8192,
     long MaxBufferedBytes = 8L * 1024 * 1024,
     int FlushTimeoutMs = 1000,
-    string? OtlpEndpoint = null);
+    string? OtlpEndpoint = null,
+    bool HardwareSamplingEnabled = false,
+    int ProcessSampleIntervalSeconds = 30,
+    int VolumeSampleIntervalSeconds = 60,
+    int HardwareSampleIntervalSeconds = 60,
+    string? LocalStagingVolumePath = null);
 
 internal sealed record HostObjectStorageConfig(
     string Provider = "Local",
@@ -284,7 +289,24 @@ internal static partial class HostConfigurationLoader
         int flushMs = ResolveInt(null, null, "Observability:FlushTimeoutMs", 1000);
         string otlpEnvVar = ResolveValue(null, null, "Observability:OtlpEndpointEnvVar") ?? "OTEL_EXPORTER_OTLP_ENDPOINT";
         string? otlpEndpoint = getEnv(otlpEnvVar);
-        HostObservabilityConfig observability = new(logProvider, minLevel, queueCap, maxEvBytes, maxBufBytes, flushMs, otlpEndpoint);
+        bool hardwareSamplingEnabled = ResolveBool("enable-hardware-sampling", "MAGUIRE_HARDWARE_SAMPLING_ENABLED", "Observability:HardwareSamplingEnabled", false);
+        int procSampleSec = Math.Max(1, ResolveInt("process-sample-interval-sec", "MAGUIRE_PROCESS_SAMPLE_INTERVAL_SEC", "Observability:ProcessSampleIntervalSeconds", 30));
+        int volSampleSec = Math.Max(1, ResolveInt("volume-sample-interval-sec", "MAGUIRE_VOLUME_SAMPLE_INTERVAL_SEC", "Observability:VolumeSampleIntervalSeconds", 60));
+        int hwSampleSec = Math.Max(1, ResolveInt("hardware-sample-interval-sec", "MAGUIRE_HARDWARE_SAMPLE_INTERVAL_SEC", "Observability:HardwareSampleIntervalSeconds", 60));
+        string? localStagingVolPath = ResolveValue(p.Get("local-staging-volume-path"), "MAGUIRE_LOCAL_STAGING_VOLUME_PATH", "Observability:LocalStagingVolumePath");
+        HostObservabilityConfig observability = new(
+            logProvider,
+            minLevel,
+            queueCap,
+            maxEvBytes,
+            maxBufBytes,
+            flushMs,
+            otlpEndpoint,
+            hardwareSamplingEnabled,
+            procSampleSec,
+            volSampleSec,
+            hwSampleSec,
+            localStagingVolPath);
 
         // Object Storage (Local vs S3)
         string objProvider = ResolveValue(p.Get("object-store"), "MAGUIRE_OBJECT_STORE", "ObjectStorage:Provider") ?? "Local";

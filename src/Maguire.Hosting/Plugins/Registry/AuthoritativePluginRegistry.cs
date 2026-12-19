@@ -1,10 +1,13 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ports;
 using Maguire.Hosting.Plugins.Loading;
 using Maguire.Hosting.Plugins.Packaging;
+using Maguire.Runtime.Observability;
 
 namespace Maguire.Hosting.Plugins.Registry;
 
@@ -20,6 +23,7 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
     private readonly CollectibleAlcPluginLoader _loader;
     private readonly SpiderPackageInstaller _installer;
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, WorkerPluginStatusRecord> _localPluginStatuses = new(StringComparer.Ordinal);
     private (long MaxRevision, int ActiveOrDrainingCount) _lastWatermark;
     private long _lastFullReconcileTimestamp;
     private bool _hasReconciled;
@@ -75,9 +79,11 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
         try
         {
             await _loader.LoadPackageAsync(installed, ct).ConfigureAwait(false);
+            RecordLocalStatus(installed.VersionId, registered.SpiderIds, PluginLifecycleState.Loaded, sanitizedError: null);
         }
         catch (Exception ex)
         {
+            RecordLocalStatus(installed.VersionId, registered.SpiderIds, PluginLifecycleState.LoadFailed, LogRedactor.SanitizeException(ex, 256));
             if (registered.State == PluginLifecycleState.Validated)
             {
                 await _store.TransitionStateAsync(
@@ -175,11 +181,19 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
         await _store.TransitionStateAsync(versionId, PluginLifecycleState.Unloading, ct: ct).ConfigureAwait(false);
         PluginLifecycleState resultState = await _loader.UnloadAsync(versionId, ct).ConfigureAwait(false);
         PluginUnloadDiagnostic? diag = _loader.GetLastUnloadDiagnostic(versionId);
+        string? unloadError = resultState == PluginLifecycleState.UnloadFailed
+            ? LogRedactor.Sanitize(diag?.Reason ?? "Collectible ALC remained alive.", 256)
+            : null;
+        PluginVersionRecord? existingRecord = await _store.GetVersionAsync(versionId, ct).ConfigureAwait(false);
+        if (existingRecord is not null)
+        {
+            RecordLocalStatus(versionId, existingRecord.SpiderIds, resultState, unloadError);
+        }
 
         return await _store.TransitionStateAsync(
             versionId,
             resultState,
-            resultState == PluginLifecycleState.UnloadFailed ? diag?.Reason ?? "Collectible ALC remained alive." : null,
+            unloadError,
             ct: ct).ConfigureAwait(false);
     }
 
@@ -249,6 +263,33 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
         }
     }
 
+    /// <summary>
+    /// Gets the authoritative per-worker plugin load/unload diagnostic status snapshot (<c>F04</c>).
+    /// </summary>
+    public IReadOnlyList<WorkerPluginStatusRecord> GetLocalPluginStatuses() =>
+        _localPluginStatuses.Values
+            .OrderBy(static s => s.PackageId, StringComparer.Ordinal)
+            .ThenBy(static s => s.Version, StringComparer.Ordinal)
+            .ToArray();
+
+    private static string StatusKey(SpiderVersionId id) => $"{id.PackageId}|{id.Version}|{id.ContentHash}";
+
+    private void RecordLocalStatus(
+        SpiderVersionId versionId,
+        IReadOnlyList<SpiderId> spiderIds,
+        PluginLifecycleState state,
+        string? sanitizedError)
+    {
+        _localPluginStatuses[StatusKey(versionId)] = new WorkerPluginStatusRecord(
+            versionId.PackageId,
+            versionId.Version,
+            versionId.ContentHash,
+            spiderIds.Select(static s => s.Value).ToArray(),
+            state,
+            sanitizedError,
+            DateTimeOffset.UtcNow);
+    }
+
     private async ValueTask<int> ReconcileCoreAsync(CancellationToken ct)
     {
         IReadOnlyList<PluginVersionRecord> versions = await _store.ListVersionsAsync(
@@ -265,17 +306,54 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
             {
                 if (!_loader.IsLoaded(version.VersionId))
                 {
-                    InstalledSpiderPackage staged = _installer.VerifyStagedDirectory(version.ArtifactPath);
-                    await _loader.LoadPackageAsync(staged, ct).ConfigureAwait(false);
-                    changedCount++;
+                    try
+                    {
+                        InstalledSpiderPackage staged = _installer.VerifyStagedDirectory(version.ArtifactPath);
+                        await _loader.LoadPackageAsync(staged, ct).ConfigureAwait(false);
+                        RecordLocalStatus(version.VersionId, version.SpiderIds, PluginLifecycleState.Loaded, sanitizedError: null);
+                        changedCount++;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        // Isolate missing/corrupt package failures so healthy packages on this worker still reconcile (F04/F06).
+                        RecordLocalStatus(
+                            version.VersionId,
+                            version.SpiderIds,
+                            PluginLifecycleState.LoadFailed,
+                            LogRedactor.SanitizeException(ex, 256));
+                        continue;
+                    }
+                }
+                else
+                {
+                    RecordLocalStatus(version.VersionId, version.SpiderIds, PluginLifecycleState.Loaded, sanitizedError: null);
                 }
 
                 if (!HasValidCompleteOperationsMetadata(version.OperationsMetadataJson))
                 {
-                    PluginVersionRecord updated = await EnsureOperationsMetadataPersistedAsync(version, ct).ConfigureAwait(false);
-                    if (!string.Equals(updated.OperationsMetadataJson, version.OperationsMetadataJson, StringComparison.Ordinal))
+                    try
                     {
-                        changedCount++;
+                        PluginVersionRecord updated = await EnsureOperationsMetadataPersistedAsync(version, ct).ConfigureAwait(false);
+                        if (!string.Equals(updated.OperationsMetadataJson, version.OperationsMetadataJson, StringComparison.Ordinal))
+                        {
+                            changedCount++;
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordLocalStatus(
+                            version.VersionId,
+                            version.SpiderIds,
+                            PluginLifecycleState.LoadFailed,
+                            LogRedactor.SanitizeException(ex, 256));
                     }
                 }
             }
@@ -291,7 +369,12 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
                              or PluginLifecycleState.ValidationFailed
                              or PluginLifecycleState.LoadFailed)
             {
-                _ = await _loader.UnloadAsync(loaded.VersionId, ct).ConfigureAwait(false);
+                PluginLifecycleState unloadResult = await _loader.UnloadAsync(loaded.VersionId, ct).ConfigureAwait(false);
+                PluginUnloadDiagnostic? diag = _loader.GetLastUnloadDiagnostic(loaded.VersionId);
+                string? unloadError = unloadResult == PluginLifecycleState.UnloadFailed
+                    ? LogRedactor.Sanitize(diag?.Reason ?? "Collectible ALC remained alive after unload.", 256)
+                    : null;
+                RecordLocalStatus(loaded.VersionId, loaded.SpiderIds, unloadResult, unloadError);
                 changedCount++;
             }
         }

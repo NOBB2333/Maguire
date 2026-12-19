@@ -20,21 +20,37 @@ internal interface IAdmissionMetadataPermit : IResourcePermit
 /// <see cref="TokenBucketRateLimiter"/>, and atomic byte-budget accounting across hierarchical and cross-cutting scopes
 /// (<c>TECHNICAL-SPEC.md</c> §8.4, <c>08-CONCURRENCY-OPTIONS.md</c>).
 /// </summary>
-public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
+public sealed class LocalResourceGovernor : IResourceGovernor, IResourceGovernorSnapshotProvider, IDisposable
 {
     private readonly ConcurrentDictionary<ResourceScopeKey, ScopeState> _scopes = new();
     private readonly ConcurrentDictionary<(ResourceStageKind Stage, ResourceScopeKey Scope), ScopeState> _stageScopes = new();
     private readonly Lock _admissionGate = new();
     private readonly object _waiterLock = new();
     private readonly List<TaskCompletionSource<bool>> _waiters = [];
+    private readonly IBrowserSessionTracker? _browserSessionTracker;
+    private readonly int[] _stageInUse = new int[5];
+    private readonly LocalWaiterCounter[] _stageWaiters =
+    [
+        new(),
+        new(),
+        new(),
+        new(),
+        new(),
+    ];
+    private readonly LocalWaiterCounter _httpWaiters = new();
+    private readonly LocalWaiterCounter _byteWaiters = new();
+    private long _activeHttpPermits;
     private long _nextPermitId;
     private int _disposed;
 
     /// <summary>
     /// Initializes a new <see cref="LocalResourceGovernor"/> with optional initial <see cref="ResourceQuotaPolicy"/> policies.
     /// </summary>
-    public LocalResourceGovernor(IEnumerable<ResourceQuotaPolicy>? initialPolicies = null)
+    public LocalResourceGovernor(
+        IEnumerable<ResourceQuotaPolicy>? initialPolicies = null,
+        IBrowserSessionTracker? browserSessionTracker = null)
     {
+        _browserSessionTracker = browserSessionTracker;
         if (initialPolicies is not null)
         {
             foreach (ResourceQuotaPolicy policy in initialPolicies)
@@ -84,33 +100,55 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
             : [(stage, scope), (stage, stageScope)];
 
         ResourceWaitReason firstObservedWaitReason = ResourceWaitReason.None;
-        while (true)
+        LocalWaiterCounter stageWaiter = _stageWaiters[(int)stage];
+        bool enteredWait = false;
+        long waitStart = 0;
+        KnownWaitCondition lastCondition = KnownWaitCondition.None;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-            if (TryAcquireStageScopes(
-                stage,
-                scope,
-                candidateStageKeys,
-                estimatedBytes,
-                out LocalResourcePermit? permit,
-                out ResourceWaitReason waitReason))
+            while (true)
             {
-                if (firstObservedWaitReason != ResourceWaitReason.None && permit is not null)
+                ct.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+                if (TryAcquireStageScopes(
+                    stage,
+                    scope,
+                    candidateStageKeys,
+                    estimatedBytes,
+                    out LocalResourcePermit? permit,
+                    out ResourceWaitReason waitReason))
                 {
-                    permit = permit.WithObservedWaitReason(firstObservedWaitReason);
+                    if (firstObservedWaitReason != ResourceWaitReason.None && permit is not null)
+                    {
+                        permit = permit.WithObservedWaitReason(firstObservedWaitReason);
+                    }
+
+                    Interlocked.Increment(ref _stageInUse[(int)stage]);
+                    return permit!;
                 }
 
-                return permit!;
-            }
+                if (firstObservedWaitReason == ResourceWaitReason.None)
+                {
+                    firstObservedWaitReason = waitReason;
+                }
 
-            if (firstObservedWaitReason == ResourceWaitReason.None)
+                lastCondition = waitReason == ResourceWaitReason.ByteBudget ? KnownWaitCondition.BufferedBytes : KnownWaitCondition.StageSlot;
+                if (!enteredWait)
+                {
+                    enteredWait = true;
+                    waitStart = stageWaiter.BeginWait(lastCondition);
+                }
+
+                await WaitForCapacitySignalAsync(TimeSpan.FromMilliseconds(20), ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (enteredWait)
             {
-                firstObservedWaitReason = waitReason;
+                stageWaiter.EndWait(waitStart, lastCondition);
             }
-
-            await WaitForCapacitySignalAsync(TimeSpan.FromMilliseconds(20), ct).ConfigureAwait(false);
         }
     }
 
@@ -166,15 +204,33 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
         ct.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfNegative(bytes);
 
-        while (true)
+        bool enteredWait = false;
+        long waitStart = 0;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            if (TryReserveBytes(scope, bytes, out IResourcePermit? permit) && permit is not null)
+            while (true)
             {
-                return permit;
-            }
+                ct.ThrowIfCancellationRequested();
+                if (TryReserveBytes(scope, bytes, out IResourcePermit? permit) && permit is not null)
+                {
+                    return permit;
+                }
 
-            await WaitForCapacitySignalAsync(TimeSpan.FromMilliseconds(25), ct).ConfigureAwait(false);
+                if (!enteredWait)
+                {
+                    enteredWait = true;
+                    waitStart = _byteWaiters.BeginWait(KnownWaitCondition.BufferedBytes);
+                }
+
+                await WaitForCapacitySignalAsync(TimeSpan.FromMilliseconds(25), ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (enteredWait)
+            {
+                _byteWaiters.EndWait(waitStart, KnownWaitCondition.BufferedBytes);
+            }
         }
     }
 
@@ -210,6 +266,134 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
         ResourcePolicySnapshot snapshot = ApplyPolicySync(policy);
         NotifyWaiters();
         return ValueTask.FromResult(snapshot);
+    }
+
+    /// <inheritdoc />
+    public ValueTask<ResourceGovernorSnapshot> GetSnapshotAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        List<ResourceScopeSnapshotEntry> scopeEntries = [];
+        long totalBuffered = 0;
+
+        foreach ((_, ScopeState state) in _scopes)
+        {
+            ResourcePolicySnapshot snap = state.GetSnapshot();
+            totalBuffered += snap.CurrentBufferedBytes;
+            KnownWaitCondition primaryWait = snap.PrimaryWaitReason switch
+            {
+                ResourceWaitReason.RateLimit => KnownWaitCondition.QuotaRate,
+                ResourceWaitReason.ByteBudget => KnownWaitCondition.BufferedBytes,
+                ResourceWaitReason.None => KnownWaitCondition.None,
+                _ => KnownWaitCondition.QuotaConcurrency,
+            };
+            scopeEntries.Add(new ResourceScopeSnapshotEntry(
+                snap.Policy.Scope.Kind,
+                snap.Policy.Scope.ScopeId,
+                snap.Policy.Revision.Value,
+                snap.Policy.MaxConcurrency,
+                snap.CurrentInFlight,
+                snap.CurrentInFlight,
+                FrozenConcurrency: 0,
+                snap.AvailableConcurrency,
+                snap.Policy.MaxRequestsPerSecond,
+                AvailableRateTokens: null,
+                snap.Policy.MaxBufferedBytes,
+                snap.CurrentBufferedBytes,
+                snap.Policy.State.ToString(),
+                primaryWait,
+                Waiters: null));
+        }
+
+        scopeEntries.Sort(static (a, b) =>
+        {
+            int cmp = a.ScopeKind.CompareTo(b.ScopeKind);
+            return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.ScopeId, b.ScopeId);
+        });
+
+        StageResourceSnapshot[] stages =
+        [
+            BuildStageSnapshot(ResourceStageKind.CpuParse),
+            BuildStageSnapshot(ResourceStageKind.Storage),
+            BuildStageSnapshot(ResourceStageKind.FileTransfer),
+            BuildStageSnapshot(ResourceStageKind.Browser),
+        ];
+
+        WaiterMetricsSnapshot httpWaiters = _httpWaiters.Snapshot();
+        WaiterMetricsSnapshot byteWaiters = _byteWaiters.Snapshot();
+
+        return ValueTask.FromResult(new ResourceGovernorSnapshot(
+            DateTimeOffset.UtcNow,
+            Coverage: "complete",
+            WorkerId: null,
+            WorkerIncarnation: null,
+            MaxBufferedBytesPerWorker: null,
+            CurrentWorkerBufferedBytes: totalBuffered,
+            CachedUnusedCredits: 0,
+            Math.Max(0, Volatile.Read(ref _activeHttpPermits)),
+            httpWaiters.CurrentWaiting,
+            scopeEntries,
+            stages,
+            _browserSessionTracker?.GetSnapshot(),
+            httpWaiters,
+            byteWaiters));
+    }
+
+    private StageResourceSnapshot BuildStageSnapshot(ResourceStageKind stage)
+    {
+        ResourceScopeKey stageKey = new(ResourceScopeKind.Worker, $"stage:{stage}");
+        int? limit = _stageScopes.TryGetValue((stage, stageKey), out ScopeState? state)
+            ? state.Policy.MaxConcurrency
+            : null;
+        int inUse = Math.Max(0, Volatile.Read(ref _stageInUse[(int)stage]));
+        int? available = limit.HasValue ? Math.Max(0, limit.Value - inUse) : null;
+        return new StageResourceSnapshot(
+            stage,
+            limit,
+            inUse,
+            available,
+            _stageWaiters[(int)stage].Snapshot());
+    }
+
+    private void OnPermitConcurrencyReleased(ResourceStageKind stage, bool isStageAcquisition)
+    {
+        if (stage == ResourceStageKind.Http && !isStageAcquisition)
+        {
+            DecrementNonNegative(ref _activeHttpPermits);
+        }
+        else if (isStageAcquisition && stage != ResourceStageKind.Http)
+        {
+            int idx = (int)stage;
+            while (true)
+            {
+                int cur = Volatile.Read(ref _stageInUse[idx]);
+                if (cur <= 0)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _stageInUse[idx], cur - 1, cur) == cur)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void DecrementNonNegative(ref long value)
+    {
+        while (true)
+        {
+            long cur = Volatile.Read(ref value);
+            if (cur <= 0)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref value, cur - 1, cur) == cur)
+            {
+                return;
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -310,7 +494,8 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
                     estimatedBytes,
                     Array.Empty<AcquiredScopeReservation>(),
                     ResourceWaitReason.None,
-                    NotifyWaiters);
+                    NotifyWaiters,
+                    () => OnPermitConcurrencyReleased(stage, isStageAcquisition: true));
                 return true;
             }
 
@@ -359,7 +544,8 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
                     estimatedBytes,
                     acquired.ToArray(),
                     ResourceWaitReason.None,
-                    NotifyWaiters);
+                    NotifyWaiters,
+                    () => OnPermitConcurrencyReleased(stage, isStageAcquisition: true));
                 return true;
             }
             catch
@@ -378,35 +564,64 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
         CancellationToken ct)
     {
         ResourceWaitReason firstObservedWaitReason = ResourceWaitReason.None;
-
-        while (true)
+        LocalWaiterCounter? enteredCounter = null;
+        long waitStart = 0;
+        KnownWaitCondition lastCondition = KnownWaitCondition.None;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-            if (TryAcquireAllScopes(
-                stage,
-                candidateScopes,
-                estimatedBytes,
-                consumeRateToken,
-                out LocalResourcePermit? permit,
-                out ResourceWaitReason waitReason,
-                out TimeSpan retryDelay))
+            while (true)
             {
-                if (firstObservedWaitReason != ResourceWaitReason.None && permit is not null)
+                ct.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+                if (TryAcquireAllScopes(
+                    stage,
+                    candidateScopes,
+                    estimatedBytes,
+                    consumeRateToken,
+                    out LocalResourcePermit? permit,
+                    out ResourceWaitReason waitReason,
+                    out TimeSpan retryDelay))
                 {
-                    permit = permit.WithObservedWaitReason(firstObservedWaitReason);
+                    if (firstObservedWaitReason != ResourceWaitReason.None && permit is not null)
+                    {
+                        permit = permit.WithObservedWaitReason(firstObservedWaitReason);
+                    }
+
+                    Interlocked.Increment(ref _activeHttpPermits);
+                    return permit!;
                 }
 
-                return permit!;
-            }
+                if (firstObservedWaitReason == ResourceWaitReason.None)
+                {
+                    firstObservedWaitReason = waitReason;
+                }
 
-            if (firstObservedWaitReason == ResourceWaitReason.None)
-            {
-                firstObservedWaitReason = waitReason;
-            }
+                lastCondition = waitReason switch
+                {
+                    ResourceWaitReason.RateLimit => KnownWaitCondition.QuotaRate,
+                    ResourceWaitReason.ByteBudget => KnownWaitCondition.BufferedBytes,
+                    _ => KnownWaitCondition.QuotaConcurrency,
+                };
+                LocalWaiterCounter targetCounter = lastCondition == KnownWaitCondition.BufferedBytes ? _byteWaiters : _httpWaiters;
+                if (enteredCounter is null)
+                {
+                    enteredCounter = targetCounter;
+                    waitStart = enteredCounter.BeginWait(lastCondition);
+                }
+                else if (!ReferenceEquals(enteredCounter, targetCounter))
+                {
+                    enteredCounter.EndWait(waitStart, lastCondition);
+                    enteredCounter = targetCounter;
+                    waitStart = enteredCounter.BeginWait(lastCondition);
+                }
 
-            await WaitForCapacitySignalAsync(retryDelay, ct).ConfigureAwait(false);
+                await WaitForCapacitySignalAsync(retryDelay, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            enteredCounter?.EndWait(waitStart, lastCondition);
         }
     }
 
@@ -443,7 +658,8 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
                     estimatedBytes,
                     Array.Empty<AcquiredScopeReservation>(),
                     ResourceWaitReason.None,
-                    NotifyWaiters);
+                    NotifyWaiters,
+                    () => OnPermitConcurrencyReleased(stage, isStageAcquisition: false));
                 return true;
             }
 
@@ -497,7 +713,8 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
                     estimatedBytes,
                     acquired.ToArray(),
                     ResourceWaitReason.None,
-                    NotifyWaiters);
+                    NotifyWaiters,
+                    () => OnPermitConcurrencyReleased(stage, isStageAcquisition: false));
                 return true;
             }
             catch
@@ -902,10 +1119,45 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
         }
     }
 
+    private sealed class LocalWaiterCounter
+    {
+        private long _currentWaiting;
+        private long _totalWaitCount;
+        private long _cumulativeWaitTicks;
+        private int _lastCondition;
+
+        public long BeginWait(KnownWaitCondition condition)
+        {
+            Interlocked.Increment(ref _currentWaiting);
+            Interlocked.Increment(ref _totalWaitCount);
+            Volatile.Write(ref _lastCondition, (int)condition);
+            return Stopwatch.GetTimestamp();
+        }
+
+        public void EndWait(long startTicks, KnownWaitCondition condition)
+        {
+            long elapsedTicks = Math.Max(0L, Stopwatch.GetTimestamp() - startTicks);
+            Interlocked.Add(ref _cumulativeWaitTicks, elapsedTicks);
+            Volatile.Write(ref _lastCondition, (int)condition);
+            DecrementNonNegative(ref _currentWaiting);
+        }
+
+        public WaiterMetricsSnapshot Snapshot()
+        {
+            long waiting = Math.Max(0L, Volatile.Read(ref _currentWaiting));
+            long total = Interlocked.Read(ref _totalWaitCount);
+            long ticks = Interlocked.Read(ref _cumulativeWaitTicks);
+            double ms = (double)ticks * 1000.0 / Stopwatch.Frequency;
+            return new WaiterMetricsSnapshot(waiting, total, ms, (KnownWaitCondition)Volatile.Read(ref _lastCondition));
+        }
+    }
+
     private sealed class LocalResourcePermit : IAdmissionMetadataPermit
     {
         private readonly AcquiredScopeReservation[] _reservations;
         private readonly Action _notifyWaiters;
+        private readonly Action? _onConcurrencyReleased;
+        private int _concurrencyCallbackFired;
         private int _disposed;
 
         public LocalResourcePermit(
@@ -915,7 +1167,8 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
             long reservedBytes,
             AcquiredScopeReservation[] reservations,
             ResourceWaitReason waitReason,
-            Action notifyWaiters)
+            Action notifyWaiters,
+            Action? onConcurrencyReleased = null)
         {
             PermitId = permitId;
             PolicyRevision = policyRevision;
@@ -924,6 +1177,7 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
             _reservations = reservations;
             WaitReason = waitReason;
             _notifyWaiters = notifyWaiters;
+            _onConcurrencyReleased = onConcurrencyReleased;
         }
 
         public long PermitId { get; }
@@ -933,7 +1187,7 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
         public ResourceWaitReason WaitReason { get; }
 
         public LocalResourcePermit WithObservedWaitReason(ResourceWaitReason reason) =>
-            new(PermitId, PolicyRevision, Stage, ReservedBytes, _reservations, reason, _notifyWaiters);
+            new(PermitId, PolicyRevision, Stage, ReservedBytes, _reservations, reason, _notifyWaiters, _onConcurrencyReleased);
 
         public void ReleaseConcurrencyEarly()
         {
@@ -947,6 +1201,11 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
                 reservation.ReleaseConcurrency();
             }
 
+            if (Interlocked.Exchange(ref _concurrencyCallbackFired, 1) == 0)
+            {
+                _onConcurrencyReleased?.Invoke();
+            }
+
             _notifyWaiters();
         }
 
@@ -957,6 +1216,11 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IDisposable
                 for (int i = _reservations.Length - 1; i >= 0; i--)
                 {
                     _reservations[i].ReleaseAll();
+                }
+
+                if (Interlocked.Exchange(ref _concurrencyCallbackFired, 1) == 0)
+                {
+                    _onConcurrencyReleased?.Invoke();
                 }
 
                 _notifyWaiters();

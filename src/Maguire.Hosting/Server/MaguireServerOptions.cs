@@ -143,4 +143,25 @@ public sealed class MaguireServerOptions
     /// When omitted, <c>MAGUIRE_SECRET_MASTER_KEY</c> or an ephemeral per-host CSPRNG key is used.
     /// </summary>
     public string? SecretMasterKeyBase64 { get; init; }
+
+    /// <summary>
+    /// Gets or sets whether streaming <c>.spider</c> uploads (<c>POST /v1/packages/uploads</c>) are enabled (<c>F06</c>).
+    /// Defaults to <see langword="true"/> and can be disabled for clean rollback to <c>sourcePath</c>-only installation.
+    /// </summary>
+    public bool EnablePackageUploads { get; init; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum compressed upload size (in bytes) accepted by <c>POST /v1/packages/uploads</c> (defaults to 64 MiB).
+    /// </summary>
+    public long MaxPackageUploadBytes { get; init; } = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets the interval for asynchronous worker activity telemetry reporting (<c>F04</c>, defaults to 1 second).
+    /// </summary>
+    public TimeSpan TelemetryReportInterval { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Gets or sets the staleness threshold after which workers without a recent heartbeat are flagged <c>isStale = true</c> (<c>F04</c>, defaults to 30 seconds).
+    /// </summary>
+    public TimeSpan WorkerStaleThreshold { get; init; } = TimeSpan.FromSeconds(30);
 }

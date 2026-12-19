@@ -93,6 +93,9 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
             string nowIso = FormatIso(now);
             string? idem = string.IsNullOrWhiteSpace(request.IdempotencyKey) ? null : request.IdempotencyKey.Trim();
+            string? sourceKind = string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim();
+            string? planId = string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim();
+            DateTimeOffset? startedAt = request.InitialState == RunState.Running ? now : null;
 
             await using (SqliteCommand cmd = conn.CreateCommand())
             {
@@ -101,11 +104,13 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                     INSERT INTO runtime_run (
                         run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                         state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                        discovered_count, duplicate_count, created_at_utc, updated_at_utc)
+                        discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                        started_at, terminal_at, source_kind, plan_id)
                     VALUES (
                         @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                         @state, NULL, @generation, @command_revision, @is_input_sealed, @idempotency_key,
-                        0, 0, @now, @now);
+                        0, 0, @now, @now,
+                        @started_at, NULL, @source_kind, @plan_id);
                     """;
                 cmd.Parameters.AddWithValue("@run_id", runId.Value);
                 cmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
@@ -120,6 +125,9 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 cmd.Parameters.AddWithValue("@is_input_sealed", request.IsInputSealed ? 1 : 0);
                 cmd.Parameters.AddWithValue("@idempotency_key", (object?)idem ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@now", nowIso);
+                cmd.Parameters.AddWithValue("@started_at", startedAt.HasValue ? nowIso : DBNull.Value);
+                cmd.Parameters.AddWithValue("@source_kind", (object?)sourceKind ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@plan_id", (object?)planId ?? DBNull.Value);
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
@@ -156,7 +164,11 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 0,
                 0,
                 now,
-                now);
+                now,
+                startedAt,
+                TerminalAtUtc: null,
+                sourceKind,
+                planId);
         }
         finally
         {
@@ -187,7 +199,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 nextRev);
 
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
-            await UpdateRunLifecycleAsync(conn, tx, runId, next, now, ct).ConfigureAwait(false);
+            (DateTimeOffset? startedAt, DateTimeOffset? terminalAt) =
+                await UpdateRunLifecycleAsync(conn, tx, runId, next, now, ct).ConfigureAwait(false);
             await InsertRunEventInTxAsync(
                 conn,
                 tx,
@@ -211,6 +224,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 Generation = next.Generation,
                 CommandRevision = next.CommandRevision,
                 UpdatedAtUtc = now,
+                StartedAtUtc = startedAt,
+                TerminalAtUtc = terminalAt,
             };
         }
         finally
@@ -410,7 +425,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 nextRev);
 
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
-            await UpdateRunLifecycleAsync(conn, tx, runId, next, now, ct).ConfigureAwait(false);
+            (DateTimeOffset? startedAt, DateTimeOffset? terminalAt) =
+                await UpdateRunLifecycleAsync(conn, tx, runId, next, now, ct).ConfigureAwait(false);
             await InsertRunEventInTxAsync(
                 conn,
                 tx,
@@ -435,6 +451,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 Generation = next.Generation,
                 CommandRevision = next.CommandRevision,
                 UpdatedAtUtc = now,
+                StartedAtUtc = startedAt,
+                TerminalAtUtc = terminalAt,
             };
         }
         finally
@@ -508,7 +526,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 await cancelTasks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            await UpdateRunLifecycleAsync(conn, tx, runId, cancelled, now, ct).ConfigureAwait(false);
+            (DateTimeOffset? startedAt, DateTimeOffset? terminalAt) =
+                await UpdateRunLifecycleAsync(conn, tx, runId, cancelled, now, ct).ConfigureAwait(false);
             await InsertRunEventInTxAsync(
                 conn,
                 tx,
@@ -532,6 +551,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 Generation = cancelled.Generation,
                 CommandRevision = cancelled.CommandRevision,
                 UpdatedAtUtc = now,
+                StartedAtUtc = startedAt,
+                TerminalAtUtc = terminalAt,
             };
         }
         finally
@@ -660,7 +681,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 nextRev);
 
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
-            await UpdateRunLifecycleAsync(conn, tx, runId, next, now, ct).ConfigureAwait(false);
+            (DateTimeOffset? startedAt, DateTimeOffset? terminalAt) =
+                await UpdateRunLifecycleAsync(conn, tx, runId, next, now, ct).ConfigureAwait(false);
             await InsertRunEventInTxAsync(
                 conn,
                 tx,
@@ -686,6 +708,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 Generation = next.Generation,
                 CommandRevision = next.CommandRevision,
                 UpdatedAtUtc = now,
+                StartedAtUtc = startedAt,
+                TerminalAtUtc = terminalAt,
             };
         }
         finally
@@ -1240,6 +1264,48 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 ct).ConfigureAwait(false);
 
             await UpdateAttemptOutcomeAsync(conn, tx, taskId, epoch, outcome, nowIso, ct).ConfigureAwait(false);
+            if (outcome.Kind is AttemptOutcomeKind.RetryableFailure or AttemptOutcomeKind.PermanentFailure)
+            {
+                await InsertTaskFailureEventInTxAsync(
+                    conn,
+                    tx,
+                    task.TenantId,
+                    task.RunId.Value,
+                    task.SpiderId,
+                    task.SpiderVersion,
+                    taskId.Value,
+                    epoch.Value,
+                    "AttemptFailed",
+                    task.LeaseOwner,
+                    task.LeaseOwnerIncarnation,
+                    task.Spec.BusinessKey,
+                    outcome.ErrorCategory,
+                    outcome.ErrorMessage,
+                    nowIso,
+                    ct).ConfigureAwait(false);
+            }
+
+            if (nextState == TaskState.Dead)
+            {
+                await InsertTaskFailureEventInTxAsync(
+                    conn,
+                    tx,
+                    task.TenantId,
+                    task.RunId.Value,
+                    task.SpiderId,
+                    task.SpiderVersion,
+                    taskId.Value,
+                    epoch.Value,
+                    "EnteredDead",
+                    task.LeaseOwner,
+                    task.LeaseOwnerIncarnation,
+                    task.Spec.BusinessKey,
+                    outcome.ErrorCategory,
+                    outcome.ErrorMessage,
+                    nowIso,
+                    ct).ConfigureAwait(false);
+            }
+
             await tx.CommitAsync(ct).ConfigureAwait(false);
             return true;
         }
@@ -1268,17 +1334,20 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
 
             await PromoteDueRetryWaitAsync(conn, tx, cutoffMs, nowIso, ct).ConfigureAwait(false);
 
-            List<(long TaskId, long Epoch, bool Exhausted)> expired = [];
+            List<(long TaskId, long Epoch, bool Exhausted, string TenantId, long RunId, string SpiderId, string SpiderVersion, string? WorkerId, long? WorkerIncarnation, string? BusinessKey)> expired = [];
             await using (SqliteCommand selectCmd = conn.CreateCommand())
             {
                 selectCmd.Transaction = tx;
                 selectCmd.CommandText = """
-                    SELECT task_id, lease_epoch, (attempt_count >= max_attempts) AS exhausted
-                    FROM runtime_task
-                    WHERE state IN (@leased, @running)
-                      AND lease_until_unix_ms IS NOT NULL
-                      AND lease_until_unix_ms <= @cutoff_ms
-                    ORDER BY lease_until_unix_ms ASC
+                    SELECT t.task_id, t.lease_epoch, (t.attempt_count >= t.max_attempts) AS exhausted,
+                           r.tenant_id, t.run_id, r.spider_id, r.spider_version,
+                           t.lease_owner, t.lease_owner_incarnation, t.business_key
+                    FROM runtime_task t
+                    INNER JOIN runtime_run r ON r.run_id = t.run_id
+                    WHERE t.state IN (@leased, @running)
+                      AND t.lease_until_unix_ms IS NOT NULL
+                      AND t.lease_until_unix_ms <= @cutoff_ms
+                    ORDER BY t.lease_until_unix_ms ASC
                     LIMIT @max_batch;
                     """;
                 selectCmd.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
@@ -1289,11 +1358,21 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 await using SqliteDataReader reader = await selectCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 while (await reader.ReadAsync(ct).ConfigureAwait(false))
                 {
-                    expired.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2) != 0));
+                    expired.Add((
+                        reader.GetInt64(0),
+                        reader.GetInt64(1),
+                        reader.GetInt64(2) != 0,
+                        reader.GetString(3),
+                        reader.GetInt64(4),
+                        reader.GetString(5),
+                        reader.GetString(6),
+                        reader.IsDBNull(7) ? null : reader.GetString(7),
+                        reader.IsDBNull(8) ? null : reader.GetInt64(8),
+                        reader.IsDBNull(9) ? null : reader.GetString(9)));
                 }
             }
 
-            foreach ((long taskId, long epoch, bool exhausted) in expired)
+            foreach (var r in expired)
             {
                 await using SqliteCommand upd = conn.CreateCommand();
                 upd.Transaction = tx;
@@ -1308,10 +1387,10 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                         updated_at_utc = @now
                     WHERE task_id = @task_id;
                     """;
-                upd.Parameters.AddWithValue("@next_state", (int)(exhausted ? TaskState.Dead : TaskState.Ready));
-                upd.Parameters.AddWithValue("@err_msg", exhausted ? "MaxAttempts exhausted on lease expiry." : DBNull.Value);
+                upd.Parameters.AddWithValue("@next_state", (int)(r.Exhausted ? TaskState.Dead : TaskState.Ready));
+                upd.Parameters.AddWithValue("@err_msg", r.Exhausted ? "MaxAttempts exhausted on lease expiry." : DBNull.Value);
                 upd.Parameters.AddWithValue("@now", nowIso);
-                upd.Parameters.AddWithValue("@task_id", taskId);
+                upd.Parameters.AddWithValue("@task_id", r.TaskId);
                 await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
                 await using SqliteCommand att = conn.CreateCommand();
@@ -1325,11 +1404,50 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                     WHERE task_id = @task_id AND lease_epoch = @epoch AND outcome IS NULL;
                     """;
                 att.Parameters.AddWithValue("@lease_lost", (int)AttemptOutcomeKind.LeaseLost);
-                att.Parameters.AddWithValue("@err_msg", exhausted ? "MaxAttempts exhausted on lease expiry." : DBNull.Value);
+                att.Parameters.AddWithValue("@err_msg", r.Exhausted ? "MaxAttempts exhausted on lease expiry." : DBNull.Value);
                 att.Parameters.AddWithValue("@now", nowIso);
-                att.Parameters.AddWithValue("@task_id", taskId);
-                att.Parameters.AddWithValue("@epoch", epoch);
+                att.Parameters.AddWithValue("@task_id", r.TaskId);
+                att.Parameters.AddWithValue("@epoch", r.Epoch);
                 await att.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                await InsertTaskFailureEventInTxAsync(
+                    conn,
+                    tx,
+                    r.TenantId,
+                    r.RunId,
+                    r.SpiderId,
+                    r.SpiderVersion,
+                    r.TaskId,
+                    r.Epoch,
+                    "AttemptFailed",
+                    r.WorkerId,
+                    r.WorkerIncarnation,
+                    r.BusinessKey,
+                    "LeaseExpired",
+                    r.Exhausted ? "MaxAttempts exhausted on lease expiry." : "Lease expired.",
+                    nowIso,
+                    ct).ConfigureAwait(false);
+
+                if (r.Exhausted)
+                {
+                    await InsertTaskFailureEventInTxAsync(
+                        conn,
+                        tx,
+                        r.TenantId,
+                        r.RunId,
+                        r.SpiderId,
+                        r.SpiderVersion,
+                        r.TaskId,
+                        r.Epoch,
+                        "EnteredDead",
+                        r.WorkerId,
+                        r.WorkerIncarnation,
+                        r.BusinessKey,
+                        "LeaseExpired",
+                        "MaxAttempts exhausted on lease expiry.",
+                        nowIso,
+                        ct).ConfigureAwait(false);
+                }
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -1718,6 +1836,48 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 outcome.ErrorMessage,
                 nowIso,
                 ct).ConfigureAwait(false);
+
+            if (outcome.Kind is AttemptOutcomeKind.RetryableFailure or AttemptOutcomeKind.PermanentFailure)
+            {
+                await InsertTaskFailureEventInTxAsync(
+                    conn,
+                    tx,
+                    run.TenantId.Value,
+                    task.RunId.Value,
+                    run.SpiderId.Value,
+                    run.SpiderVersion.Version,
+                    item.TaskId.Value,
+                    item.AttemptEpoch.Value,
+                    "AttemptFailed",
+                    task.LeaseOwner,
+                    task.LeaseOwnerIncarnation,
+                    task.Spec.BusinessKey,
+                    outcome.ErrorCategory,
+                    outcome.ErrorMessage,
+                    nowIso,
+                    ct).ConfigureAwait(false);
+            }
+
+            if (nextState == TaskState.Dead)
+            {
+                await InsertTaskFailureEventInTxAsync(
+                    conn,
+                    tx,
+                    run.TenantId.Value,
+                    task.RunId.Value,
+                    run.SpiderId.Value,
+                    run.SpiderVersion.Version,
+                    item.TaskId.Value,
+                    item.AttemptEpoch.Value,
+                    "EnteredDead",
+                    task.LeaseOwner,
+                    task.LeaseOwnerIncarnation,
+                    task.Spec.BusinessKey,
+                    outcome.ErrorCategory,
+                    outcome.ErrorMessage,
+                    nowIso,
+                    ct).ConfigureAwait(false);
+            }
         }
 
         await UpdateAttemptOutcomeAsync(conn, tx, item.TaskId, item.AttemptEpoch, outcome, nowIso, ct).ConfigureAwait(false);
@@ -2127,7 +2287,53 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    private static async ValueTask UpdateRunLifecycleAsync(
+    private static async ValueTask InsertTaskFailureEventInTxAsync(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string tenantId,
+        long runId,
+        string spiderId,
+        string spiderVersion,
+        long taskId,
+        long attemptEpoch,
+        string eventKind,
+        string? workerId,
+        long? workerIncarnation,
+        string? businessKey,
+        string? errorCategory,
+        string? errorMessage,
+        string occurredAtIso,
+        CancellationToken ct)
+    {
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO runtime_task_failure_event (
+                tenant_id, run_id, spider_id, spider_version, task_id, attempt_epoch,
+                event_kind, worker_id, worker_incarnation, business_key,
+                error_category, error_message, occurred_at)
+            VALUES (
+                @tenant_id, @run_id, @spider_id, @spider_version, @task_id, @attempt_epoch,
+                @event_kind, @worker_id, @worker_incarnation, @business_key,
+                @error_category, @error_message, @occurred_at);
+            """;
+        cmd.Parameters.AddWithValue("@tenant_id", tenantId);
+        cmd.Parameters.AddWithValue("@run_id", runId);
+        cmd.Parameters.AddWithValue("@spider_id", spiderId);
+        cmd.Parameters.AddWithValue("@spider_version", spiderVersion);
+        cmd.Parameters.AddWithValue("@task_id", taskId);
+        cmd.Parameters.AddWithValue("@attempt_epoch", attemptEpoch);
+        cmd.Parameters.AddWithValue("@event_kind", eventKind);
+        cmd.Parameters.AddWithValue("@worker_id", (object?)workerId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@worker_incarnation", workerIncarnation.HasValue ? workerIncarnation.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("@business_key", (object?)businessKey ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@error_category", (object?)errorCategory ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@error_message", (object?)errorMessage ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@occurred_at", occurredAtIso);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<(DateTimeOffset? StartedAt, DateTimeOffset? TerminalAt)> UpdateRunLifecycleAsync(
         SqliteConnection conn,
         SqliteTransaction tx,
         RunId runId,
@@ -2143,8 +2349,11 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 pause_mode = @pause_mode,
                 generation = @generation,
                 command_revision = @revision,
+                started_at = CASE WHEN @state = 1 THEN COALESCE(started_at, @now) ELSE started_at END,
+                terminal_at = CASE WHEN @state IN (5, 6, 7, 8) THEN COALESCE(terminal_at, @now) ELSE terminal_at END,
                 updated_at_utc = @now
-            WHERE run_id = @run_id;
+            WHERE run_id = @run_id
+            RETURNING started_at, terminal_at;
             """;
         cmd.Parameters.AddWithValue("@state", (int)snapshot.State);
         cmd.Parameters.AddWithValue("@pause_mode", snapshot.ActivePauseMode.HasValue ? (int)snapshot.ActivePauseMode.Value : DBNull.Value);
@@ -2152,7 +2361,11 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         cmd.Parameters.AddWithValue("@revision", snapshot.CommandRevision.Value);
         cmd.Parameters.AddWithValue("@now", FormatIso(now));
         cmd.Parameters.AddWithValue("@run_id", runId.Value);
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await reader.ReadAsync(ct).ConfigureAwait(false);
+        return (
+            reader.IsDBNull(0) ? null : ParseIso(reader.GetString(0)),
+            reader.IsDBNull(1) ? null : ParseIso(reader.GetString(1)));
     }
 
     private static async ValueTask<bool> HasRunSealedEventAsync(
@@ -2222,7 +2435,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         cmd.CommandText = """
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at_utc, updated_at_utc
+                   discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime_run
             WHERE run_id = @run_id;
             """;
@@ -2243,7 +2457,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         cmd.CommandText = """
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at_utc, updated_at_utc
+                   discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime_run
             WHERE idempotency_key = @idem;
             """;
@@ -2269,7 +2484,11 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             reader.GetInt64(13),
             reader.GetInt64(14),
             ParseIso(reader.GetString(15)),
-            ParseIso(reader.GetString(16)));
+            ParseIso(reader.GetString(16)),
+            reader.IsDBNull(17) ? null : ParseIso(reader.GetString(17)),
+            reader.IsDBNull(18) ? null : ParseIso(reader.GetString(18)),
+            reader.IsDBNull(19) ? null : reader.GetString(19),
+            reader.IsDBNull(20) ? null : reader.GetString(20));
 
     private static async ValueTask<long> CountActiveLeasesAsync(
         SqliteConnection conn,
@@ -2379,8 +2598,11 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                        FROM cluster_worker w
                        WHERE w.worker_id = t.lease_owner
                          AND w.incarnation > COALESCE(t.lease_owner_incarnation, 0)
-                   ) AS is_incarnation_valid
+                   ) AS is_incarnation_valid,
+                   t.lease_owner, t.lease_owner_incarnation,
+                   r.tenant_id, r.spider_id, r.spider_version
             FROM runtime_task t
+            INNER JOIN runtime_run r ON r.run_id = t.run_id
             WHERE t.task_id = @task_id;
             """;
         cmd.Parameters.AddWithValue("@task_id", taskId.Value);
@@ -2399,7 +2621,12 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             reader.GetInt32(4),
             TaskSpecJsonCodec.Deserialize(reader.GetFieldValue<byte[]>(5)),
             reader.IsDBNull(6) ? null : reader.GetInt64(6),
-            reader.GetInt64(7) != 0);
+            reader.GetInt64(7) != 0,
+            reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetInt64(9),
+            reader.GetString(10),
+            reader.GetString(11),
+            reader.GetString(12));
     }
 
     private static DedupKey ComputeDedupKey(RunId runId, TaskSpec spec)
@@ -2479,7 +2706,12 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         int MaxAttempts,
         TaskSpec Spec,
         long? LeaseUntilUnixMs,
-        bool IsOwnerIncarnationValid);
+        bool IsOwnerIncarnationValid,
+        string? LeaseOwner,
+        long? LeaseOwnerIncarnation,
+        string TenantId,
+        string SpiderId,
+        string SpiderVersion);
 
     private sealed class TaskStateCounts
     {

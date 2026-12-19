@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Models;
+using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ownership;
 using Maguire.Abstractions.Ports;
 using Microsoft.Win32.SafeHandles;
@@ -23,6 +24,7 @@ public sealed class AssetEngine
     private readonly IAssetCatalogStore _catalogStore;
     private readonly IResourceGovernor _resourceGovernor;
     private readonly AssetEngineOptions _options;
+    private readonly IActiveDownloadTracker? _downloadTracker;
 
     /// <summary>
     /// Initializes a new <see cref="AssetEngine"/>.
@@ -32,7 +34,8 @@ public sealed class AssetEngine
         IObjectStore objectStore,
         IAssetCatalogStore catalogStore,
         IResourceGovernor resourceGovernor,
-        AssetEngineOptions? options = null)
+        AssetEngineOptions? options = null,
+        IActiveDownloadTracker? downloadTracker = null)
     {
         ArgumentNullException.ThrowIfNull(requestExecutor);
         ArgumentNullException.ThrowIfNull(objectStore);
@@ -44,6 +47,7 @@ public sealed class AssetEngine
         _catalogStore = catalogStore;
         _resourceGovernor = resourceGovernor;
         _options = options ?? new AssetEngineOptions();
+        _downloadTracker = downloadTracker;
 
         if (_options.StreamChunkSizeBytes <= 0)
         {
@@ -167,6 +171,7 @@ public sealed class AssetEngine
         await using IResourcePermit stagePermit = await _resourceGovernor
             .AcquireStagePermitAsync(ResourceStageKind.FileTransfer, transferScope, _options.StreamChunkSizeBytes, ct)
             .ConfigureAwait(false);
+        using IDisposable? activeDownload = _downloadTracker?.BeginDownload(request.TenantId, request.RunId, request.SpiderId);
 
         string stagingPath = GetStagingFilePath(request.TenantId, request.AssetKey);
         string? stagingDir = Path.GetDirectoryName(stagingPath);

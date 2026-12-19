@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
 using Maguire.Abstractions.Ports;
@@ -153,6 +156,7 @@ public sealed class InMemoryTriggerStore : ITriggerStore
 
         DateTimeOffset scheduledUtc = request.ScheduledFireUtc.ToUniversalTime();
         DateTimeOffset firedAtUtc = request.FiredAtUtc.ToUniversalTime();
+        string fireId = TriggerPlanFireId.Format(request.PlanId, scheduledUtc);
 
         using (_gate.EnterScope())
         {
@@ -176,14 +180,17 @@ public sealed class InMemoryTriggerStore : ITriggerStore
             RunId? replacedRunId = null;
             RunId? nextActiveRunId = existing.ActiveRunId;
             string status;
+            string? reason = null;
 
             if (request.RunRequest is null)
             {
-                status = "SkippedMisfire";
+                status = string.IsNullOrWhiteSpace(request.SkipStatus) ? "Skipped" : request.SkipStatus.Trim();
+                reason = string.IsNullOrWhiteSpace(request.Reason) ? "MisfireSkipped" : request.Reason.Trim();
             }
             else if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.Forbid)
             {
-                status = "SkippedOverlap";
+                status = "Skipped";
+                reason = "OverlapActiveRun";
             }
             else
             {
@@ -193,11 +200,13 @@ public sealed class InMemoryTriggerStore : ITriggerStore
                     _runStates[existing.ActiveRunId.Value] = RunState.Cancelled;
                     replacedRunId = existing.ActiveRunId.Value;
                     status = "Replaced";
+                    reason = "OverlapReplaced";
                 }
                 else if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.Queue)
                 {
                     initialState = RunState.Created;
                     status = "Queued";
+                    reason = "OverlapQueued";
                 }
                 else
                 {
@@ -210,14 +219,17 @@ public sealed class InMemoryTriggerStore : ITriggerStore
                 nextActiveRunId = runId;
             }
 
-            _plans[request.PlanId] = existing with
+            if (request.AdvancePlanCursor)
             {
-                Plan = request.MarkPlanCompleted ? existing.Plan with { Enabled = false } : existing.Plan,
-                LastFireAtUtc = scheduledUtc,
-                NextFireAtUtc = request.NextFireAtUtc?.ToUniversalTime(),
-                ActiveRunId = nextActiveRunId,
-                UpdatedAtUtc = firedAtUtc,
-            };
+                _plans[request.PlanId] = existing with
+                {
+                    Plan = request.MarkPlanCompleted ? existing.Plan with { Enabled = false } : existing.Plan,
+                    LastFireAtUtc = scheduledUtc,
+                    NextFireAtUtc = request.NextFireAtUtc?.ToUniversalTime(),
+                    ActiveRunId = nextActiveRunId,
+                    UpdatedAtUtc = firedAtUtc,
+                };
+            }
 
             TriggeredOccurrenceRecord record = new(
                 request.PlanId,
@@ -225,9 +237,294 @@ public sealed class InMemoryTriggerStore : ITriggerStore
                 firedAtUtc,
                 createdRunId,
                 replacedRunId,
-                status);
+                status,
+                fireId,
+                reason);
             _committedOccurrences.Add(record);
             return ValueTask.FromResult<TriggeredOccurrenceRecord?>(record);
         }
     }
+
+    /// <inheritdoc />
+    public ValueTask<PagedQueryResult<PlanCatalogEntry>> QueryPlansCatalogAsync(
+        PlansCatalogQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ct.ThrowIfCancellationRequested();
+
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        string scopeHash = ComputePlansScopeHash(wildcard, allowedTenants, query);
+        string? cursorPlanId = DecodePlanCursor(query.Cursor, scopeHash);
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return ValueTask.FromResult(new PagedQueryResult<PlanCatalogEntry>([], null, false));
+        }
+
+        using (_gate.EnterScope())
+        {
+            IEnumerable<TriggerPlanStateRecord> filtered = _plans.Values;
+            if (!wildcard)
+            {
+                HashSet<string> allowedSet = new(allowedTenants, StringComparer.Ordinal);
+                filtered = filtered.Where(p => allowedSet.Contains(p.Plan.TenantId.Value));
+            }
+
+            if (query.TenantId.HasValue)
+            {
+                filtered = filtered.Where(p => p.Plan.TenantId == query.TenantId.Value);
+            }
+
+            if (query.SpiderId.HasValue)
+            {
+                filtered = filtered.Where(p => p.Plan.SpiderId == query.SpiderId.Value);
+            }
+
+            if (query.Enabled.HasValue)
+            {
+                filtered = filtered.Where(p => p.Plan.Enabled == query.Enabled.Value);
+            }
+
+            if (cursorPlanId is not null)
+            {
+                filtered = filtered.Where(p => string.CompareOrdinal(p.Plan.PlanId, cursorPlanId) > 0);
+            }
+
+            List<TriggerPlanStateRecord> page = filtered
+                .OrderBy(static p => p.Plan.PlanId, StringComparer.Ordinal)
+                .Take(clampedLimit + 1)
+                .ToList();
+
+            bool hasMore = page.Count > clampedLimit;
+            if (hasMore)
+            {
+                page.RemoveAt(page.Count - 1);
+            }
+
+            List<PlanCatalogEntry> entries = new(page.Count);
+            foreach (TriggerPlanStateRecord planState in page)
+            {
+                TriggeredOccurrenceRecord? latest = _committedOccurrences
+                    .Where(o => string.Equals(o.PlanId, planState.Plan.PlanId, StringComparison.Ordinal))
+                    .OrderByDescending(static o => o.ScheduledFireUtc)
+                    .FirstOrDefault();
+
+                entries.Add(new PlanCatalogEntry(
+                    planState.Plan,
+                    planState.NextFireAtUtc,
+                    planState.LastFireAtUtc,
+                    planState.ActiveRunId,
+                    planState.UpdatedAtUtc,
+                    latest?.Status,
+                    latest?.Reason,
+                    latest?.CreatedRunId,
+                    latest?.ActualFiredAtUtc));
+            }
+
+            string? nextCursor = hasMore && entries.Count > 0
+                ? EncodePlanCursor(entries[^1].Plan.PlanId, scopeHash)
+                : null;
+            return ValueTask.FromResult(new PagedQueryResult<PlanCatalogEntry>(entries, nextCursor, hasMore));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<PagedQueryResult<PlanExecutionRecord>> QueryPlanExecutionsPagedAsync(
+        string planId,
+        DateTimeOffset? fromUtc = null,
+        DateTimeOffset? toUtc = null,
+        string? cursor = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ct.ThrowIfCancellationRequested();
+
+        string trimmedPlanId = planId.Trim();
+        int clampedLimit = Math.Clamp(limit, 1, 200);
+        DateTimeOffset? from = fromUtc?.ToUniversalTime();
+        DateTimeOffset? to = toUtc?.ToUniversalTime();
+        string scopeHash = ComputeExecutionsScopeHash(trimmedPlanId, from, to);
+        long? cursorTicks = DecodeExecutionCursor(cursor, scopeHash);
+
+        using (_gate.EnterScope())
+        {
+            IEnumerable<TriggeredOccurrenceRecord> filtered = _committedOccurrences
+                .Where(o => string.Equals(o.PlanId, trimmedPlanId, StringComparison.Ordinal));
+
+            if (from.HasValue)
+            {
+                filtered = filtered.Where(o => o.ScheduledFireUtc >= from.Value);
+            }
+
+            if (to.HasValue)
+            {
+                filtered = filtered.Where(o => o.ScheduledFireUtc < to.Value);
+            }
+
+            if (cursorTicks.HasValue)
+            {
+                filtered = filtered.Where(o => o.ScheduledFireUtc.UtcTicks < cursorTicks.Value);
+            }
+
+            List<PlanExecutionRecord> rows = filtered
+                .OrderByDescending(static o => o.ScheduledFireUtc)
+                .Take(clampedLimit + 1)
+                .Select(o => new PlanExecutionRecord(
+                    o.PlanId,
+                    o.FireId ?? TriggerPlanFireId.Format(o.PlanId, o.ScheduledFireUtc),
+                    o.ScheduledFireUtc,
+                    o.ActualFiredAtUtc,
+                    o.Status,
+                    o.Reason,
+                    o.CreatedRunId,
+                    o.ReplacedRunId))
+                .ToList();
+
+            bool hasMore = rows.Count > clampedLimit;
+            if (hasMore)
+            {
+                rows.RemoveAt(rows.Count - 1);
+            }
+
+            string? nextCursor = hasMore && rows.Count > 0
+                ? EncodeExecutionCursor(rows[^1].ScheduledAtUtc.UtcTicks, scopeHash)
+                : null;
+            return ValueTask.FromResult(new PagedQueryResult<PlanExecutionRecord>(rows, nextCursor, hasMore));
+        }
+    }
+
+    private static (bool Wildcard, string[] AllowedTenants) ResolveTenantScope(IReadOnlyList<string>? allowed, TenantId? requested)
+    {
+        if (allowed is null)
+        {
+            return (true, []);
+        }
+
+        if (allowed.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal)))
+        {
+            return (true, []);
+        }
+
+        string[] normalized = allowed
+            .Where(static t => !string.IsNullOrWhiteSpace(t))
+            .Select(static t => t.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        if (requested.HasValue && !normalized.Contains(requested.Value.Value, StringComparer.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"Caller is not authorized for tenant '{requested.Value.Value}'.");
+        }
+
+        return (false, normalized);
+    }
+
+    private static string ComputePlansScopeHash(bool wildcard, string[] allowedTenants, PlansCatalogQuery query)
+    {
+        string raw = string.Join(
+            '|',
+            wildcard ? "*" : string.Join(',', allowedTenants),
+            query.TenantId?.Value ?? string.Empty,
+            query.SpiderId?.Value ?? string.Empty,
+            query.Enabled?.ToString() ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string ComputeExecutionsScopeHash(string planId, DateTimeOffset? fromUtc, DateTimeOffset? toUtc)
+    {
+        string raw = string.Join(
+            '|',
+            planId,
+            fromUtc?.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
+            toUtc?.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string EncodePlanCursor(string planId, string scopeHash)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new PlanCursorPayload(planId, scopeHash));
+        return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private static string? DecodePlanCursor(string? cursor, string expectedScopeHash)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+        {
+            return null;
+        }
+
+        try
+        {
+            string b64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
+            int pad = b64.Length % 4;
+            if (pad > 0)
+            {
+                b64 += new string('=', 4 - pad);
+            }
+
+            PlanCursorPayload? payload = JsonSerializer.Deserialize<PlanCursorPayload>(Convert.FromBase64String(b64));
+            if (payload is null || !string.Equals(payload.H, expectedScopeHash, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Cursor does not match the current query scope and filters.", nameof(cursor));
+            }
+
+            return payload.P;
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("Cursor format is invalid.", nameof(cursor), ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("Cursor payload is invalid.", nameof(cursor), ex);
+        }
+    }
+
+    private static string EncodeExecutionCursor(long ticks, string scopeHash)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new ExecutionCursorPayload(ticks, scopeHash));
+        return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private static long? DecodeExecutionCursor(string? cursor, string expectedScopeHash)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+        {
+            return null;
+        }
+
+        try
+        {
+            string b64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
+            int pad = b64.Length % 4;
+            if (pad > 0)
+            {
+                b64 += new string('=', 4 - pad);
+            }
+
+            ExecutionCursorPayload? payload = JsonSerializer.Deserialize<ExecutionCursorPayload>(Convert.FromBase64String(b64));
+            if (payload is null || !string.Equals(payload.H, expectedScopeHash, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Cursor does not match the current plan execution query scope.", nameof(cursor));
+            }
+
+            return payload.T;
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("Cursor format is invalid.", nameof(cursor), ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("Cursor payload is invalid.", nameof(cursor), ex);
+        }
+    }
+
+    private sealed record PlanCursorPayload(string P, string H);
+
+    private sealed record ExecutionCursorPayload(long T, string H);
 }

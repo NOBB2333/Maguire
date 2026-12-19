@@ -1,4 +1,5 @@
 using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Models;
 
 namespace Maguire.Abstractions.Ports;
 
@@ -85,6 +86,9 @@ public sealed record AssetDownloadCheckpoint(
 /// <param name="ETag">Optional HTTP ETag validator.</param>
 /// <param name="RunId">Optional owning run identifier.</param>
 /// <param name="TaskId">Optional owning task identifier.</param>
+/// <param name="BusinessKey">Optional business correlation key.</param>
+/// <param name="FileName">Optional caller-supplied display filename.</param>
+/// <param name="IdempotencyKey">Optional per-Run reference idempotency key.</param>
 public sealed record AssetCommitRequest(
     TenantId TenantId,
     AssetId Digest,
@@ -97,7 +101,147 @@ public sealed record AssetCommitRequest(
     string AuthorizationScope,
     string? ETag,
     RunId? RunId = null,
-    GlobalTaskId? TaskId = null);
+    GlobalTaskId? TaskId = null,
+    string? BusinessKey = null,
+    string? FileName = null,
+    string? IdempotencyKey = null);
+
+/// <summary>
+/// Sanitized Run-scoped asset reference item returned by <see cref="IAssetCatalogStore.QueryRunAssetsPagedAsync"/> (<c>F05</c>).
+/// Intentionally omits storage bucket, raw object keys, filesystem paths, and <c>source_uri</c> query strings/signatures.
+/// </summary>
+public sealed record RunAssetReferenceItem(
+    long ReferenceId,
+    RunId RunId,
+    GlobalTaskId? TaskId,
+    string? BusinessKey,
+    string SafeFileName,
+    string ContentType,
+    long LengthBytes,
+    AssetId Sha256Digest,
+    DateTimeOffset CreatedAtUtc,
+    string AvailabilityState);
+
+/// <summary>
+/// Cursor-paginated Run asset catalog page separating total reference count from deduplicated CAS object count (<c>F05</c>).
+/// </summary>
+public sealed record RunAssetsPage(
+    IReadOnlyList<RunAssetReferenceItem> Items,
+    long? NextCursor,
+    bool HasMore,
+    long TotalReferenceCount,
+    long DistinctObjectCount);
+
+/// <summary>
+/// Internal descriptor returned by <see cref="IAssetCatalogStore.ResolveRunAssetForReadAsync"/> only when
+/// <c>(tenant_id, run_id, reference_id)</c> matches. Never serialize <see cref="ObjectRef"/> to external clients (<c>F05</c>).
+/// </summary>
+public sealed record ResolvedRunAssetReadDescriptor(
+    long ReferenceId,
+    StoredObjectRef ObjectRef,
+    string SafeFileName,
+    string ContentType,
+    long LengthBytes,
+    DateTimeOffset CreatedAtUtc);
+
+/// <summary>
+/// Shared filename sanitization helper for <see cref="IAssetCatalogStore"/> implementations (<c>F05</c>).
+/// Strips directory segments, query strings, fragments, and control characters so storage paths and signatures never leak.
+/// </summary>
+public static class AssetFileNameSanitizer
+{
+    /// <summary>
+    /// Derives a safe download display filename from <paramref name="fileName"/> or <paramref name="sourceUri"/>.
+    /// </summary>
+    public static string DeriveSafeFileName(string? fileName, string? sourceUri, long referenceId)
+    {
+        if (TryCleanCandidate(fileName, out string cleaned))
+        {
+            return cleaned;
+        }
+
+        if (!string.IsNullOrWhiteSpace(sourceUri))
+        {
+            string trimmed = sourceUri.Trim();
+            int queryOrFragment = trimmed.IndexOfAny(['?', '#']);
+            if (queryOrFragment >= 0)
+            {
+                trimmed = trimmed[..queryOrFragment];
+            }
+
+            string pathOnly = Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absUri)
+                ? absUri.AbsolutePath
+                : trimmed;
+
+            string unescaped;
+            try
+            {
+                unescaped = Uri.UnescapeDataString(pathOnly);
+            }
+            catch (UriFormatException)
+            {
+                unescaped = pathOnly;
+            }
+
+            int afterUnescapeQuery = unescaped.IndexOfAny(['?', '#']);
+            if (afterUnescapeQuery >= 0)
+            {
+                unescaped = unescaped[..afterUnescapeQuery];
+            }
+
+            if (TryCleanCandidate(unescaped, out string fromUri))
+            {
+                return fromUri;
+            }
+        }
+
+        return $"asset-{referenceId.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+    }
+
+    private static bool TryCleanCandidate(string? raw, out string result)
+    {
+        result = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        string candidate = raw.Trim();
+        int qIdx = candidate.IndexOfAny(['?', '#']);
+        if (qIdx >= 0)
+        {
+            candidate = candidate[..qIdx];
+        }
+
+        candidate = candidate.Replace('\\', '/');
+        int lastSlash = candidate.LastIndexOf('/');
+        if (lastSlash >= 0)
+        {
+            candidate = candidate[(lastSlash + 1)..];
+        }
+
+        Span<char> buffer = candidate.Length <= 256 ? stackalloc char[candidate.Length] : new char[candidate.Length];
+        int len = 0;
+        foreach (char c in candidate)
+        {
+            if (char.IsControl(c) || c is '/' or '\\' or '?' or '#' or '\0' or ':' or '*' or '"' or '<' or '>' or '|')
+            {
+                continue;
+            }
+
+            buffer[len++] = c;
+        }
+
+        string cleaned = new string(buffer[..len]).Trim();
+        if (cleaned.Length == 0 || cleaned is "." or "..")
+        {
+            return false;
+        }
+
+        result = cleaned.Length > 200 ? cleaned[..200] : cleaned;
+        return true;
+    }
+}
 
 /// <summary>
 /// Authoritative catalog and checkpoint store for tenant-scoped content-addressed assets
@@ -158,5 +302,25 @@ public interface IAssetCatalogStore
     ValueTask<bool> DeleteCheckpointAsync(
         TenantId tenantId,
         string assetKey,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries sanitized committed asset references for <paramref name="runId"/> within <paramref name="tenantId"/>
+    /// using keyset pagination on <c>reference_id</c> (<c>F05</c>).
+    /// </summary>
+    ValueTask<RunAssetsPage> QueryRunAssetsPagedAsync(
+        TenantId tenantId,
+        RunId runId,
+        long? cursorReferenceId = null,
+        int limit = 50,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Resolves the internal object-store read descriptor strictly when <c>(tenant_id, run_id, reference_id)</c> matches (<c>F05</c>).
+    /// </summary>
+    ValueTask<ResolvedRunAssetReadDescriptor?> ResolveRunAssetForReadAsync(
+        TenantId tenantId,
+        RunId runId,
+        long referenceId,
         CancellationToken ct = default);
 }

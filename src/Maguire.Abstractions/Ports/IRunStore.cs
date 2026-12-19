@@ -15,6 +15,8 @@ namespace Maguire.Abstractions.Ports;
 /// <param name="IsInputSealed">Whether external producer/seed input is initially sealed.</param>
 /// <param name="InitialState">Initial Run state (<see cref="RunState.Created"/> or <see cref="RunState.Running"/>).</param>
 /// <param name="IdempotencyKey">Optional caller idempotency key for safe create retries.</param>
+/// <param name="SourceKind">Optional origin classification (e.g., <c>"Cli"</c>, <c>"Platform"</c>, <c>"Invoke"</c>, <c>"Plan"</c>, <c>"ManualPlan"</c>, <c>"External"</c>).</param>
+/// <param name="PlanId">Optional owning schedule plan identifier when triggered from a plan.</param>
 public sealed record CreateRunRequest(
     TenantId TenantId,
     SolutionId SolutionId,
@@ -23,7 +25,9 @@ public sealed record CreateRunRequest(
     RunId? RunId = null,
     bool IsInputSealed = false,
     RunState InitialState = RunState.Running,
-    string? IdempotencyKey = null);
+    string? IdempotencyKey = null,
+    string? SourceKind = null,
+    string? PlanId = null);
 
 /// <summary>
 /// Authoritative durable projection of a Run record.
@@ -43,6 +47,10 @@ public sealed record CreateRunRequest(
 /// <param name="DuplicateCount">Cumulative deduplicated submissions.</param>
 /// <param name="CreatedAtUtc">UTC creation timestamp.</param>
 /// <param name="UpdatedAtUtc">UTC last update timestamp.</param>
+/// <param name="StartedAtUtc">UTC timestamp of first entry into <see cref="RunState.Running"/> (<see langword="null"/> if never started or legacy row).</param>
+/// <param name="TerminalAtUtc">UTC timestamp when Run entered its current terminal state (<see langword="null"/> if active or reopened via replay).</param>
+/// <param name="SourceKind">Optional origin classification (<see langword="null"/> on legacy rows).</param>
+/// <param name="PlanId">Optional owning schedule plan identifier (<see langword="null"/> when not plan-triggered).</param>
 public sealed record RunRecord(
     RunId RunId,
     TenantId TenantId,
@@ -58,7 +66,11 @@ public sealed record RunRecord(
     long DiscoveredCount,
     long DuplicateCount,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    DateTimeOffset? StartedAtUtc = null,
+    DateTimeOffset? TerminalAtUtc = null,
+    string? SourceKind = null,
+    string? PlanId = null);
 
 /// <summary>
 /// Authoritative result of requesting or polling a Run pause barrier (<c>TECHNICAL-SPEC.md</c> §5.1).

@@ -1,0 +1,569 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Observability;
+using Maguire.Abstractions.Ports;
+using Microsoft.Data.Sqlite;
+
+namespace Maguire.Persistence.Sqlite;
+
+/// <summary>
+/// Embedded SQLite WAL implementation of <see cref="IClusterCoordinator"/> backed by <c>cluster_worker</c>
+/// and <c>cluster_partition</c> (<c>F04</c>). Enables multi-process parity across separate API and Worker processes
+/// sharing a SQLite file, matching <c>PostgresClusterCoordinator</c> fencing semantics.
+/// </summary>
+public sealed class SqliteClusterCoordinator : IClusterCoordinator, IAsyncDisposable
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    private readonly string _connectionString;
+    private readonly string _defaultShardId;
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private bool _disposed;
+
+    /// <summary>
+    /// Initializes a new <see cref="SqliteClusterCoordinator"/>.
+    /// </summary>
+    public SqliteClusterCoordinator(string connectionString, string defaultShardId = "shard-0")
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        ArgumentException.ThrowIfNullOrWhiteSpace(defaultShardId);
+        _connectionString = connectionString;
+        _defaultShardId = defaultShardId.Trim();
+    }
+
+    /// <summary>
+    /// Applies idempotent Schema V11 migrations.
+    /// </summary>
+    public ValueTask InitializeAsync(CancellationToken ct = default) =>
+        SqliteDatabaseMigrator.MigrateAsync(_connectionString, ct);
+
+    /// <inheritdoc />
+    public async ValueTask<WorkerState> RegisterWorkerAsync(
+        WorkerIdentity worker,
+        IReadOnlyList<SpiderVersionId> pluginVersions,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(pluginVersions);
+        byte[] versionsJson = JsonSerializer.SerializeToUtf8Bytes(
+            pluginVersions.Select(static v => v.ToString()).ToArray(),
+            JsonOptions);
+        string nowIso = FormatIso(DateTimeOffset.UtcNow);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = await BeginImmediateTransactionAsync(conn, ct).ConfigureAwait(false);
+
+            long? prevIncarnation = null;
+            await using (SqliteCommand prevCmd = conn.CreateCommand())
+            {
+                prevCmd.Transaction = tx;
+                prevCmd.CommandText = "SELECT incarnation FROM cluster_worker WHERE worker_id = @worker_id;";
+                prevCmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+                object? prevObj = await prevCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (prevObj is long prevLong)
+                {
+                    prevIncarnation = prevLong;
+                }
+            }
+
+            if (prevIncarnation.HasValue && worker.Incarnation < prevIncarnation.Value)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                throw new InvalidStateTransitionException(
+                    $"Stale worker incarnation {worker.Incarnation} rejected for worker '{worker.WorkerId.Value}'.");
+            }
+
+            WorkerState registeredState;
+            await using (SqliteCommand upsert = conn.CreateCommand())
+            {
+                upsert.Transaction = tx;
+                upsert.CommandText = """
+                    INSERT INTO cluster_worker (
+                        worker_id, incarnation, zone, capabilities_json, plugin_versions_json, capacity_json,
+                        state, last_seen_utc, telemetry_seq, activity_json, telemetry_updated_at)
+                    VALUES (
+                        @worker_id, @incarnation, NULL, X'7B7D', @versions, X'7B7D',
+                        @active, @now, 0, NULL, NULL)
+                    ON CONFLICT (worker_id) DO UPDATE SET
+                        incarnation = EXCLUDED.incarnation,
+                        plugin_versions_json = EXCLUDED.plugin_versions_json,
+                        state = CASE
+                            WHEN EXCLUDED.incarnation > cluster_worker.incarnation
+                              OR cluster_worker.state NOT IN (@draining, @offline) THEN @active
+                            ELSE cluster_worker.state
+                        END,
+                        last_seen_utc = EXCLUDED.last_seen_utc,
+                        telemetry_seq = CASE
+                            WHEN EXCLUDED.incarnation > cluster_worker.incarnation THEN 0
+                            ELSE cluster_worker.telemetry_seq
+                        END,
+                        activity_json = CASE
+                            WHEN EXCLUDED.incarnation > cluster_worker.incarnation THEN NULL
+                            ELSE cluster_worker.activity_json
+                        END,
+                        telemetry_updated_at = CASE
+                            WHEN EXCLUDED.incarnation > cluster_worker.incarnation THEN NULL
+                            ELSE cluster_worker.telemetry_updated_at
+                        END
+                    WHERE EXCLUDED.incarnation >= cluster_worker.incarnation
+                    RETURNING state;
+                    """;
+                upsert.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+                upsert.Parameters.AddWithValue("@incarnation", worker.Incarnation);
+                upsert.Parameters.AddWithValue("@versions", versionsJson);
+                upsert.Parameters.AddWithValue("@active", (int)WorkerState.Active);
+                upsert.Parameters.AddWithValue("@draining", (int)WorkerState.Draining);
+                upsert.Parameters.AddWithValue("@offline", (int)WorkerState.Offline);
+                upsert.Parameters.AddWithValue("@now", nowIso);
+
+                object? scalar = await upsert.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (scalar is null || scalar is DBNull)
+                {
+                    await tx.RollbackAsync(ct).ConfigureAwait(false);
+                    throw new InvalidStateTransitionException(
+                        $"Stale worker incarnation {worker.Incarnation} rejected for worker '{worker.WorkerId.Value}'.");
+                }
+
+                registeredState = (WorkerState)Convert.ToInt32(scalar, CultureInfo.InvariantCulture);
+            }
+
+            if (prevIncarnation.HasValue && worker.Incarnation > prevIncarnation.Value)
+            {
+                await using (SqliteCommand revokePart = conn.CreateCommand())
+                {
+                    revokePart.Transaction = tx;
+                    revokePart.CommandText = """
+                        UPDATE cluster_partition
+                        SET owner_id = NULL,
+                            owner_incarnation = 0,
+                            owner_epoch = owner_epoch + 1,
+                            lease_until_utc = NULL,
+                            status = 'expired'
+                        WHERE owner_id = @worker_id
+                          AND owner_incarnation < @incarnation;
+                        """;
+                    revokePart.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+                    revokePart.Parameters.AddWithValue("@incarnation", worker.Incarnation);
+                    await revokePart.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+
+                long expiredUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 1;
+                await using (SqliteCommand expireTasks = conn.CreateCommand())
+                {
+                    expireTasks.Transaction = tx;
+                    expireTasks.CommandText = """
+                        UPDATE runtime_task
+                        SET lease_until_unix_ms = @expired_ms
+                        WHERE state IN (@leased, @running)
+                          AND lease_owner = @worker_id
+                          AND COALESCE(lease_owner_incarnation, 0) < @incarnation;
+                        """;
+                    expireTasks.Parameters.AddWithValue("@expired_ms", expiredUnixMs);
+                    expireTasks.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
+                    expireTasks.Parameters.AddWithValue("@running", (int)TaskState.Running);
+                    expireTasks.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+                    expireTasks.Parameters.AddWithValue("@incarnation", worker.Incarnation);
+                    await expireTasks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return registeredState;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> HeartbeatAsync(
+        WorkerIdentity worker,
+        long telemetrySequence,
+        CancellationToken ct = default)
+    {
+        string nowIso = FormatIso(DateTimeOffset.UtcNow);
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE cluster_worker
+                SET last_seen_utc = @now,
+                    telemetry_seq = @seq
+                WHERE worker_id = @worker_id
+                  AND incarnation = @incarnation
+                  AND telemetry_seq <= @seq
+                  AND state = @active;
+                """;
+            cmd.Parameters.AddWithValue("@now", nowIso);
+            cmd.Parameters.AddWithValue("@seq", telemetrySequence);
+            cmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+            cmd.Parameters.AddWithValue("@incarnation", worker.Incarnation);
+            cmd.Parameters.AddWithValue("@active", (int)WorkerState.Active);
+
+            int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return rows == 1;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> ReportWorkerTelemetryAsync(
+        WorkerTelemetryReport report,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        byte[] activityBytes = JsonSerializer.SerializeToUtf8Bytes(report, JsonOptions);
+        string updatedIso = FormatIso(DateTimeOffset.UtcNow);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE cluster_worker
+                SET activity_json = @activity_json,
+                    telemetry_updated_at = @updated_at,
+                    telemetry_seq = @seq
+                WHERE worker_id = @worker_id
+                  AND incarnation = @incarnation
+                  AND telemetry_seq < @seq;
+                """;
+            cmd.Parameters.AddWithValue("@activity_json", activityBytes);
+            cmd.Parameters.AddWithValue("@updated_at", updatedIso);
+            cmd.Parameters.AddWithValue("@seq", report.TelemetrySequence);
+            cmd.Parameters.AddWithValue("@worker_id", report.WorkerId.Value);
+            cmd.Parameters.AddWithValue("@incarnation", report.Incarnation);
+
+            int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return rows == 1;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PartitionOwnership?> AcquirePartitionAsync(
+        PartitionId partitionId,
+        WorkerIdentity candidateOwner,
+        TimeSpan leaseDuration,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(leaseDuration, TimeSpan.Zero);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string nowIso = FormatIso(now);
+        string leaseUntilIso = FormatIso(now.Add(leaseDuration));
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = await BeginImmediateTransactionAsync(conn, ct).ConfigureAwait(false);
+
+            bool workerValid = false;
+            await using (SqliteCommand workerCmd = conn.CreateCommand())
+            {
+                workerCmd.Transaction = tx;
+                workerCmd.CommandText = "SELECT state, incarnation FROM cluster_worker WHERE worker_id = @owner;";
+                workerCmd.Parameters.AddWithValue("@owner", candidateOwner.WorkerId.Value);
+                await using SqliteDataReader reader = await workerCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    workerValid = (WorkerState)reader.GetInt32(0) == WorkerState.Active &&
+                                  reader.GetInt64(1) == candidateOwner.Incarnation;
+                }
+            }
+
+            if (!workerValid)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+
+            await using (SqliteCommand ensure = conn.CreateCommand())
+            {
+                ensure.Transaction = tx;
+                ensure.CommandText = """
+                    INSERT OR IGNORE INTO cluster_partition (
+                        partition_id, route_version, shard_id, owner_id, owner_incarnation, owner_epoch, lease_until_utc, status)
+                    VALUES (@pid, 1, @shard_id, NULL, 0, 0, NULL, 'expired');
+                    """;
+                ensure.Parameters.AddWithValue("@pid", partitionId.Value);
+                ensure.Parameters.AddWithValue("@shard_id", _defaultShardId);
+                await ensure.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            string? currentOwner = null;
+            string? currentLeaseIso = null;
+            string currentStatus = "expired";
+            await using (SqliteCommand readPart = conn.CreateCommand())
+            {
+                readPart.Transaction = tx;
+                readPart.CommandText = """
+                    SELECT owner_id, lease_until_utc, status
+                    FROM cluster_partition
+                    WHERE partition_id = @pid;
+                    """;
+                readPart.Parameters.AddWithValue("@pid", partitionId.Value);
+                await using SqliteDataReader reader = await readPart.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    currentOwner = reader.IsDBNull(0) ? null : reader.GetString(0);
+                    currentLeaseIso = reader.IsDBNull(1) ? null : reader.GetString(1);
+                    currentStatus = reader.GetString(2);
+                }
+            }
+
+            bool canAcquire = string.IsNullOrWhiteSpace(currentOwner) ||
+                              string.IsNullOrWhiteSpace(currentLeaseIso) ||
+                              string.Equals(currentStatus, "expired", StringComparison.Ordinal) ||
+                              string.Equals(currentStatus, "available", StringComparison.Ordinal) ||
+                              ParseIso(currentLeaseIso) <= now;
+
+            if (!canAcquire)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+
+            PartitionOwnership? ownership = null;
+            await using (SqliteCommand update = conn.CreateCommand())
+            {
+                update.Transaction = tx;
+                update.CommandText = """
+                    UPDATE cluster_partition
+                    SET owner_id = @owner,
+                        owner_incarnation = @inc,
+                        owner_epoch = owner_epoch + 1,
+                        lease_until_utc = @lease_until,
+                        status = 'active'
+                    WHERE partition_id = @pid
+                    RETURNING owner_id, owner_epoch, lease_until_utc;
+                    """;
+                update.Parameters.AddWithValue("@owner", candidateOwner.WorkerId.Value);
+                update.Parameters.AddWithValue("@inc", candidateOwner.Incarnation);
+                update.Parameters.AddWithValue("@lease_until", leaseUntilIso);
+                update.Parameters.AddWithValue("@pid", partitionId.Value);
+
+                await using SqliteDataReader reader = await update.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    ownership = new PartitionOwnership(
+                        partitionId,
+                        new WorkerId(reader.GetString(0)),
+                        new OwnerEpoch(reader.GetInt64(1)),
+                        ParseIso(reader.GetString(2)),
+                        RebalancePhase.Active);
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return ownership;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PartitionOwnership?> RenewPartitionAsync(
+        PartitionId partitionId,
+        WorkerIdentity currentOwner,
+        OwnerEpoch expectedEpoch,
+        TimeSpan leaseExtension,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(leaseExtension, TimeSpan.Zero);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string leaseUntilIso = FormatIso(now.Add(leaseExtension));
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = await BeginImmediateTransactionAsync(conn, ct).ConfigureAwait(false);
+
+            bool workerValid = false;
+            await using (SqliteCommand workerCmd = conn.CreateCommand())
+            {
+                workerCmd.Transaction = tx;
+                workerCmd.CommandText = "SELECT state, incarnation FROM cluster_worker WHERE worker_id = @owner;";
+                workerCmd.Parameters.AddWithValue("@owner", currentOwner.WorkerId.Value);
+                await using SqliteDataReader reader = await workerCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    workerValid = (WorkerState)reader.GetInt32(0) == WorkerState.Active &&
+                                  reader.GetInt64(1) == currentOwner.Incarnation;
+                }
+            }
+
+            if (!workerValid)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+
+            string? currentLeaseIso = null;
+            await using (SqliteCommand checkCmd = conn.CreateCommand())
+            {
+                checkCmd.Transaction = tx;
+                checkCmd.CommandText = """
+                    SELECT lease_until_utc
+                    FROM cluster_partition
+                    WHERE partition_id = @pid
+                      AND owner_id = @owner
+                      AND owner_incarnation = @inc
+                      AND owner_epoch = @epoch
+                      AND status = 'active';
+                    """;
+                checkCmd.Parameters.AddWithValue("@pid", partitionId.Value);
+                checkCmd.Parameters.AddWithValue("@owner", currentOwner.WorkerId.Value);
+                checkCmd.Parameters.AddWithValue("@inc", currentOwner.Incarnation);
+                checkCmd.Parameters.AddWithValue("@epoch", expectedEpoch.Value);
+                object? obj = await checkCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (obj is string s)
+                {
+                    currentLeaseIso = s;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(currentLeaseIso) || ParseIso(currentLeaseIso) <= now)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+
+            PartitionOwnership? renewed = null;
+            await using (SqliteCommand update = conn.CreateCommand())
+            {
+                update.Transaction = tx;
+                update.CommandText = """
+                    UPDATE cluster_partition
+                    SET lease_until_utc = @lease_until
+                    WHERE partition_id = @pid
+                      AND owner_id = @owner
+                      AND owner_incarnation = @inc
+                      AND owner_epoch = @epoch
+                      AND status = 'active'
+                    RETURNING owner_id, owner_epoch, lease_until_utc;
+                    """;
+                update.Parameters.AddWithValue("@lease_until", leaseUntilIso);
+                update.Parameters.AddWithValue("@pid", partitionId.Value);
+                update.Parameters.AddWithValue("@owner", currentOwner.WorkerId.Value);
+                update.Parameters.AddWithValue("@inc", currentOwner.Incarnation);
+                update.Parameters.AddWithValue("@epoch", expectedEpoch.Value);
+
+                await using SqliteDataReader reader = await update.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    renewed = new PartitionOwnership(
+                        partitionId,
+                        new WorkerId(reader.GetString(0)),
+                        new OwnerEpoch(reader.GetInt64(1)),
+                        ParseIso(reader.GetString(2)),
+                        RebalancePhase.Active);
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return renewed;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<PartitionOwnership>> GetPartitionsAsync(CancellationToken ct = default)
+    {
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT partition_id, owner_id, owner_epoch, lease_until_utc, status
+            FROM cluster_partition
+            ORDER BY partition_id ASC;
+            """;
+
+        List<PartitionOwnership> list = [];
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            string? ownerId = reader.IsDBNull(1) ? null : reader.GetString(1);
+            if (string.IsNullOrWhiteSpace(ownerId))
+            {
+                continue;
+            }
+
+            string status = reader.GetString(4);
+            RebalancePhase phase = status switch
+            {
+                "draining" => RebalancePhase.Draining,
+                "checkpointed" => RebalancePhase.Checkpointed,
+                "transferring" => RebalancePhase.OwnerTransferred,
+                "expired" => RebalancePhase.Expired,
+                "fenced" => RebalancePhase.Fenced,
+                "recovering" => RebalancePhase.Recovering,
+                _ => RebalancePhase.Active,
+            };
+
+            list.Add(new PartitionOwnership(
+                new PartitionId(reader.GetInt32(0)),
+                new WorkerId(ownerId),
+                new OwnerEpoch(reader.GetInt64(2)),
+                reader.IsDBNull(3) ? DateTimeOffset.MinValue : ParseIso(reader.GetString(3)),
+                phase));
+        }
+
+        return list;
+    }
+
+    /// <inheritdoc />
+    public ValueTask DisposeAsync()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            _writeGate.Dispose();
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private async ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken ct)
+    {
+        SqliteConnection conn = new(_connectionString);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await SqliteDatabaseMigrator.ConfigureConnectionPragmasAsync(conn, ct).ConfigureAwait(false);
+        return conn;
+    }
+
+    private static ValueTask<SqliteTransaction> BeginImmediateTransactionAsync(
+        SqliteConnection conn,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        SqliteTransaction tx = conn.BeginTransaction(deferred: false);
+        return ValueTask.FromResult(tx);
+    }
+
+    private static string FormatIso(DateTimeOffset value) =>
+        value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+
+    private static DateTimeOffset ParseIso(string raw) =>
+        DateTimeOffset.Parse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+}

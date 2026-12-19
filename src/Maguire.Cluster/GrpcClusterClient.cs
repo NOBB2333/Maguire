@@ -1,10 +1,12 @@
 using System.Globalization;
+using System.Text.Json;
 using Google.Protobuf;
 using Grpc.Core;
 using Grpc.Net.Client;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
 using Maguire.Abstractions.Models;
+using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ports;
 using Maguire.Cluster.Grpc.Internal;
 
@@ -55,6 +57,7 @@ public sealed record CommitBatchGrpcResult(
 /// </summary>
 public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, IDisposable
 {
+    private static readonly JsonSerializerOptions TelemetryJsonOptions = new(JsonSerializerDefaults.Web);
     private readonly GrpcChannel _channel;
     private readonly MaguireClusterControl.MaguireClusterControlClient _client;
     private readonly string? _bearerToken;
@@ -125,6 +128,33 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
                     WorkerId = worker.WorkerId.Value,
                     Incarnation = worker.Incarnation,
                     TelemetrySequence = telemetrySequence,
+                },
+                CreateMetadata(),
+                cancellationToken: ct)
+            .ResponseAsync
+            .ConfigureAwait(false);
+
+        return reply.Accepted;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> ReportWorkerTelemetryAsync(
+        WorkerTelemetryReport report,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentNullException.ThrowIfNull(report);
+
+        string activityJson = JsonSerializer.Serialize(report, TelemetryJsonOptions);
+        ReportWorkerTelemetryReply reply = await _client
+            .ReportWorkerTelemetryAsync(
+                new ReportWorkerTelemetryRequest
+                {
+                    WorkerId = report.WorkerId.Value,
+                    Incarnation = report.Incarnation,
+                    TelemetrySequence = report.TelemetrySequence,
+                    ActivityJson = activityJson,
+                    ReportedAtUtc = report.ReportedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
                 },
                 CreateMetadata(),
                 cancellationToken: ct)

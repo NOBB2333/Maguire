@@ -240,6 +240,42 @@ internal static class HostWiring
 
         services.AddMaguireOpenControlApi(securityOptions, serverOptions);
 
+        // F03/F04: Shared browser session & active download registries
+        services.AddSingleton<IBrowserSessionTracker, BrowserSessionRegistry>();
+        services.AddSingleton<IActiveDownloadTracker, ActiveDownloadRegistry>();
+
+        // M01/M02: Non-overlapping process, optional local staging volume, and default-off Hardware.Info samplers
+        if (config.Role is MaguireHostRole.Worker or MaguireHostRole.All)
+        {
+            services.AddSingleton<ProcessResourceSampler>(sp =>
+                new ProcessResourceSampler(
+                    TimeSpan.FromSeconds(Math.Max(1, obs.ProcessSampleIntervalSeconds)),
+                    logger: sp.GetService<ILogger<ProcessResourceSampler>>()));
+            services.AddSingleton<IProcessResourceMetricsSource>(sp => sp.GetRequiredService<ProcessResourceSampler>());
+            services.AddHostedService(sp => sp.GetRequiredService<ProcessResourceSampler>());
+
+            if (!string.IsNullOrWhiteSpace(obs.LocalStagingVolumePath))
+            {
+                services.AddSingleton<LocalVolumeSampler>(sp =>
+                    new LocalVolumeSampler(
+                        obs.LocalStagingVolumePath!,
+                        TimeSpan.FromSeconds(Math.Max(1, obs.VolumeSampleIntervalSeconds)),
+                        logger: sp.GetService<ILogger<LocalVolumeSampler>>()));
+                services.AddSingleton<ILocalVolumeMetricsSource>(sp => sp.GetRequiredService<LocalVolumeSampler>());
+                services.AddHostedService(sp => sp.GetRequiredService<LocalVolumeSampler>());
+            }
+
+            if (obs.HardwareSamplingEnabled)
+            {
+                services.AddSingleton<HardwareInfoSampler>(sp =>
+                    new HardwareInfoSampler(
+                        TimeSpan.FromSeconds(Math.Max(1, obs.HardwareSampleIntervalSeconds)),
+                        logger: sp.GetService<ILogger<HardwareInfoSampler>>()));
+                services.AddSingleton<IHostHardwareMetricsSource>(sp => sp.GetRequiredService<HardwareInfoSampler>());
+                services.AddHostedService(sp => sp.GetRequiredService<HardwareInfoSampler>());
+            }
+        }
+
         RegisterStores(services, config, serverOptions, securityOptions);
         RegisterRuntimeEngines(services, config, serverOptions);
 
@@ -333,7 +369,7 @@ internal static class HostWiring
                 partitionCount: Math.Max(1, serverOptions.PartitionCount)));
             if (!useRemoteGrpcWorker)
             {
-                services.AddSingleton<IClusterCoordinator>(_ => new InMemoryClusterCoordinator());
+                services.AddSingleton<IClusterCoordinator>(_ => new SqliteClusterCoordinator(config.ConnectionString));
             }
         }
 
@@ -398,7 +434,11 @@ internal static class HostWiring
         services.AddSingleton<IResourceGovernor>(sp =>
             new ClusterResourceGovernor(
                 new WorkerIdentity(new WorkerId(serverOptions.WorkerId), serverOptions.WorkerIncarnation),
-                sp.GetRequiredService<IQuotaGrantAuthority>()));
+                sp.GetRequiredService<IQuotaGrantAuthority>(),
+                new ClusterResourceGovernorOptions
+                {
+                    BrowserSessionTracker = sp.GetRequiredService<IBrowserSessionTracker>(),
+                }));
 
         services.AddSingleton<ISessionManager, InMemorySessionManager>();
         string assetsRoot = string.IsNullOrWhiteSpace(serverOptions.AssetsRoot)
@@ -431,7 +471,9 @@ internal static class HostWiring
                     AllowedLoopbackAuthorities = new HashSet<string>(
                         serverOptions.AllowedLoopbackAuthorities,
                         StringComparer.OrdinalIgnoreCase),
-                }));
+                },
+                innerHandlerFactory: null,
+                downloadTracker: sp.GetRequiredService<IActiveDownloadTracker>()));
 
         services.AddSingleton<PlaywrightBrowserTransport>(sp =>
             new PlaywrightBrowserTransport(
@@ -441,7 +483,9 @@ internal static class HostWiring
                     AllowedLoopbackAuthorities = new HashSet<string>(
                         serverOptions.AllowedLoopbackAuthorities,
                         StringComparer.OrdinalIgnoreCase),
-                }));
+                },
+                browserProvider: null,
+                sessionTracker: sp.GetRequiredService<IBrowserSessionTracker>()));
 
         services.AddSingleton<IRequestExecutor>(sp =>
         {
@@ -529,7 +573,8 @@ internal static class HostWiring
                 new AssetEngineOptions
                 {
                     StagingDirectory = Path.Combine(assetsRoot, ".engine-staging"),
-                }));
+                },
+                sp.GetRequiredService<IActiveDownloadTracker>()));
 
         services.AddSingleton<IRuntimeAssetStager>(sp =>
             new RuntimeAssetStager(
@@ -803,5 +848,8 @@ internal static class HostWiring
 
         public ValueTask<IReadOnlyList<PartitionOwnership>> GetPartitionsAsync(CancellationToken ct = default) =>
             ValueTask.FromResult<IReadOnlyList<PartitionOwnership>>(_partitions.Values.OrderBy(static p => p.PartitionId.Value).ToArray());
+
+        public ValueTask<bool> ReportWorkerTelemetryAsync(WorkerTelemetryReport report, CancellationToken ct = default) =>
+            ValueTask.FromResult(_workers.ContainsKey(report.WorkerId.Value));
     }
 }

@@ -142,14 +142,18 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         int partitionId = partitionCount == 1 ? 0 : (int)((ulong)fp % (uint)partitionCount);
 
         await using (NpgsqlCommand runCmd = new("""
+            WITH ts AS (SELECT clock_timestamp() AS now)
             INSERT INTO runtime.run (
                 run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                 state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                discovered_count, duplicate_count, created_at, updated_at)
-            VALUES (
+                discovered_count, duplicate_count, created_at, updated_at,
+                started_at, terminal_at, source_kind, plan_id)
+            SELECT
                 @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                 @state, NULL, 1, 1, TRUE, NULL,
-                1, 0, clock_timestamp(), clock_timestamp());
+                1, 0, ts.now, ts.now,
+                ts.now, NULL, 'Invoke', NULL
+            FROM ts;
             """, conn, tx))
         {
             runCmd.Parameters.AddWithValue("@run_id", runId.Value);
@@ -419,19 +423,26 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         RunId runId = new(await AllocateSingleIdInTxAsync(conn, tx, "run", ct).ConfigureAwait(false));
         bool initialSealed = request.SealInput && (request.InitialTasks is null || request.InitialTasks.Count == 0);
         string? runIdemColumn = idemKey is null ? null : $"{request.TenantId.Value}:{idemKey}";
+        string? sourceKind = string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim();
+        string? planId = string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim();
 
         DateTimeOffset createdAt;
         DateTimeOffset updatedAt;
+        DateTimeOffset? startedAt;
         await using (NpgsqlCommand runCmd = new("""
+            WITH ts AS (SELECT clock_timestamp() AS now)
             INSERT INTO runtime.run (
                 run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                 state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                discovered_count, duplicate_count, created_at, updated_at)
-            VALUES (
+                discovered_count, duplicate_count, created_at, updated_at,
+                started_at, terminal_at, source_kind, plan_id)
+            SELECT
                 @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                 @state, NULL, 1, 1, @is_input_sealed, @idempotency_key,
-                0, 0, clock_timestamp(), clock_timestamp())
-            RETURNING created_at, updated_at;
+                0, 0, ts.now, ts.now,
+                CASE WHEN @state = 1 THEN ts.now ELSE NULL END, NULL, @source_kind, @plan_id
+            FROM ts
+            RETURNING created_at, updated_at, started_at;
             """, conn, tx))
         {
             runCmd.Parameters.AddWithValue("@run_id", runId.Value);
@@ -444,11 +455,14 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             runCmd.Parameters.AddWithValue("@state", (int)request.InitialState);
             runCmd.Parameters.AddWithValue("@is_input_sealed", initialSealed);
             runCmd.Parameters.Add(new NpgsqlParameter("@idempotency_key", NpgsqlDbType.Text) { Value = (object?)runIdemColumn ?? DBNull.Value });
+            runCmd.Parameters.Add(new NpgsqlParameter("@source_kind", NpgsqlDbType.Text) { Value = (object?)sourceKind ?? DBNull.Value });
+            runCmd.Parameters.Add(new NpgsqlParameter("@plan_id", NpgsqlDbType.Text) { Value = (object?)planId ?? DBNull.Value });
 
             await using NpgsqlDataReader reader = await runCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             await reader.ReadAsync(ct).ConfigureAwait(false);
             createdAt = reader.GetFieldValue<DateTimeOffset>(0);
             updatedAt = reader.GetFieldValue<DateTimeOffset>(1);
+            startedAt = reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2);
         }
 
         await InsertRunEventInTxAsync(
@@ -558,7 +572,11 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             discoveredCount,
             duplicateCount,
             createdAt,
-            updatedAt);
+            updatedAt,
+            startedAt,
+            TerminalAtUtc: null,
+            sourceKind,
+            planId);
 
         return new AtomicRunResult(created, CreatedNew: true);
     }
@@ -1031,6 +1049,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                 SET state = @running,
                     generation = generation + 1,
                     command_revision = command_revision + 1,
+                    started_at = COALESCE(started_at, clock_timestamp()),
+                    terminal_at = NULL,
                     updated_at = clock_timestamp()
                 WHERE run_id = @run_id;
                 """, conn, tx);
@@ -1077,7 +1097,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
     {
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
-            SELECT worker_id, incarnation, zone, state, last_seen, telemetry_seq, plugin_versions_json::text
+            SELECT worker_id, incarnation, zone, state, last_seen, telemetry_seq, plugin_versions_json::text,
+                   activity_json::text, telemetry_updated_at
             FROM cluster.worker
             ORDER BY worker_id ASC;
             """, conn);
@@ -1093,7 +1114,9 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                 (WorkerState)reader.GetInt32(3),
                 reader.GetFieldValue<DateTimeOffset>(4),
                 reader.GetInt64(5),
-                reader.GetString(6)));
+                reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7),
+                reader.IsDBNull(8) ? null : reader.GetFieldValue<DateTimeOffset>(8)));
         }
 
         return list;
@@ -1104,7 +1127,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
     {
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
-            SELECT worker_id, incarnation, zone, state, last_seen, telemetry_seq, plugin_versions_json::text
+            SELECT worker_id, incarnation, zone, state, last_seen, telemetry_seq, plugin_versions_json::text,
+                   activity_json::text, telemetry_updated_at
             FROM cluster.worker
             WHERE worker_id = @worker_id;
             """, conn);
@@ -1123,7 +1147,9 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             (WorkerState)reader.GetInt32(3),
             reader.GetFieldValue<DateTimeOffset>(4),
             reader.GetInt64(5),
-            reader.GetString(6));
+            reader.GetString(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7),
+            reader.IsDBNull(8) ? null : reader.GetFieldValue<DateTimeOffset>(8));
     }
 
     /// <inheritdoc />
@@ -1135,7 +1161,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             SET state = @draining,
                 last_seen = clock_timestamp()
             WHERE worker_id = @worker_id
-            RETURNING worker_id, incarnation, zone, state, last_seen, telemetry_seq, plugin_versions_json::text;
+            RETURNING worker_id, incarnation, zone, state, last_seen, telemetry_seq, plugin_versions_json::text,
+                      activity_json::text, telemetry_updated_at;
             """, conn);
         cmd.Parameters.AddWithValue("@draining", (int)WorkerState.Draining);
         cmd.Parameters.AddWithValue("@worker_id", workerId.Value);
@@ -1153,7 +1180,9 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             (WorkerState)reader.GetInt32(3),
             reader.GetFieldValue<DateTimeOffset>(4),
             reader.GetInt64(5),
-            reader.GetString(6));
+            reader.GetString(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7),
+            reader.IsDBNull(8) ? null : reader.GetFieldValue<DateTimeOffset>(8));
     }
 
     /// <inheritdoc />
@@ -1185,7 +1214,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             WHERE worker_id = @worker_id
               AND incarnation = @incarnation
               AND state IN (@draining, @offline)
-            RETURNING worker_id, incarnation, zone, state, last_seen, telemetry_seq, plugin_versions_json::text;
+            RETURNING worker_id, incarnation, zone, state, last_seen, telemetry_seq, plugin_versions_json::text,
+                      activity_json::text, telemetry_updated_at;
             """, conn, tx))
         {
             cmd.Parameters.AddWithValue("@offline", (int)WorkerState.Offline);
@@ -1203,7 +1233,9 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                     (WorkerState)reader.GetInt32(3),
                     reader.GetFieldValue<DateTimeOffset>(4),
                     reader.GetInt64(5),
-                    reader.GetString(6));
+                    reader.GetString(6),
+                    reader.IsDBNull(7) ? null : reader.GetString(7),
+                    reader.IsDBNull(8) ? null : reader.GetFieldValue<DateTimeOffset>(8));
             }
         }
 
@@ -1218,7 +1250,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         await using NpgsqlCommand cmd = new("""
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at
+                   discovered_count, duplicate_count, created_at, updated_at,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime.run
             WHERE state IN (@pausing, @cancelling)
             ORDER BY run_id ASC;
@@ -1247,7 +1280,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         await using NpgsqlCommand cmd = new("""
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at
+                   discovered_count, duplicate_count, created_at, updated_at,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime.run
             WHERE state IN (0, 1, 2, 3, 4)
               AND run_id > @after_run_id
@@ -1291,7 +1325,11 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             reader.GetInt64(13),
             reader.GetInt64(14),
             reader.GetFieldValue<DateTimeOffset>(15),
-            reader.GetFieldValue<DateTimeOffset>(16));
+            reader.GetFieldValue<DateTimeOffset>(16),
+            reader.IsDBNull(17) ? null : reader.GetFieldValue<DateTimeOffset>(17),
+            reader.IsDBNull(18) ? null : reader.GetFieldValue<DateTimeOffset>(18),
+            reader.IsDBNull(19) ? null : reader.GetString(19),
+            reader.IsDBNull(20) ? null : reader.GetString(20));
 
     /// <inheritdoc />
     public async ValueTask<IReadOnlyList<TriggerPlanStateRecord>> ListPlansAsync(
@@ -1431,6 +1469,686 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
     }
 
     /// <inheritdoc />
+    public async ValueTask<RunsCatalogPage> QueryRunsCatalogAsync(
+        RunsCatalogQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        int[]? statesFilter = NormalizeStates(query.States);
+        string? spiderVersion = string.IsNullOrWhiteSpace(query.SpiderVersion) ? null : query.SpiderVersion.Trim();
+        string? sourceKind = string.IsNullOrWhiteSpace(query.SourceKind) ? null : query.SourceKind.Trim();
+        string? planId = string.IsNullOrWhiteSpace(query.PlanId) ? null : query.PlanId.Trim();
+        DateTimeOffset? createdFrom = query.CreatedFromUtc?.ToUniversalTime();
+        DateTimeOffset? createdTo = query.CreatedToUtc?.ToUniversalTime();
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        string scopeHash = ComputeRunsScopeHash(
+            wildcard, allowedTenants, query.TenantId, query.SpiderId, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+        (long CursorTicks, long CursorId)? cursor = DecodeKeysetCursor(query.Cursor, scopeHash);
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new RunsCatalogPage([], null, false, asOfUtc, "complete");
+        }
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        List<RunRecord> runs = [];
+        await using (NpgsqlCommand cmd = new("""
+            SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
+                   state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
+                   discovered_count, duplicate_count, created_at, updated_at,
+                   started_at, terminal_at, source_kind, plan_id
+            FROM runtime.run
+            WHERE (@wildcard OR tenant_id = ANY(@allowed_tenants))
+              AND (@tenant_id IS NULL OR tenant_id = @tenant_id)
+              AND (@spider_id IS NULL OR spider_id = @spider_id)
+              AND (@spider_version IS NULL OR spider_version = @spider_version)
+              AND (@has_states = FALSE OR state = ANY(@states))
+              AND (@source_kind IS NULL OR source_kind = @source_kind)
+              AND (@plan_id IS NULL OR plan_id = @plan_id)
+              AND (@from_utc IS NULL OR created_at >= @from_utc)
+              AND (@to_utc IS NULL OR created_at < @to_utc)
+              AND (@cursor_utc IS NULL OR (created_at < @cursor_utc OR (created_at = @cursor_utc AND run_id < @cursor_id)))
+            ORDER BY created_at DESC, run_id DESC
+            LIMIT @limit_plus_one;
+            """, conn))
+        {
+            cmd.Parameters.AddWithValue("@wildcard", wildcard);
+            cmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+            cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = query.TenantId.HasValue ? query.TenantId.Value.Value : DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@spider_id", NpgsqlDbType.Text) { Value = query.SpiderId.HasValue ? query.SpiderId.Value.Value : DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@spider_version", NpgsqlDbType.Text) { Value = (object?)spiderVersion ?? DBNull.Value });
+            cmd.Parameters.AddWithValue("@has_states", statesFilter is not null);
+            cmd.Parameters.Add(new NpgsqlParameter("@states", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = statesFilter ?? [] });
+            cmd.Parameters.Add(new NpgsqlParameter("@source_kind", NpgsqlDbType.Text) { Value = (object?)sourceKind ?? DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@plan_id", NpgsqlDbType.Text) { Value = (object?)planId ?? DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@from_utc", NpgsqlDbType.TimestampTz) { Value = createdFrom.HasValue ? createdFrom.Value : DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@to_utc", NpgsqlDbType.TimestampTz) { Value = createdTo.HasValue ? createdTo.Value : DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@cursor_utc", NpgsqlDbType.TimestampTz) { Value = cursor.HasValue ? new DateTimeOffset(cursor.Value.CursorTicks, TimeSpan.Zero) : DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@cursor_id", NpgsqlDbType.Bigint) { Value = cursor.HasValue ? cursor.Value.CursorId : DBNull.Value });
+            cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+            await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                runs.Add(ReadRunRecord(reader));
+            }
+        }
+
+        bool hasMore = runs.Count > clampedLimit;
+        if (hasMore)
+        {
+            runs.RemoveAt(runs.Count - 1);
+        }
+
+        Dictionary<long, (long Succeeded, long Dead, long Active, long Total)> countsByRun = new(runs.Count);
+        if (runs.Count > 0)
+        {
+            long[] pageRunIds = runs.Select(static r => r.RunId.Value).ToArray();
+            await using NpgsqlCommand cntCmd = new("""
+                SELECT run_id, state, COUNT(*)
+                FROM runtime.task
+                WHERE run_id = ANY(@run_ids)
+                GROUP BY run_id, state;
+                """, conn);
+            cntCmd.Parameters.Add(new NpgsqlParameter("@run_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = pageRunIds });
+
+            await using NpgsqlDataReader cntReader = await cntCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await cntReader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                long rid = cntReader.GetInt64(0);
+                TaskState st = (TaskState)cntReader.GetInt32(1);
+                long cnt = cntReader.GetInt64(2);
+                countsByRun.TryGetValue(rid, out var acc);
+                acc.Total += cnt;
+                if (st == TaskState.Succeeded)
+                {
+                    acc.Succeeded += cnt;
+                }
+                else if (st == TaskState.Dead)
+                {
+                    acc.Dead += cnt;
+                }
+                else if (st is TaskState.Blocked or TaskState.Ready or TaskState.Leased or TaskState.Running or TaskState.RetryWait)
+                {
+                    acc.Active += cnt;
+                }
+
+                countsByRun[rid] = acc;
+            }
+        }
+
+        List<RunCatalogEntry> entries = new(runs.Count);
+        foreach (RunRecord r in runs)
+        {
+            countsByRun.TryGetValue(r.RunId.Value, out var acc);
+            entries.Add(new RunCatalogEntry(
+                r,
+                new RunCatalogTaskCounts(acc.Succeeded, acc.Dead, acc.Active, acc.Total, asOfUtc)));
+        }
+
+        string? nextCursor = hasMore && runs.Count > 0
+            ? EncodeKeysetCursor(runs[^1].CreatedAtUtc.ToUniversalTime().UtcTicks, runs[^1].RunId.Value, scopeHash)
+            : null;
+        return new RunsCatalogPage(entries, nextCursor, hasMore, asOfUtc, "complete");
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<RunsSummaryResult> QueryRunsSummaryAsync(
+        RunsSummaryQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        int[]? statesFilter = NormalizeStates(query.States);
+        string? spiderVersion = string.IsNullOrWhiteSpace(query.SpiderVersion) ? null : query.SpiderVersion.Trim();
+        string? sourceKind = string.IsNullOrWhiteSpace(query.SourceKind) ? null : query.SourceKind.Trim();
+        string? planId = string.IsNullOrWhiteSpace(query.PlanId) ? null : query.PlanId.Trim();
+        DateTimeOffset? createdFrom = query.CreatedFromUtc?.ToUniversalTime();
+        DateTimeOffset? createdTo = query.CreatedToUtc?.ToUniversalTime();
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        Dictionary<RunState, long> stateCounts = new();
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new RunsSummaryResult(stateCounts, 0, 0, 0, 0, [], asOfUtc, "complete");
+        }
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        long totalRunCount = 0;
+        long activeRunCount = 0;
+        await using (NpgsqlCommand stateCmd = new("""
+            SELECT state, COUNT(*)
+            FROM runtime.run
+            WHERE (@wildcard OR tenant_id = ANY(@allowed_tenants))
+              AND (@tenant_id IS NULL OR tenant_id = @tenant_id)
+              AND (@spider_id IS NULL OR spider_id = @spider_id)
+              AND (@spider_version IS NULL OR spider_version = @spider_version)
+              AND (@has_states = FALSE OR state = ANY(@states))
+              AND (@source_kind IS NULL OR source_kind = @source_kind)
+              AND (@plan_id IS NULL OR plan_id = @plan_id)
+              AND (@from_utc IS NULL OR created_at >= @from_utc)
+              AND (@to_utc IS NULL OR created_at < @to_utc)
+            GROUP BY state;
+            """, conn))
+        {
+            BindRunsSummaryParams(stateCmd, wildcard, allowedTenants, query, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+            await using NpgsqlDataReader reader = await stateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                RunState st = (RunState)reader.GetInt32(0);
+                long cnt = reader.GetInt64(1);
+                stateCounts[st] = cnt;
+                totalRunCount += cnt;
+                if (st == RunState.Running)
+                {
+                    activeRunCount = cnt;
+                }
+            }
+        }
+
+        long activeSpiderCount = 0;
+        long pausedOnlySpiderCount = 0;
+        await using (NpgsqlCommand spiderAggCmd = new("""
+            WITH per_spider AS (
+                SELECT spider_id,
+                       BOOL_OR(state = 1) AS has_running,
+                       BOOL_OR(state IN (2, 3)) AS has_paused
+                FROM runtime.run
+                WHERE (@wildcard OR tenant_id = ANY(@allowed_tenants))
+                  AND (@tenant_id IS NULL OR tenant_id = @tenant_id)
+                  AND (@spider_id IS NULL OR spider_id = @spider_id)
+                  AND (@spider_version IS NULL OR spider_version = @spider_version)
+                  AND (@has_states = FALSE OR state = ANY(@states))
+                  AND (@source_kind IS NULL OR source_kind = @source_kind)
+                  AND (@plan_id IS NULL OR plan_id = @plan_id)
+                  AND (@from_utc IS NULL OR created_at >= @from_utc)
+                  AND (@to_utc IS NULL OR created_at < @to_utc)
+                GROUP BY spider_id
+            )
+            SELECT
+                COUNT(*) FILTER (WHERE has_running),
+                COUNT(*) FILTER (WHERE NOT has_running AND has_paused)
+            FROM per_spider;
+            """, conn))
+        {
+            BindRunsSummaryParams(spiderAggCmd, wildcard, allowedTenants, query, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+            await using NpgsqlDataReader reader = await spiderAggCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                activeSpiderCount = reader.GetInt64(0);
+                pausedOnlySpiderCount = reader.GetInt64(1);
+            }
+        }
+
+        List<SpiderRunSummaryEntry> spiderRollups = [];
+        string[]? spiderIdsFilter = query.SpiderIds is null
+            ? null
+            : query.SpiderIds
+                .Where(static s => !string.IsNullOrWhiteSpace(s))
+                .Select(static s => s.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+
+        if (spiderIdsFilter is null || spiderIdsFilter.Length > 0)
+        {
+            await using NpgsqlCommand rollupCmd = new("""
+                WITH filtered AS (
+                    SELECT spider_id, run_id, state, started_at, terminal_at, created_at
+                    FROM runtime.run
+                    WHERE (@wildcard OR tenant_id = ANY(@allowed_tenants))
+                      AND (@tenant_id IS NULL OR tenant_id = @tenant_id)
+                      AND (@spider_id IS NULL OR spider_id = @spider_id)
+                      AND (@spider_version IS NULL OR spider_version = @spider_version)
+                      AND (@has_states = FALSE OR state = ANY(@states))
+                      AND (@source_kind IS NULL OR source_kind = @source_kind)
+                      AND (@plan_id IS NULL OR plan_id = @plan_id)
+                      AND (@from_utc IS NULL OR created_at >= @from_utc)
+                      AND (@to_utc IS NULL OR created_at < @to_utc)
+                      AND (@has_spider_ids = FALSE OR spider_id = ANY(@spider_ids))
+                ),
+                ranked AS (
+                    SELECT spider_id, run_id, state,
+                           ROW_NUMBER() OVER (PARTITION BY spider_id ORDER BY created_at DESC, run_id DESC) AS rn
+                    FROM filtered
+                ),
+                agg AS (
+                    SELECT spider_id,
+                           COUNT(*) AS total_runs,
+                           COUNT(*) FILTER (WHERE state = 1) AS active_runs,
+                           COUNT(*) FILTER (WHERE state IN (2, 3)) AS paused_runs,
+                           MAX(started_at) AS last_started_at,
+                           MAX(terminal_at) FILTER (WHERE state = 6) AS last_succeeded_at
+                    FROM filtered
+                    GROUP BY spider_id
+                )
+                SELECT a.spider_id, a.total_runs, a.active_runs, a.paused_runs,
+                       a.last_started_at, a.last_succeeded_at, r.state, r.run_id
+                FROM agg a
+                LEFT JOIN ranked r ON r.spider_id = a.spider_id AND r.rn = 1
+                ORDER BY a.spider_id ASC;
+                """, conn);
+            BindRunsSummaryParams(rollupCmd, wildcard, allowedTenants, query, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+            rollupCmd.Parameters.AddWithValue("@has_spider_ids", spiderIdsFilter is not null);
+            rollupCmd.Parameters.Add(new NpgsqlParameter("@spider_ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = spiderIdsFilter ?? [] });
+
+            await using NpgsqlDataReader reader = await rollupCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                spiderRollups.Add(new SpiderRunSummaryEntry(
+                    reader.GetString(0),
+                    reader.GetInt64(1),
+                    reader.GetInt64(2),
+                    reader.GetInt64(3),
+                    reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4),
+                    reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5),
+                    reader.IsDBNull(6) ? null : (RunState)reader.GetInt32(6),
+                    reader.IsDBNull(7) ? null : new RunId(reader.GetInt64(7))));
+            }
+        }
+
+        return new RunsSummaryResult(
+            stateCounts,
+            totalRunCount,
+            activeRunCount,
+            activeSpiderCount,
+            pausedOnlySpiderCount,
+            spiderRollups,
+            asOfUtc,
+            "complete");
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<FailuresCatalogPage> QueryFailuresAsync(
+        FailuresCatalogQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        string? businessKey = string.IsNullOrWhiteSpace(query.BusinessKey) ? null : query.BusinessKey.Trim();
+        string? eventKind = string.IsNullOrWhiteSpace(query.EventKind) ? null : query.EventKind.Trim();
+        DateTimeOffset? fromUtc = query.FromUtc?.ToUniversalTime();
+        DateTimeOffset? toUtc = query.ToUtc?.ToUniversalTime();
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        string scopeHash = ComputeFailuresScopeHash(
+            query.Mode, wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, eventKind, fromUtc, toUtc);
+        (long CursorTicks, long CursorId)? cursor = DecodeKeysetCursor(query.Cursor, scopeHash);
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            FailuresCountSummary? emptySummary = query.IncludeSummary ? new FailuresCountSummary(0, 0, 0) : null;
+            return new FailuresCatalogPage(query.Mode, [], null, false, asOfUtc, null, emptySummary, "complete");
+        }
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        if (query.Mode == FailureQueryMode.Current)
+        {
+            List<FailureCatalogEntry> items = [];
+            await using (NpgsqlCommand cmd = new("""
+                SELECT r.tenant_id, t.run_id, r.spider_id, r.spider_version, t.task_id, t.lease_epoch,
+                       a.worker_id, a.worker_incarnation, t.business_key,
+                       t.last_error_category, t.last_error_message, t.updated_at
+                FROM runtime.task t
+                INNER JOIN runtime.run r ON r.run_id = t.run_id
+                LEFT JOIN runtime.attempt a ON a.task_id = t.task_id AND a.lease_epoch = t.lease_epoch
+                WHERE t.state = @dead
+                  AND (@wildcard OR r.tenant_id = ANY(@allowed_tenants))
+                  AND (@tenant_id IS NULL OR r.tenant_id = @tenant_id)
+                  AND (@run_id IS NULL OR t.run_id = @run_id)
+                  AND (@spider_id IS NULL OR r.spider_id = @spider_id)
+                  AND (@bk IS NULL OR t.business_key = @bk)
+                  AND (@from_utc IS NULL OR t.updated_at >= @from_utc)
+                  AND (@to_utc IS NULL OR t.updated_at < @to_utc)
+                  AND (@cursor_utc IS NULL OR (t.updated_at < @cursor_utc OR (t.updated_at = @cursor_utc AND t.task_id < @cursor_id)))
+                ORDER BY t.updated_at DESC, t.task_id DESC
+                LIMIT @limit_plus_one;
+                """, conn))
+            {
+                cmd.Parameters.AddWithValue("@dead", (int)TaskState.Dead);
+                BindFailureFilterParams(cmd, wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, fromUtc, toUtc);
+                cmd.Parameters.Add(new NpgsqlParameter("@cursor_utc", NpgsqlDbType.TimestampTz) { Value = cursor.HasValue ? new DateTimeOffset(cursor.Value.CursorTicks, TimeSpan.Zero) : DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter("@cursor_id", NpgsqlDbType.Bigint) { Value = cursor.HasValue ? cursor.Value.CursorId : DBNull.Value });
+                cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+                await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    items.Add(new FailureCatalogEntry(
+                        FailureEventId: null,
+                        EventKind: "CurrentDead",
+                        new TenantId(reader.GetString(0)),
+                        new RunId(reader.GetInt64(1)),
+                        new SpiderId(reader.GetString(2)),
+                        reader.GetString(3),
+                        new GlobalTaskId(reader.GetInt64(4)),
+                        new AttemptEpoch(reader.GetInt64(5)),
+                        reader.IsDBNull(6) ? null : reader.GetString(6),
+                        reader.IsDBNull(7) ? null : reader.GetInt64(7),
+                        reader.IsDBNull(8) ? null : reader.GetString(8),
+                        reader.IsDBNull(9) ? null : reader.GetString(9),
+                        reader.IsDBNull(10) ? null : reader.GetString(10),
+                        reader.GetFieldValue<DateTimeOffset>(11).ToUniversalTime(),
+                        TaskState.Dead));
+                }
+            }
+
+            bool hasMore = items.Count > clampedLimit;
+            if (hasMore)
+            {
+                items.RemoveAt(items.Count - 1);
+            }
+
+            FailuresCountSummary? summary = null;
+            if (query.IncludeSummary)
+            {
+                await using NpgsqlCommand sumCmd = new("""
+                    SELECT COUNT(*)
+                    FROM runtime.task t
+                    INNER JOIN runtime.run r ON r.run_id = t.run_id
+                    WHERE t.state = @dead
+                      AND (@wildcard OR r.tenant_id = ANY(@allowed_tenants))
+                      AND (@tenant_id IS NULL OR r.tenant_id = @tenant_id)
+                      AND (@run_id IS NULL OR t.run_id = @run_id)
+                      AND (@spider_id IS NULL OR r.spider_id = @spider_id)
+                      AND (@bk IS NULL OR t.business_key = @bk)
+                      AND (@from_utc IS NULL OR t.updated_at >= @from_utc)
+                      AND (@to_utc IS NULL OR t.updated_at < @to_utc);
+                    """, conn);
+                sumCmd.Parameters.AddWithValue("@dead", (int)TaskState.Dead);
+                BindFailureFilterParams(sumCmd, wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, fromUtc, toUtc);
+                long total = Convert.ToInt64(await sumCmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
+                summary = new FailuresCountSummary(total, 0, total);
+            }
+
+            string? nextCursor = hasMore && items.Count > 0
+                ? EncodeKeysetCursor(items[^1].OccurredAtUtc.UtcTicks, items[^1].TaskId.Value, scopeHash)
+                : null;
+            return new FailuresCatalogPage(query.Mode, items, nextCursor, hasMore, asOfUtc, CoverageFromUtc: null, summary, "complete");
+        }
+        else
+        {
+            DateTimeOffset? coverageFromUtc = null;
+            await using (NpgsqlCommand covCmd = new(
+                "SELECT applied_at FROM runtime.schema_migrations WHERE version = 11;",
+                conn))
+            {
+                await using NpgsqlDataReader covReader = await covCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await covReader.ReadAsync(ct).ConfigureAwait(false) && !covReader.IsDBNull(0))
+                {
+                    coverageFromUtc = covReader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime();
+                }
+            }
+
+            List<FailureCatalogEntry> items = [];
+            await using (NpgsqlCommand cmd = new("""
+                SELECT e.failure_event_id, e.event_kind, e.tenant_id, e.run_id, e.spider_id, e.spider_version,
+                       e.task_id, e.attempt_epoch, e.worker_id, e.worker_incarnation, e.business_key,
+                       e.error_category, e.error_message, e.occurred_at, t.state
+                FROM runtime.task_failure_event e
+                LEFT JOIN runtime.task t ON t.task_id = e.task_id
+                WHERE (@wildcard OR e.tenant_id = ANY(@allowed_tenants))
+                  AND (@tenant_id IS NULL OR e.tenant_id = @tenant_id)
+                  AND (@run_id IS NULL OR e.run_id = @run_id)
+                  AND (@spider_id IS NULL OR e.spider_id = @spider_id)
+                  AND (@bk IS NULL OR e.business_key = @bk)
+                  AND (@event_kind IS NULL OR e.event_kind = @event_kind)
+                  AND (@from_utc IS NULL OR e.occurred_at >= @from_utc)
+                  AND (@to_utc IS NULL OR e.occurred_at < @to_utc)
+                  AND (@cursor_utc IS NULL OR (e.occurred_at < @cursor_utc OR (e.occurred_at = @cursor_utc AND e.failure_event_id < @cursor_id)))
+                ORDER BY e.occurred_at DESC, e.failure_event_id DESC
+                LIMIT @limit_plus_one;
+                """, conn))
+            {
+                BindFailureFilterParams(cmd, wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, fromUtc, toUtc);
+                cmd.Parameters.Add(new NpgsqlParameter("@event_kind", NpgsqlDbType.Text) { Value = (object?)eventKind ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter("@cursor_utc", NpgsqlDbType.TimestampTz) { Value = cursor.HasValue ? new DateTimeOffset(cursor.Value.CursorTicks, TimeSpan.Zero) : DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter("@cursor_id", NpgsqlDbType.Bigint) { Value = cursor.HasValue ? cursor.Value.CursorId : DBNull.Value });
+                cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+                await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    items.Add(new FailureCatalogEntry(
+                        reader.GetInt64(0),
+                        reader.GetString(1),
+                        new TenantId(reader.GetString(2)),
+                        new RunId(reader.GetInt64(3)),
+                        new SpiderId(reader.GetString(4)),
+                        reader.GetString(5),
+                        new GlobalTaskId(reader.GetInt64(6)),
+                        new AttemptEpoch(reader.GetInt64(7)),
+                        reader.IsDBNull(8) ? null : reader.GetString(8),
+                        reader.IsDBNull(9) ? null : reader.GetInt64(9),
+                        reader.IsDBNull(10) ? null : reader.GetString(10),
+                        reader.IsDBNull(11) ? null : reader.GetString(11),
+                        reader.IsDBNull(12) ? null : reader.GetString(12),
+                        reader.GetFieldValue<DateTimeOffset>(13).ToUniversalTime(),
+                        reader.IsDBNull(14) ? null : (TaskState)reader.GetInt32(14)));
+                }
+            }
+
+            bool hasMore = items.Count > clampedLimit;
+            if (hasMore)
+            {
+                items.RemoveAt(items.Count - 1);
+            }
+
+            FailuresCountSummary? summary = null;
+            if (query.IncludeSummary)
+            {
+                await using NpgsqlCommand sumCmd = new("""
+                    SELECT COUNT(*),
+                           COUNT(*) FILTER (WHERE event_kind = 'AttemptFailed'),
+                           COUNT(*) FILTER (WHERE event_kind = 'EnteredDead')
+                    FROM runtime.task_failure_event e
+                    WHERE (@wildcard OR e.tenant_id = ANY(@allowed_tenants))
+                      AND (@tenant_id IS NULL OR e.tenant_id = @tenant_id)
+                      AND (@run_id IS NULL OR e.run_id = @run_id)
+                      AND (@spider_id IS NULL OR e.spider_id = @spider_id)
+                      AND (@bk IS NULL OR e.business_key = @bk)
+                      AND (@event_kind IS NULL OR e.event_kind = @event_kind)
+                      AND (@from_utc IS NULL OR e.occurred_at >= @from_utc)
+                      AND (@to_utc IS NULL OR e.occurred_at < @to_utc);
+                    """, conn);
+                BindFailureFilterParams(sumCmd, wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, fromUtc, toUtc);
+                sumCmd.Parameters.Add(new NpgsqlParameter("@event_kind", NpgsqlDbType.Text) { Value = (object?)eventKind ?? DBNull.Value });
+                await using NpgsqlDataReader reader = await sumCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    summary = new FailuresCountSummary(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2));
+                }
+            }
+
+            string? nextCursor = hasMore && items.Count > 0
+                ? EncodeKeysetCursor(items[^1].OccurredAtUtc.UtcTicks, items[^1].FailureEventId!.Value, scopeHash)
+                : null;
+            return new FailuresCatalogPage(query.Mode, items, nextCursor, hasMore, asOfUtc, coverageFromUtc, summary, "complete");
+        }
+    }
+
+    private static void BindRunsSummaryParams(
+        NpgsqlCommand cmd,
+        bool wildcard,
+        string[] allowedTenants,
+        RunsSummaryQuery query,
+        string? spiderVersion,
+        int[]? statesFilter,
+        string? sourceKind,
+        string? planId,
+        DateTimeOffset? createdFrom,
+        DateTimeOffset? createdTo)
+    {
+        cmd.Parameters.AddWithValue("@wildcard", wildcard);
+        cmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+        cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = query.TenantId.HasValue ? query.TenantId.Value.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@spider_id", NpgsqlDbType.Text) { Value = query.SpiderId.HasValue ? query.SpiderId.Value.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@spider_version", NpgsqlDbType.Text) { Value = (object?)spiderVersion ?? DBNull.Value });
+        cmd.Parameters.AddWithValue("@has_states", statesFilter is not null);
+        cmd.Parameters.Add(new NpgsqlParameter("@states", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = statesFilter ?? [] });
+        cmd.Parameters.Add(new NpgsqlParameter("@source_kind", NpgsqlDbType.Text) { Value = (object?)sourceKind ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@plan_id", NpgsqlDbType.Text) { Value = (object?)planId ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@from_utc", NpgsqlDbType.TimestampTz) { Value = createdFrom.HasValue ? createdFrom.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@to_utc", NpgsqlDbType.TimestampTz) { Value = createdTo.HasValue ? createdTo.Value : DBNull.Value });
+    }
+
+    private static void BindFailureFilterParams(
+        NpgsqlCommand cmd,
+        bool wildcard,
+        string[] allowedTenants,
+        TenantId? tenantId,
+        RunId? runId,
+        SpiderId? spiderId,
+        string? businessKey,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc)
+    {
+        cmd.Parameters.AddWithValue("@wildcard", wildcard);
+        cmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+        cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = tenantId.HasValue ? tenantId.Value.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@run_id", NpgsqlDbType.Bigint) { Value = runId.HasValue ? runId.Value.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@spider_id", NpgsqlDbType.Text) { Value = spiderId.HasValue ? spiderId.Value.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@bk", NpgsqlDbType.Text) { Value = (object?)businessKey ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@from_utc", NpgsqlDbType.TimestampTz) { Value = fromUtc.HasValue ? fromUtc.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@to_utc", NpgsqlDbType.TimestampTz) { Value = toUtc.HasValue ? toUtc.Value : DBNull.Value });
+    }
+
+    private static (bool Wildcard, string[] AllowedTenants) ResolveTenantScope(IReadOnlyList<string>? allowed, TenantId? requested)
+    {
+        if (allowed is null || allowed.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal)))
+        {
+            return (true, []);
+        }
+
+        string[] normalized = allowed
+            .Where(static t => !string.IsNullOrWhiteSpace(t))
+            .Select(static t => t.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        if (requested.HasValue && !normalized.Contains(requested.Value.Value, StringComparer.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"Caller is not authorized for tenant '{requested.Value.Value}'.");
+        }
+
+        return (false, normalized);
+    }
+
+    private static int[]? NormalizeStates(IReadOnlyList<RunState>? states) =>
+        states is { Count: > 0 }
+            ? states.Select(static s => (int)s).Distinct().Order().ToArray()
+            : null;
+
+    private static string ComputeRunsScopeHash(
+        bool wildcard,
+        string[] allowedTenants,
+        TenantId? tenantId,
+        SpiderId? spiderId,
+        string? spiderVersion,
+        int[]? states,
+        string? sourceKind,
+        string? planId,
+        DateTimeOffset? createdFrom,
+        DateTimeOffset? createdTo)
+    {
+        string raw = string.Join(
+            '|',
+            "runs",
+            wildcard ? "*" : string.Join(',', allowedTenants),
+            tenantId?.Value ?? string.Empty,
+            spiderId?.Value ?? string.Empty,
+            spiderVersion ?? string.Empty,
+            states is null ? string.Empty : string.Join(',', states),
+            sourceKind ?? string.Empty,
+            planId ?? string.Empty,
+            createdFrom?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+            createdTo?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string ComputeFailuresScopeHash(
+        FailureQueryMode mode,
+        bool wildcard,
+        string[] allowedTenants,
+        TenantId? tenantId,
+        RunId? runId,
+        SpiderId? spiderId,
+        string? businessKey,
+        string? eventKind,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc)
+    {
+        string raw = string.Join(
+            '|',
+            "failures",
+            ((int)mode).ToString(CultureInfo.InvariantCulture),
+            wildcard ? "*" : string.Join(',', allowedTenants),
+            tenantId?.Value ?? string.Empty,
+            runId?.Value.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+            spiderId?.Value ?? string.Empty,
+            businessKey ?? string.Empty,
+            eventKind ?? string.Empty,
+            fromUtc?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+            toUtc?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string EncodeKeysetCursor(long utcTicks, long id, string scopeHash)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new KeysetCursorPayload(utcTicks, id, scopeHash));
+        return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private static (long CursorTicks, long CursorId)? DecodeKeysetCursor(string? cursor, string expectedScopeHash)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+        {
+            return null;
+        }
+
+        try
+        {
+            string b64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
+            int pad = b64.Length % 4;
+            if (pad > 0)
+            {
+                b64 += new string('=', 4 - pad);
+            }
+
+            KeysetCursorPayload? payload = JsonSerializer.Deserialize<KeysetCursorPayload>(Convert.FromBase64String(b64));
+            if (payload is null || !string.Equals(payload.H, expectedScopeHash, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Cursor does not match the current query scope and filters.", nameof(cursor));
+            }
+
+            return (payload.T, payload.I);
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("Cursor format is invalid.", nameof(cursor), ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("Cursor payload is invalid.", nameof(cursor), ex);
+        }
+    }
+
+    private sealed record KeysetCursorPayload(long T, long I, string H);
+
+    /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
         if (_disposed)
@@ -1568,7 +2286,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         await using NpgsqlCommand cmd = new("""
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at
+                   discovered_count, duplicate_count, created_at, updated_at,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime.run
             WHERE run_id = @run_id;
             """, conn, tx);
@@ -1580,22 +2299,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             return null;
         }
 
-        return new RunRecord(
-            new RunId(reader.GetInt64(0)),
-            new TenantId(reader.GetString(1)),
-            new SolutionId(reader.GetString(2)),
-            new SpiderId(reader.GetString(3)),
-            new SpiderVersionId(reader.GetString(4), reader.GetString(5), reader.GetString(6)),
-            (RunState)reader.GetInt32(7),
-            reader.IsDBNull(8) ? null : (PauseMode)reader.GetInt32(8),
-            new RunGeneration(reader.GetInt64(9)),
-            new CommandRevision(reader.GetInt64(10)),
-            reader.GetBoolean(11),
-            reader.IsDBNull(12) ? null : reader.GetString(12),
-            reader.GetInt64(13),
-            reader.GetInt64(14),
-            reader.GetFieldValue<DateTimeOffset>(15),
-            reader.GetFieldValue<DateTimeOffset>(16));
+        return ReadRunRecord(reader);
     }
 
     private static async ValueTask<(long DiscoveredCount, long DuplicateCount)> InsertInitialRunTasksInTxAsync(

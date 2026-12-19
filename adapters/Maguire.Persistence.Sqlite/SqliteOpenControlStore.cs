@@ -127,11 +127,13 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                     INSERT INTO runtime_run (
                         run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                         state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                        discovered_count, duplicate_count, created_at_utc, updated_at_utc)
+                        discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                        started_at, terminal_at, source_kind, plan_id)
                     VALUES (
                         @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                         @state, NULL, 1, 1, 1, NULL,
-                        1, 0, @now, @now);
+                        1, 0, @now, @now,
+                        @now, NULL, 'Invoke', NULL);
                     """;
                 runCmd.Parameters.AddWithValue("@run_id", runId.Value);
                 runCmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
@@ -410,6 +412,9 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
             string nowIso = FormatIso(now);
             bool initialSealed = request.SealInput && (request.InitialTasks is null || request.InitialTasks.Count == 0);
             string? runIdemColumn = idemKey is null ? null : $"{request.TenantId.Value}:{idemKey}";
+            string? sourceKind = string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim();
+            string? planId = string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim();
+            DateTimeOffset? startedAt = request.InitialState == RunState.Running ? now : null;
 
             await using (SqliteCommand runCmd = conn.CreateCommand())
             {
@@ -418,11 +423,13 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                     INSERT INTO runtime_run (
                         run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                         state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                        discovered_count, duplicate_count, created_at_utc, updated_at_utc)
+                        discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                        started_at, terminal_at, source_kind, plan_id)
                     VALUES (
                         @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                         @state, NULL, 1, 1, @sealed, @idem,
-                        0, 0, @now, @now);
+                        0, 0, @now, @now,
+                        @started_at, NULL, @source_kind, @plan_id);
                     """;
                 runCmd.Parameters.AddWithValue("@run_id", runId.Value);
                 runCmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
@@ -435,6 +442,9 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 runCmd.Parameters.AddWithValue("@sealed", initialSealed ? 1 : 0);
                 runCmd.Parameters.AddWithValue("@idem", (object?)runIdemColumn ?? DBNull.Value);
                 runCmd.Parameters.AddWithValue("@now", nowIso);
+                runCmd.Parameters.AddWithValue("@started_at", startedAt.HasValue ? nowIso : DBNull.Value);
+                runCmd.Parameters.AddWithValue("@source_kind", (object?)sourceKind ?? DBNull.Value);
+                runCmd.Parameters.AddWithValue("@plan_id", (object?)planId ?? DBNull.Value);
                 await runCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
@@ -551,7 +561,11 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 discoveredCount,
                 duplicateCount,
                 now,
-                now);
+                now,
+                startedAt,
+                TerminalAtUtc: null,
+                sourceKind,
+                planId);
 
             return new AtomicRunResult(created, CreatedNew: true);
         }
@@ -1042,6 +1056,8 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                     SET state = @running,
                         generation = generation + 1,
                         command_revision = command_revision + 1,
+                        started_at = COALESCE(started_at, @now),
+                        terminal_at = NULL,
                         updated_at_utc = @now
                     WHERE run_id = @run_id;
                     """;
@@ -1098,7 +1114,8 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
         await using SqliteCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT worker_id, incarnation, zone, state, last_seen_utc, telemetry_seq, plugin_versions_json
+            SELECT worker_id, incarnation, zone, state, last_seen_utc, telemetry_seq, plugin_versions_json,
+                   activity_json, telemetry_updated_at
             FROM cluster_worker
             ORDER BY worker_id ASC;
             """;
@@ -1107,15 +1124,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
-            byte[] pvBytes = reader.GetFieldValue<byte[]>(6);
-            list.Add(new WorkerNodeRecord(
-                new WorkerId(reader.GetString(0)),
-                reader.GetInt64(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                (WorkerState)reader.GetInt32(3),
-                ParseIso(reader.GetString(4)),
-                reader.GetInt64(5),
-                System.Text.Encoding.UTF8.GetString(pvBytes)));
+            list.Add(MapWorkerNode(reader));
         }
 
         return list;
@@ -1127,27 +1136,15 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
         await using SqliteCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT worker_id, incarnation, zone, state, last_seen_utc, telemetry_seq, plugin_versions_json
+            SELECT worker_id, incarnation, zone, state, last_seen_utc, telemetry_seq, plugin_versions_json,
+                   activity_json, telemetry_updated_at
             FROM cluster_worker
             WHERE worker_id = @worker_id;
             """;
         cmd.Parameters.AddWithValue("@worker_id", workerId.Value);
 
         await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
-        {
-            return null;
-        }
-
-        byte[] pvBytes = reader.GetFieldValue<byte[]>(6);
-        return new WorkerNodeRecord(
-            new WorkerId(reader.GetString(0)),
-            reader.GetInt64(1),
-            reader.IsDBNull(2) ? null : reader.GetString(2),
-            (WorkerState)reader.GetInt32(3),
-            ParseIso(reader.GetString(4)),
-            reader.GetInt64(5),
-            System.Text.Encoding.UTF8.GetString(pvBytes));
+        return await reader.ReadAsync(ct).ConfigureAwait(false) ? MapWorkerNode(reader) : null;
     }
 
     /// <inheritdoc />
@@ -1163,27 +1160,15 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 SET state = @draining,
                     last_seen_utc = @now
                 WHERE worker_id = @worker_id
-                RETURNING worker_id, incarnation, zone, state, last_seen_utc, telemetry_seq, plugin_versions_json;
+                RETURNING worker_id, incarnation, zone, state, last_seen_utc, telemetry_seq, plugin_versions_json,
+                          activity_json, telemetry_updated_at;
                 """;
             cmd.Parameters.AddWithValue("@draining", (int)WorkerState.Draining);
             cmd.Parameters.AddWithValue("@now", FormatIso(DateTimeOffset.UtcNow));
             cmd.Parameters.AddWithValue("@worker_id", workerId.Value);
 
             await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                return null;
-            }
-
-            byte[] pvBytes = reader.GetFieldValue<byte[]>(6);
-            return new WorkerNodeRecord(
-                new WorkerId(reader.GetString(0)),
-                reader.GetInt64(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                (WorkerState)reader.GetInt32(3),
-                ParseIso(reader.GetString(4)),
-                reader.GetInt64(5),
-                System.Text.Encoding.UTF8.GetString(pvBytes));
+            return await reader.ReadAsync(ct).ConfigureAwait(false) ? MapWorkerNode(reader) : null;
         }
         finally
         {
@@ -1228,7 +1213,8 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                     WHERE worker_id = @worker_id
                       AND incarnation = @incarnation
                       AND state IN (@draining, @offline)
-                    RETURNING worker_id, incarnation, zone, state, last_seen_utc, telemetry_seq, plugin_versions_json;
+                    RETURNING worker_id, incarnation, zone, state, last_seen_utc, telemetry_seq, plugin_versions_json,
+                              activity_json, telemetry_updated_at;
                     """;
                 cmd.Parameters.AddWithValue("@offline", (int)WorkerState.Offline);
                 cmd.Parameters.AddWithValue("@draining", (int)WorkerState.Draining);
@@ -1239,15 +1225,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 if (await reader.ReadAsync(ct).ConfigureAwait(false))
                 {
-                    byte[] pvBytes = reader.GetFieldValue<byte[]>(6);
-                    updated = new WorkerNodeRecord(
-                        new WorkerId(reader.GetString(0)),
-                        reader.GetInt64(1),
-                        reader.IsDBNull(2) ? null : reader.GetString(2),
-                        (WorkerState)reader.GetInt32(3),
-                        ParseIso(reader.GetString(4)),
-                        reader.GetInt64(5),
-                        System.Text.Encoding.UTF8.GetString(pvBytes));
+                    updated = MapWorkerNode(reader);
                 }
             }
 
@@ -1260,6 +1238,35 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         }
     }
 
+    private static WorkerNodeRecord MapWorkerNode(SqliteDataReader reader)
+    {
+        string pluginJson = reader.GetValue(6) switch
+        {
+            byte[] pvBytes => System.Text.Encoding.UTF8.GetString(pvBytes),
+            string pvStr => pvStr,
+            _ => "[]",
+        };
+        string? activityJson = reader.IsDBNull(7)
+            ? null
+            : reader.GetValue(7) switch
+            {
+                byte[] actBytes => System.Text.Encoding.UTF8.GetString(actBytes),
+                string actStr => actStr,
+                _ => null,
+            };
+        DateTimeOffset? updatedAt = reader.IsDBNull(8) ? null : ParseIso(reader.GetString(8));
+        return new WorkerNodeRecord(
+            new WorkerId(reader.GetString(0)),
+            reader.GetInt64(1),
+            reader.IsDBNull(2) ? null : reader.GetString(2),
+            (WorkerState)reader.GetInt32(3),
+            ParseIso(reader.GetString(4)),
+            reader.GetInt64(5),
+            pluginJson,
+            activityJson,
+            updatedAt);
+    }
+
     /// <inheritdoc />
     public async ValueTask<IReadOnlyList<RunRecord>> ListPendingBarrierRunsAsync(CancellationToken ct = default)
     {
@@ -1268,7 +1275,8 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         cmd.CommandText = """
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at_utc, updated_at_utc
+                   discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime_run
             WHERE state IN (@pausing, @cancelling)
             ORDER BY run_id ASC;
@@ -1298,7 +1306,8 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         cmd.CommandText = """
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at_utc, updated_at_utc
+                   discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime_run
             WHERE state IN (0, 1, 2, 3, 4)
               AND run_id > @after_run_id
@@ -1340,7 +1349,11 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
             reader.GetInt64(13),
             reader.GetInt64(14),
             ParseIso(reader.GetString(15)),
-            ParseIso(reader.GetString(16)));
+            ParseIso(reader.GetString(16)),
+            reader.IsDBNull(17) ? null : ParseIso(reader.GetString(17)),
+            reader.IsDBNull(18) ? null : ParseIso(reader.GetString(18)),
+            reader.IsDBNull(19) ? null : reader.GetString(19),
+            reader.IsDBNull(20) ? null : reader.GetString(20));
 
     /// <inheritdoc />
     public async ValueTask<IReadOnlyList<TriggerPlanStateRecord>> ListPlansAsync(
@@ -1479,6 +1492,787 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
 
         return list;
     }
+
+    /// <inheritdoc />
+    public async ValueTask<RunsCatalogPage> QueryRunsCatalogAsync(
+        RunsCatalogQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        int[]? statesFilter = NormalizeStates(query.States);
+        string? spiderVersion = string.IsNullOrWhiteSpace(query.SpiderVersion) ? null : query.SpiderVersion.Trim();
+        string? sourceKind = string.IsNullOrWhiteSpace(query.SourceKind) ? null : query.SourceKind.Trim();
+        string? planId = string.IsNullOrWhiteSpace(query.PlanId) ? null : query.PlanId.Trim();
+        DateTimeOffset? createdFrom = query.CreatedFromUtc?.ToUniversalTime();
+        DateTimeOffset? createdTo = query.CreatedToUtc?.ToUniversalTime();
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        string scopeHash = ComputeRunsScopeHash(
+            wildcard, allowedTenants, query.TenantId, query.SpiderId, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+        (long CursorTicks, long CursorId)? cursor = DecodeKeysetCursor(query.Cursor, scopeHash);
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new RunsCatalogPage([], null, false, asOfUtc, "complete");
+        }
+
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        List<RunRecord> runs = [];
+        await using (SqliteCommand cmd = conn.CreateCommand())
+        {
+            List<string> where = BuildRunsWhereClauses(
+                cmd, wildcard, allowedTenants, query.TenantId, query.SpiderId, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+            if (cursor.HasValue)
+            {
+                string cursorIso = FormatIso(new DateTimeOffset(cursor.Value.CursorTicks, TimeSpan.Zero));
+                where.Add("(created_at_utc < @cursor_utc OR (created_at_utc = @cursor_utc AND run_id < @cursor_id))");
+                cmd.Parameters.AddWithValue("@cursor_utc", cursorIso);
+                cmd.Parameters.AddWithValue("@cursor_id", cursor.Value.CursorId);
+            }
+
+            string whereSql = where.Count > 0 ? $"WHERE {string.Join(" AND ", where)}" : string.Empty;
+            cmd.CommandText = $"""
+                SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
+                       state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
+                       discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                       started_at, terminal_at, source_kind, plan_id
+                FROM runtime_run
+                {whereSql}
+                ORDER BY created_at_utc DESC, run_id DESC
+                LIMIT @limit_plus_one;
+                """;
+            cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+            await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                runs.Add(ReadRunRecord(reader));
+            }
+        }
+
+        bool hasMore = runs.Count > clampedLimit;
+        if (hasMore)
+        {
+            runs.RemoveAt(runs.Count - 1);
+        }
+
+        Dictionary<long, (long Succeeded, long Dead, long Active, long Total)> countsByRun = new(runs.Count);
+        if (runs.Count > 0)
+        {
+            await using SqliteCommand cntCmd = conn.CreateCommand();
+            List<string> inParams = new(runs.Count);
+            for (int i = 0; i < runs.Count; i++)
+            {
+                string pName = $"@r{i}";
+                inParams.Add(pName);
+                cntCmd.Parameters.AddWithValue(pName, runs[i].RunId.Value);
+            }
+
+            cntCmd.CommandText = $"""
+                SELECT run_id, state, COUNT(*)
+                FROM runtime_task
+                WHERE run_id IN ({string.Join(", ", inParams)})
+                GROUP BY run_id, state;
+                """;
+
+            await using SqliteDataReader cntReader = await cntCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await cntReader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                long rid = cntReader.GetInt64(0);
+                TaskState st = (TaskState)cntReader.GetInt32(1);
+                long cnt = cntReader.GetInt64(2);
+                countsByRun.TryGetValue(rid, out var acc);
+                acc.Total += cnt;
+                if (st == TaskState.Succeeded)
+                {
+                    acc.Succeeded += cnt;
+                }
+                else if (st == TaskState.Dead)
+                {
+                    acc.Dead += cnt;
+                }
+                else if (st is TaskState.Blocked or TaskState.Ready or TaskState.Leased or TaskState.Running or TaskState.RetryWait)
+                {
+                    acc.Active += cnt;
+                }
+
+                countsByRun[rid] = acc;
+            }
+        }
+
+        List<RunCatalogEntry> entries = new(runs.Count);
+        foreach (RunRecord r in runs)
+        {
+            countsByRun.TryGetValue(r.RunId.Value, out var acc);
+            entries.Add(new RunCatalogEntry(
+                r,
+                new RunCatalogTaskCounts(acc.Succeeded, acc.Dead, acc.Active, acc.Total, asOfUtc)));
+        }
+
+        string? nextCursor = hasMore && runs.Count > 0
+            ? EncodeKeysetCursor(runs[^1].CreatedAtUtc.ToUniversalTime().UtcTicks, runs[^1].RunId.Value, scopeHash)
+            : null;
+        return new RunsCatalogPage(entries, nextCursor, hasMore, asOfUtc, "complete");
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<RunsSummaryResult> QueryRunsSummaryAsync(
+        RunsSummaryQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        int[]? statesFilter = NormalizeStates(query.States);
+        string? spiderVersion = string.IsNullOrWhiteSpace(query.SpiderVersion) ? null : query.SpiderVersion.Trim();
+        string? sourceKind = string.IsNullOrWhiteSpace(query.SourceKind) ? null : query.SourceKind.Trim();
+        string? planId = string.IsNullOrWhiteSpace(query.PlanId) ? null : query.PlanId.Trim();
+        DateTimeOffset? createdFrom = query.CreatedFromUtc?.ToUniversalTime();
+        DateTimeOffset? createdTo = query.CreatedToUtc?.ToUniversalTime();
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        Dictionary<RunState, long> stateCounts = new();
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new RunsSummaryResult(stateCounts, 0, 0, 0, 0, [], asOfUtc, "complete");
+        }
+
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        long totalRunCount = 0;
+        long activeRunCount = 0;
+        await using (SqliteCommand stateCmd = conn.CreateCommand())
+        {
+            List<string> where = BuildRunsWhereClauses(
+                stateCmd, wildcard, allowedTenants, query.TenantId, query.SpiderId, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+            string whereSql = where.Count > 0 ? $"WHERE {string.Join(" AND ", where)}" : string.Empty;
+            stateCmd.CommandText = $"""
+                SELECT state, COUNT(*)
+                FROM runtime_run
+                {whereSql}
+                GROUP BY state;
+                """;
+            await using SqliteDataReader reader = await stateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                RunState st = (RunState)reader.GetInt32(0);
+                long cnt = reader.GetInt64(1);
+                stateCounts[st] = cnt;
+                totalRunCount += cnt;
+                if (st == RunState.Running)
+                {
+                    activeRunCount = cnt;
+                }
+            }
+        }
+
+        long activeSpiderCount = 0;
+        long pausedOnlySpiderCount = 0;
+        await using (SqliteCommand spiderAggCmd = conn.CreateCommand())
+        {
+            List<string> where = BuildRunsWhereClauses(
+                spiderAggCmd, wildcard, allowedTenants, query.TenantId, query.SpiderId, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+            string whereSql = where.Count > 0 ? $"WHERE {string.Join(" AND ", where)}" : string.Empty;
+            spiderAggCmd.CommandText = $"""
+                WITH per_spider AS (
+                    SELECT spider_id,
+                           MAX(CASE WHEN state = 1 THEN 1 ELSE 0 END) AS has_running,
+                           MAX(CASE WHEN state IN (2, 3) THEN 1 ELSE 0 END) AS has_paused
+                    FROM runtime_run
+                    {whereSql}
+                    GROUP BY spider_id
+                )
+                SELECT
+                    COALESCE(SUM(CASE WHEN has_running = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN has_running = 0 AND has_paused = 1 THEN 1 ELSE 0 END), 0)
+                FROM per_spider;
+                """;
+            await using SqliteDataReader reader = await spiderAggCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                activeSpiderCount = reader.GetInt64(0);
+                pausedOnlySpiderCount = reader.GetInt64(1);
+            }
+        }
+
+        List<SpiderRunSummaryEntry> spiderRollups = [];
+        string[]? spiderIdsFilter = query.SpiderIds is null
+            ? null
+            : query.SpiderIds
+                .Where(static s => !string.IsNullOrWhiteSpace(s))
+                .Select(static s => s.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+
+        if (spiderIdsFilter is null || spiderIdsFilter.Length > 0)
+        {
+            await using SqliteCommand rollupCmd = conn.CreateCommand();
+            List<string> where = BuildRunsWhereClauses(
+                rollupCmd, wildcard, allowedTenants, query.TenantId, query.SpiderId, spiderVersion, statesFilter, sourceKind, planId, createdFrom, createdTo);
+            if (spiderIdsFilter is not null)
+            {
+                List<string> sParams = new(spiderIdsFilter.Length);
+                for (int i = 0; i < spiderIdsFilter.Length; i++)
+                {
+                    string pName = $"@sp{i}";
+                    sParams.Add(pName);
+                    rollupCmd.Parameters.AddWithValue(pName, spiderIdsFilter[i]);
+                }
+
+                where.Add($"spider_id IN ({string.Join(", ", sParams)})");
+            }
+
+            string whereSql = where.Count > 0 ? $"WHERE {string.Join(" AND ", where)}" : string.Empty;
+            rollupCmd.CommandText = $"""
+                WITH filtered AS (
+                    SELECT spider_id, run_id, state, started_at, terminal_at, created_at_utc
+                    FROM runtime_run
+                    {whereSql}
+                ),
+                ranked AS (
+                    SELECT spider_id, run_id, state,
+                           ROW_NUMBER() OVER (PARTITION BY spider_id ORDER BY created_at_utc DESC, run_id DESC) AS rn
+                    FROM filtered
+                ),
+                agg AS (
+                    SELECT spider_id,
+                           COUNT(*) AS total_runs,
+                           SUM(CASE WHEN state = 1 THEN 1 ELSE 0 END) AS active_runs,
+                           SUM(CASE WHEN state IN (2, 3) THEN 1 ELSE 0 END) AS paused_runs,
+                           MAX(started_at) AS last_started_at,
+                           MAX(CASE WHEN state = 6 THEN terminal_at ELSE NULL END) AS last_succeeded_at
+                    FROM filtered
+                    GROUP BY spider_id
+                )
+                SELECT a.spider_id, a.total_runs, a.active_runs, a.paused_runs,
+                       a.last_started_at, a.last_succeeded_at, r.state, r.run_id
+                FROM agg a
+                LEFT JOIN ranked r ON r.spider_id = a.spider_id AND r.rn = 1
+                ORDER BY a.spider_id ASC;
+                """;
+
+            await using SqliteDataReader reader = await rollupCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                spiderRollups.Add(new SpiderRunSummaryEntry(
+                    reader.GetString(0),
+                    reader.GetInt64(1),
+                    reader.GetInt64(2),
+                    reader.GetInt64(3),
+                    reader.IsDBNull(4) ? null : ParseIso(reader.GetString(4)),
+                    reader.IsDBNull(5) ? null : ParseIso(reader.GetString(5)),
+                    reader.IsDBNull(6) ? null : (RunState)reader.GetInt32(6),
+                    reader.IsDBNull(7) ? null : new RunId(reader.GetInt64(7))));
+            }
+        }
+
+        return new RunsSummaryResult(
+            stateCounts,
+            totalRunCount,
+            activeRunCount,
+            activeSpiderCount,
+            pausedOnlySpiderCount,
+            spiderRollups,
+            asOfUtc,
+            "complete");
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<FailuresCatalogPage> QueryFailuresAsync(
+        FailuresCatalogQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        string? businessKey = string.IsNullOrWhiteSpace(query.BusinessKey) ? null : query.BusinessKey.Trim();
+        string? eventKind = string.IsNullOrWhiteSpace(query.EventKind) ? null : query.EventKind.Trim();
+        DateTimeOffset? fromUtc = query.FromUtc?.ToUniversalTime();
+        DateTimeOffset? toUtc = query.ToUtc?.ToUniversalTime();
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        string scopeHash = ComputeFailuresScopeHash(
+            query.Mode, wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, eventKind, fromUtc, toUtc);
+        (long CursorTicks, long CursorId)? cursor = DecodeKeysetCursor(query.Cursor, scopeHash);
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            FailuresCountSummary? emptySummary = query.IncludeSummary ? new FailuresCountSummary(0, 0, 0) : null;
+            return new FailuresCatalogPage(query.Mode, [], null, false, asOfUtc, null, emptySummary, "complete");
+        }
+
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        if (query.Mode == FailureQueryMode.Current)
+        {
+            List<FailureCatalogEntry> items = [];
+            await using (SqliteCommand cmd = conn.CreateCommand())
+            {
+                List<string> where = BuildFailureWhereClauses(
+                    cmd, "r", "t", "t.updated_at_utc", wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, fromUtc, toUtc);
+                where.Add("t.state = @dead");
+                cmd.Parameters.AddWithValue("@dead", (int)TaskState.Dead);
+                if (cursor.HasValue)
+                {
+                    string cursorIso = FormatIso(new DateTimeOffset(cursor.Value.CursorTicks, TimeSpan.Zero));
+                    where.Add("(t.updated_at_utc < @cursor_utc OR (t.updated_at_utc = @cursor_utc AND t.task_id < @cursor_id))");
+                    cmd.Parameters.AddWithValue("@cursor_utc", cursorIso);
+                    cmd.Parameters.AddWithValue("@cursor_id", cursor.Value.CursorId);
+                }
+
+                cmd.CommandText = $"""
+                    SELECT r.tenant_id, t.run_id, r.spider_id, r.spider_version, t.task_id, t.lease_epoch,
+                           a.worker_id, a.worker_incarnation, t.business_key,
+                           t.last_error_category, t.last_error_message, t.updated_at_utc
+                    FROM runtime_task t
+                    INNER JOIN runtime_run r ON r.run_id = t.run_id
+                    LEFT JOIN runtime_attempt a ON a.task_id = t.task_id AND a.lease_epoch = t.lease_epoch
+                    WHERE {string.Join(" AND ", where)}
+                    ORDER BY t.updated_at_utc DESC, t.task_id DESC
+                    LIMIT @limit_plus_one;
+                    """;
+                cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+                await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    items.Add(new FailureCatalogEntry(
+                        FailureEventId: null,
+                        EventKind: "CurrentDead",
+                        new TenantId(reader.GetString(0)),
+                        new RunId(reader.GetInt64(1)),
+                        new SpiderId(reader.GetString(2)),
+                        reader.GetString(3),
+                        new GlobalTaskId(reader.GetInt64(4)),
+                        new AttemptEpoch(reader.GetInt64(5)),
+                        reader.IsDBNull(6) ? null : reader.GetString(6),
+                        reader.IsDBNull(7) ? null : reader.GetInt64(7),
+                        reader.IsDBNull(8) ? null : reader.GetString(8),
+                        reader.IsDBNull(9) ? null : reader.GetString(9),
+                        reader.IsDBNull(10) ? null : reader.GetString(10),
+                        ParseIso(reader.GetString(11)).ToUniversalTime(),
+                        TaskState.Dead));
+                }
+            }
+
+            bool hasMore = items.Count > clampedLimit;
+            if (hasMore)
+            {
+                items.RemoveAt(items.Count - 1);
+            }
+
+            FailuresCountSummary? summary = null;
+            if (query.IncludeSummary)
+            {
+                await using SqliteCommand sumCmd = conn.CreateCommand();
+                List<string> where = BuildFailureWhereClauses(
+                    sumCmd, "r", "t", "t.updated_at_utc", wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, fromUtc, toUtc);
+                where.Add("t.state = @dead");
+                sumCmd.Parameters.AddWithValue("@dead", (int)TaskState.Dead);
+                sumCmd.CommandText = $"""
+                    SELECT COUNT(*)
+                    FROM runtime_task t
+                    INNER JOIN runtime_run r ON r.run_id = t.run_id
+                    WHERE {string.Join(" AND ", where)};
+                    """;
+                long total = Convert.ToInt64(await sumCmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
+                summary = new FailuresCountSummary(total, 0, total);
+            }
+
+            string? nextCursor = hasMore && items.Count > 0
+                ? EncodeKeysetCursor(items[^1].OccurredAtUtc.UtcTicks, items[^1].TaskId.Value, scopeHash)
+                : null;
+            return new FailuresCatalogPage(query.Mode, items, nextCursor, hasMore, asOfUtc, CoverageFromUtc: null, summary, "complete");
+        }
+        else
+        {
+            DateTimeOffset? coverageFromUtc = null;
+            await using (SqliteCommand covCmd = conn.CreateCommand())
+            {
+                covCmd.CommandText = "SELECT applied_at_utc FROM runtime_schema_migrations WHERE version = 11;";
+                object? scalar = await covCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (scalar is string iso && !string.IsNullOrWhiteSpace(iso))
+                {
+                    coverageFromUtc = ParseIso(iso).ToUniversalTime();
+                }
+            }
+
+            List<FailureCatalogEntry> items = [];
+            await using (SqliteCommand cmd = conn.CreateCommand())
+            {
+                List<string> where = BuildFailureWhereClauses(
+                    cmd, "e", "e", "e.occurred_at", wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, fromUtc, toUtc);
+                if (eventKind is not null)
+                {
+                    where.Add("e.event_kind = @event_kind");
+                    cmd.Parameters.AddWithValue("@event_kind", eventKind);
+                }
+
+                if (cursor.HasValue)
+                {
+                    string cursorIso = FormatIso(new DateTimeOffset(cursor.Value.CursorTicks, TimeSpan.Zero));
+                    where.Add("(e.occurred_at < @cursor_utc OR (e.occurred_at = @cursor_utc AND e.failure_event_id < @cursor_id))");
+                    cmd.Parameters.AddWithValue("@cursor_utc", cursorIso);
+                    cmd.Parameters.AddWithValue("@cursor_id", cursor.Value.CursorId);
+                }
+
+                string whereSql = where.Count > 0 ? $"WHERE {string.Join(" AND ", where)}" : string.Empty;
+                cmd.CommandText = $"""
+                    SELECT e.failure_event_id, e.event_kind, e.tenant_id, e.run_id, e.spider_id, e.spider_version,
+                           e.task_id, e.attempt_epoch, e.worker_id, e.worker_incarnation, e.business_key,
+                           e.error_category, e.error_message, e.occurred_at, t.state
+                    FROM runtime_task_failure_event e
+                    LEFT JOIN runtime_task t ON t.task_id = e.task_id
+                    {whereSql}
+                    ORDER BY e.occurred_at DESC, e.failure_event_id DESC
+                    LIMIT @limit_plus_one;
+                    """;
+                cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+                await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    items.Add(new FailureCatalogEntry(
+                        reader.GetInt64(0),
+                        reader.GetString(1),
+                        new TenantId(reader.GetString(2)),
+                        new RunId(reader.GetInt64(3)),
+                        new SpiderId(reader.GetString(4)),
+                        reader.GetString(5),
+                        new GlobalTaskId(reader.GetInt64(6)),
+                        new AttemptEpoch(reader.GetInt64(7)),
+                        reader.IsDBNull(8) ? null : reader.GetString(8),
+                        reader.IsDBNull(9) ? null : reader.GetInt64(9),
+                        reader.IsDBNull(10) ? null : reader.GetString(10),
+                        reader.IsDBNull(11) ? null : reader.GetString(11),
+                        reader.IsDBNull(12) ? null : reader.GetString(12),
+                        ParseIso(reader.GetString(13)).ToUniversalTime(),
+                        reader.IsDBNull(14) ? null : (TaskState)reader.GetInt32(14)));
+                }
+            }
+
+            bool hasMore = items.Count > clampedLimit;
+            if (hasMore)
+            {
+                items.RemoveAt(items.Count - 1);
+            }
+
+            FailuresCountSummary? summary = null;
+            if (query.IncludeSummary)
+            {
+                await using SqliteCommand sumCmd = conn.CreateCommand();
+                List<string> where = BuildFailureWhereClauses(
+                    sumCmd, "e", "e", "e.occurred_at", wildcard, allowedTenants, query.TenantId, query.RunId, query.SpiderId, businessKey, fromUtc, toUtc);
+                if (eventKind is not null)
+                {
+                    where.Add("e.event_kind = @event_kind");
+                    sumCmd.Parameters.AddWithValue("@event_kind", eventKind);
+                }
+
+                string whereSql = where.Count > 0 ? $"WHERE {string.Join(" AND ", where)}" : string.Empty;
+                sumCmd.CommandText = $"""
+                    SELECT COUNT(*),
+                           COALESCE(SUM(CASE WHEN e.event_kind = 'AttemptFailed' THEN 1 ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN e.event_kind = 'EnteredDead' THEN 1 ELSE 0 END), 0)
+                    FROM runtime_task_failure_event e
+                    {whereSql};
+                    """;
+                await using SqliteDataReader reader = await sumCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    summary = new FailuresCountSummary(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2));
+                }
+            }
+
+            string? nextCursor = hasMore && items.Count > 0
+                ? EncodeKeysetCursor(items[^1].OccurredAtUtc.UtcTicks, items[^1].FailureEventId!.Value, scopeHash)
+                : null;
+            return new FailuresCatalogPage(query.Mode, items, nextCursor, hasMore, asOfUtc, coverageFromUtc, summary, "complete");
+        }
+    }
+
+    private static List<string> BuildRunsWhereClauses(
+        SqliteCommand cmd,
+        bool wildcard,
+        string[] allowedTenants,
+        TenantId? tenantId,
+        SpiderId? spiderId,
+        string? spiderVersion,
+        int[]? statesFilter,
+        string? sourceKind,
+        string? planId,
+        DateTimeOffset? createdFrom,
+        DateTimeOffset? createdTo)
+    {
+        List<string> where = [];
+        if (!wildcard)
+        {
+            List<string> tenantParams = new(allowedTenants.Length);
+            for (int i = 0; i < allowedTenants.Length; i++)
+            {
+                string pName = $"@at{i}";
+                tenantParams.Add(pName);
+                cmd.Parameters.AddWithValue(pName, allowedTenants[i]);
+            }
+
+            where.Add($"tenant_id IN ({string.Join(", ", tenantParams)})");
+        }
+
+        if (tenantId.HasValue)
+        {
+            where.Add("tenant_id = @tenant_id");
+            cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value.Value);
+        }
+
+        if (spiderId.HasValue)
+        {
+            where.Add("spider_id = @spider_id");
+            cmd.Parameters.AddWithValue("@spider_id", spiderId.Value.Value);
+        }
+
+        if (spiderVersion is not null)
+        {
+            where.Add("spider_version = @spider_version");
+            cmd.Parameters.AddWithValue("@spider_version", spiderVersion);
+        }
+
+        if (statesFilter is not null)
+        {
+            List<string> stParams = new(statesFilter.Length);
+            for (int i = 0; i < statesFilter.Length; i++)
+            {
+                string pName = $"@st{i}";
+                stParams.Add(pName);
+                cmd.Parameters.AddWithValue(pName, statesFilter[i]);
+            }
+
+            where.Add($"state IN ({string.Join(", ", stParams)})");
+        }
+
+        if (sourceKind is not null)
+        {
+            where.Add("source_kind = @source_kind");
+            cmd.Parameters.AddWithValue("@source_kind", sourceKind);
+        }
+
+        if (planId is not null)
+        {
+            where.Add("plan_id = @plan_id");
+            cmd.Parameters.AddWithValue("@plan_id", planId);
+        }
+
+        if (createdFrom.HasValue)
+        {
+            where.Add("created_at_utc >= @from_utc");
+            cmd.Parameters.AddWithValue("@from_utc", FormatIso(createdFrom.Value));
+        }
+
+        if (createdTo.HasValue)
+        {
+            where.Add("created_at_utc < @to_utc");
+            cmd.Parameters.AddWithValue("@to_utc", FormatIso(createdTo.Value));
+        }
+
+        return where;
+    }
+
+    private static List<string> BuildFailureWhereClauses(
+        SqliteCommand cmd,
+        string runAlias,
+        string taskAlias,
+        string timeColumn,
+        bool wildcard,
+        string[] allowedTenants,
+        TenantId? tenantId,
+        RunId? runId,
+        SpiderId? spiderId,
+        string? businessKey,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc)
+    {
+        List<string> where = [];
+        if (!wildcard)
+        {
+            List<string> tenantParams = new(allowedTenants.Length);
+            for (int i = 0; i < allowedTenants.Length; i++)
+            {
+                string pName = $"@at{i}";
+                tenantParams.Add(pName);
+                cmd.Parameters.AddWithValue(pName, allowedTenants[i]);
+            }
+
+            where.Add($"{runAlias}.tenant_id IN ({string.Join(", ", tenantParams)})");
+        }
+
+        if (tenantId.HasValue)
+        {
+            where.Add($"{runAlias}.tenant_id = @tenant_id");
+            cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value.Value);
+        }
+
+        if (runId.HasValue)
+        {
+            where.Add($"{taskAlias}.run_id = @run_id");
+            cmd.Parameters.AddWithValue("@run_id", runId.Value.Value);
+        }
+
+        if (spiderId.HasValue)
+        {
+            where.Add($"{runAlias}.spider_id = @spider_id");
+            cmd.Parameters.AddWithValue("@spider_id", spiderId.Value.Value);
+        }
+
+        if (businessKey is not null)
+        {
+            where.Add($"{taskAlias}.business_key = @bk");
+            cmd.Parameters.AddWithValue("@bk", businessKey);
+        }
+
+        if (fromUtc.HasValue)
+        {
+            where.Add($"{timeColumn} >= @from_utc");
+            cmd.Parameters.AddWithValue("@from_utc", FormatIso(fromUtc.Value));
+        }
+
+        if (toUtc.HasValue)
+        {
+            where.Add($"{timeColumn} < @to_utc");
+            cmd.Parameters.AddWithValue("@to_utc", FormatIso(toUtc.Value));
+        }
+
+        return where;
+    }
+
+    private static (bool Wildcard, string[] AllowedTenants) ResolveTenantScope(IReadOnlyList<string>? allowed, TenantId? requested)
+    {
+        if (allowed is null || allowed.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal)))
+        {
+            return (true, []);
+        }
+
+        string[] normalized = allowed
+            .Where(static t => !string.IsNullOrWhiteSpace(t))
+            .Select(static t => t.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        if (requested.HasValue && !normalized.Contains(requested.Value.Value, StringComparer.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"Caller is not authorized for tenant '{requested.Value.Value}'.");
+        }
+
+        return (false, normalized);
+    }
+
+    private static int[]? NormalizeStates(IReadOnlyList<RunState>? states) =>
+        states is { Count: > 0 }
+            ? states.Select(static s => (int)s).Distinct().Order().ToArray()
+            : null;
+
+    private static string ComputeRunsScopeHash(
+        bool wildcard,
+        string[] allowedTenants,
+        TenantId? tenantId,
+        SpiderId? spiderId,
+        string? spiderVersion,
+        int[]? states,
+        string? sourceKind,
+        string? planId,
+        DateTimeOffset? createdFrom,
+        DateTimeOffset? createdTo)
+    {
+        string raw = string.Join(
+            '|',
+            "runs",
+            wildcard ? "*" : string.Join(',', allowedTenants),
+            tenantId?.Value ?? string.Empty,
+            spiderId?.Value ?? string.Empty,
+            spiderVersion ?? string.Empty,
+            states is null ? string.Empty : string.Join(',', states),
+            sourceKind ?? string.Empty,
+            planId ?? string.Empty,
+            createdFrom?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+            createdTo?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string ComputeFailuresScopeHash(
+        FailureQueryMode mode,
+        bool wildcard,
+        string[] allowedTenants,
+        TenantId? tenantId,
+        RunId? runId,
+        SpiderId? spiderId,
+        string? businessKey,
+        string? eventKind,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc)
+    {
+        string raw = string.Join(
+            '|',
+            "failures",
+            ((int)mode).ToString(CultureInfo.InvariantCulture),
+            wildcard ? "*" : string.Join(',', allowedTenants),
+            tenantId?.Value ?? string.Empty,
+            runId?.Value.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+            spiderId?.Value ?? string.Empty,
+            businessKey ?? string.Empty,
+            eventKind ?? string.Empty,
+            fromUtc?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+            toUtc?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string EncodeKeysetCursor(long utcTicks, long id, string scopeHash)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new KeysetCursorPayload(utcTicks, id, scopeHash));
+        return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private static (long CursorTicks, long CursorId)? DecodeKeysetCursor(string? cursor, string expectedScopeHash)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+        {
+            return null;
+        }
+
+        try
+        {
+            string b64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
+            int pad = b64.Length % 4;
+            if (pad > 0)
+            {
+                b64 += new string('=', 4 - pad);
+            }
+
+            KeysetCursorPayload? payload = JsonSerializer.Deserialize<KeysetCursorPayload>(Convert.FromBase64String(b64));
+            if (payload is null || !string.Equals(payload.H, expectedScopeHash, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Cursor does not match the current query scope and filters.", nameof(cursor));
+            }
+
+            return (payload.T, payload.I);
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("Cursor format is invalid.", nameof(cursor), ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("Cursor payload is invalid.", nameof(cursor), ex);
+        }
+    }
+
+    private sealed record KeysetCursorPayload(long T, long I, string H);
 
     /// <inheritdoc />
     public ValueTask DisposeAsync()
@@ -1640,7 +2434,8 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         cmd.CommandText = """
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at_utc, updated_at_utc
+                   discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime_run
             WHERE run_id = @run_id;
             """;
@@ -1652,22 +2447,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
             return null;
         }
 
-        return new RunRecord(
-            new RunId(reader.GetInt64(0)),
-            new TenantId(reader.GetString(1)),
-            new SolutionId(reader.GetString(2)),
-            new SpiderId(reader.GetString(3)),
-            new SpiderVersionId(reader.GetString(4), reader.GetString(5), reader.GetString(6)),
-            (RunState)reader.GetInt32(7),
-            reader.IsDBNull(8) ? null : (PauseMode)reader.GetInt32(8),
-            new RunGeneration(reader.GetInt64(9)),
-            new CommandRevision(reader.GetInt64(10)),
-            reader.GetInt32(11) != 0,
-            reader.IsDBNull(12) ? null : reader.GetString(12),
-            reader.GetInt64(13),
-            reader.GetInt64(14),
-            ParseIso(reader.GetString(15)),
-            ParseIso(reader.GetString(16)));
+        return ReadRunRecord(reader);
     }
 
     private static async ValueTask<(long DiscoveredCount, long DuplicateCount)> InsertInitialRunTasksInTxAsync(

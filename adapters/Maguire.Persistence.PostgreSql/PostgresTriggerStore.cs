@@ -337,17 +337,20 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             return null;
         }
 
+        string fireId = TriggerPlanFireId.Format(request.PlanId, scheduledUtc);
+
         // Insert occurrence first; PK (plan_id, scheduled_fire_utc) prevents duplicate fires across coordinators.
         await using (NpgsqlCommand insertOcc = new("""
             INSERT INTO runtime.plan_occurrence (
-                plan_id, scheduled_fire_utc, run_id, replaced_run_id, status, fired_at)
-            VALUES (@plan_id, @scheduled_fire_utc, NULL, NULL, 'Pending', @fired_at)
+                plan_id, scheduled_fire_utc, run_id, replaced_run_id, status, fired_at, fire_id, reason)
+            VALUES (@plan_id, @scheduled_fire_utc, NULL, NULL, 'Pending', @fired_at, @fire_id, NULL)
             ON CONFLICT (plan_id, scheduled_fire_utc) DO NOTHING;
             """, conn, tx))
         {
             insertOcc.Parameters.AddWithValue("@plan_id", request.PlanId);
             insertOcc.Parameters.Add(new NpgsqlParameter("@scheduled_fire_utc", NpgsqlDbType.TimestampTz) { Value = scheduledUtc });
             insertOcc.Parameters.Add(new NpgsqlParameter("@fired_at", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
+            insertOcc.Parameters.AddWithValue("@fire_id", fireId);
             int inserted = await insertOcc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             if (inserted == 0)
             {
@@ -378,14 +381,17 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
         RunId? replacedRunId = null;
         RunId? nextActiveRunId = activeRunId.HasValue ? new RunId(activeRunId.Value) : null;
         string status;
+        string? reason = null;
 
         if (request.RunRequest is null)
         {
-            status = "SkippedMisfire";
+            status = string.IsNullOrWhiteSpace(request.SkipStatus) ? "Skipped" : request.SkipStatus.Trim();
+            reason = string.IsNullOrWhiteSpace(request.Reason) ? "MisfireSkipped" : request.Reason.Trim();
         }
         else if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.Forbid)
         {
-            status = "SkippedOverlap";
+            status = "Skipped";
+            reason = "OverlapActiveRun";
         }
         else
         {
@@ -424,6 +430,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             bool hasSeedOp = !string.IsNullOrWhiteSpace(targetOperation);
             int effectiveRootMaxAttempts = planRootMaxAttempts;
             string? metadataRejectionStatus = null;
+            string? metadataRejectionReason = null;
 
             if (pluginActiveForFire && hasSeedOp)
             {
@@ -439,14 +446,17 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                     if (lookup.Kind == OperationMetadataLookupKind.MetadataMissing)
                     {
                         metadataRejectionStatus = "SkippedUnverifiedMetadata";
+                        metadataRejectionReason = "OperationMetadataMissing";
                     }
                     else if (lookup.Kind == OperationMetadataLookupKind.OperationMissing)
                     {
                         metadataRejectionStatus = "SkippedOperationNotFound";
+                        metadataRejectionReason = "OperationNotFound";
                     }
                     else if (!lookup.IsOpenApi)
                     {
                         metadataRejectionStatus = "SkippedOperationNotOpenApi";
+                        metadataRejectionReason = "OperationNotOpenApi";
                     }
                     else
                     {
@@ -477,6 +487,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                         if (!embeddedMeta.Value.IsOpenApi)
                         {
                             metadataRejectionStatus = "SkippedOperationNotOpenApi";
+                            metadataRejectionReason = "OperationNotOpenApi";
                         }
                         else
                         {
@@ -494,10 +505,12 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             if (!pluginActiveForFire)
             {
                 status = "SkippedPluginNotActive";
+                reason = "PluginVersionNotActive";
             }
             else if (metadataRejectionStatus is not null)
             {
                 status = metadataRejectionStatus;
+                reason = metadataRejectionReason;
             }
             else
             {
@@ -508,6 +521,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                         UPDATE runtime.run
                         SET state = @cancelled_state,
                             command_revision = command_revision + 1,
+                            terminal_at = COALESCE(terminal_at, @now),
                             updated_at = @now
                         WHERE run_id = @run_id;
                         """, conn, tx))
@@ -544,11 +558,13 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
 
                     replacedRunId = new RunId(activeRunId.Value);
                     status = "Replaced";
+                    reason = "OverlapReplaced";
                 }
                 else if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.Queue)
                 {
                     effectiveInitialState = RunState.Created;
                     status = "Queued";
+                    reason = "OverlapQueued";
                 }
                 else
                 {
@@ -559,6 +575,12 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                 string? idem = string.IsNullOrWhiteSpace(request.RunRequest.IdempotencyKey)
                     ? null
                     : request.RunRequest.IdempotencyKey.Trim();
+                string effectiveSourceKind = string.IsNullOrWhiteSpace(request.RunRequest.SourceKind)
+                    ? "Plan"
+                    : request.RunRequest.SourceKind.Trim();
+                string effectivePlanId = string.IsNullOrWhiteSpace(request.RunRequest.PlanId)
+                    ? request.PlanId
+                    : request.RunRequest.PlanId.Trim();
 
                 bool effectiveSealed = request.RunRequest.IsInputSealed || (hasSeedOp && planSealInput);
                 long initialDiscovered = hasSeedOp ? 1L : 0L;
@@ -567,11 +589,13 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                     INSERT INTO runtime.run (
                         run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                         state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                        discovered_count, duplicate_count, created_at, updated_at)
+                        discovered_count, duplicate_count, created_at, updated_at,
+                        started_at, terminal_at, source_kind, plan_id)
                     VALUES (
                         @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                         @state, NULL, @generation, @command_revision, @is_input_sealed, @idempotency_key,
-                        @discovered_count, 0, @now, @now);
+                        @discovered_count, 0, @now, @now,
+                        @started_at, NULL, @source_kind, @plan_id);
                     """, conn, tx);
                 insertRun.Parameters.AddWithValue("@run_id", allocatedRunId.Value);
                 insertRun.Parameters.AddWithValue("@tenant_id", request.RunRequest.TenantId.Value);
@@ -587,6 +611,9 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                 insertRun.Parameters.Add(new NpgsqlParameter("@idempotency_key", NpgsqlDbType.Text) { Value = (object?)idem ?? DBNull.Value });
                 insertRun.Parameters.AddWithValue("@discovered_count", initialDiscovered);
                 insertRun.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
+                insertRun.Parameters.Add(new NpgsqlParameter("@started_at", NpgsqlDbType.TimestampTz) { Value = effectiveInitialState == RunState.Running ? firedAtUtc : DBNull.Value });
+                insertRun.Parameters.AddWithValue("@source_kind", effectiveSourceKind);
+                insertRun.Parameters.AddWithValue("@plan_id", effectivePlanId);
                 await insertRun.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
                 if (hasSeedOp)
@@ -618,7 +645,9 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             UPDATE runtime.plan_occurrence
             SET run_id = @run_id,
                 replaced_run_id = @replaced_run_id,
-                status = @status
+                status = @status,
+                reason = @reason,
+                fire_id = @fire_id
             WHERE plan_id = @plan_id AND scheduled_fire_utc = @scheduled_fire_utc;
             """, conn, tx))
         {
@@ -627,19 +656,22 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             updateOcc.Parameters.Add(new NpgsqlParameter("@run_id", NpgsqlDbType.Bigint) { Value = createdRunId.HasValue ? createdRunId.Value.Value : DBNull.Value });
             updateOcc.Parameters.Add(new NpgsqlParameter("@replaced_run_id", NpgsqlDbType.Bigint) { Value = replacedRunId.HasValue ? replacedRunId.Value.Value : DBNull.Value });
             updateOcc.Parameters.AddWithValue("@status", status);
+            updateOcc.Parameters.Add(new NpgsqlParameter("@reason", NpgsqlDbType.Text) { Value = (object?)reason ?? DBNull.Value });
+            updateOcc.Parameters.AddWithValue("@fire_id", fireId);
             await updateOcc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        await using (NpgsqlCommand updatePlan = new("""
-            UPDATE runtime.plan
-            SET last_fire_at = @last_fire_at,
-                next_fire_at = @next_fire_at,
-                active_run_id = @active_run_id,
-                enabled = CASE WHEN @mark_completed THEN FALSE ELSE enabled END,
-                updated_at = @updated_at
-            WHERE plan_id = @plan_id;
-            """, conn, tx))
+        if (request.AdvancePlanCursor)
         {
+            await using NpgsqlCommand updatePlan = new("""
+                UPDATE runtime.plan
+                SET last_fire_at = @last_fire_at,
+                    next_fire_at = @next_fire_at,
+                    active_run_id = @active_run_id,
+                    enabled = CASE WHEN @mark_completed THEN FALSE ELSE enabled END,
+                    updated_at = @updated_at
+                WHERE plan_id = @plan_id;
+                """, conn, tx);
             updatePlan.Parameters.AddWithValue("@plan_id", request.PlanId);
             updatePlan.Parameters.Add(new NpgsqlParameter("@last_fire_at", NpgsqlDbType.TimestampTz) { Value = scheduledUtc });
             updatePlan.Parameters.Add(new NpgsqlParameter("@next_fire_at", NpgsqlDbType.TimestampTz) { Value = nextFireUtc.HasValue ? nextFireUtc.Value : DBNull.Value });
@@ -657,8 +689,314 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             firedAtUtc,
             createdRunId,
             replacedRunId,
-            status);
+            status,
+            fireId,
+            reason);
     }
+
+    /// <inheritdoc />
+    public async ValueTask<PagedQueryResult<PlanCatalogEntry>> QueryPlansCatalogAsync(
+        PlansCatalogQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        string scopeHash = ComputePlansScopeHash(wildcard, allowedTenants, query);
+        string? cursorPlanId = DecodePlanCursor(query.Cursor, scopeHash);
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new PagedQueryResult<PlanCatalogEntry>([], null, false);
+        }
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        List<TriggerPlanStateRecord> plans = [];
+        await using (NpgsqlCommand cmd = new("""
+            SELECT plan_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
+                   cron_expression, interval_ms, one_shot_at, timezone_id, enabled,
+                   misfire_policy, overlap_policy, max_catchup_count, excluded_dates_json,
+                   schedule_revision, idempotency_prefix, next_fire_at, last_fire_at, active_run_id, updated_at,
+                   target_operation, input_json, source_id, authorization_scope, seal_input, root_max_attempts
+            FROM runtime.plan
+            WHERE (@wildcard OR tenant_id = ANY(@allowed_tenants))
+              AND (@tenant_id IS NULL OR tenant_id = @tenant_id)
+              AND (@spider_id IS NULL OR spider_id = @spider_id)
+              AND (@enabled IS NULL OR enabled = @enabled)
+              AND (@cursor IS NULL OR plan_id > @cursor)
+            ORDER BY plan_id ASC
+            LIMIT @limit_plus_one;
+            """, conn))
+        {
+            cmd.Parameters.AddWithValue("@wildcard", wildcard);
+            cmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+            cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = query.TenantId.HasValue ? query.TenantId.Value.Value : DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@spider_id", NpgsqlDbType.Text) { Value = query.SpiderId.HasValue ? query.SpiderId.Value.Value : DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@enabled", NpgsqlDbType.Boolean) { Value = query.Enabled.HasValue ? query.Enabled.Value : DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter("@cursor", NpgsqlDbType.Text) { Value = (object?)cursorPlanId ?? DBNull.Value });
+            cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+            await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                plans.Add(ReadPlanState(reader));
+            }
+        }
+
+        bool hasMore = plans.Count > clampedLimit;
+        if (hasMore)
+        {
+            plans.RemoveAt(plans.Count - 1);
+        }
+
+        Dictionary<string, (string Status, string? Reason, RunId? RunId, DateTimeOffset FiredAt)> latestByPlan = new(StringComparer.Ordinal);
+        if (plans.Count > 0)
+        {
+            string[] pagePlanIds = plans.Select(static p => p.Plan.PlanId).ToArray();
+            await using NpgsqlCommand occCmd = new("""
+                SELECT DISTINCT ON (plan_id) plan_id, status, reason, run_id, fired_at
+                FROM runtime.plan_occurrence
+                WHERE plan_id = ANY(@plan_ids)
+                ORDER BY plan_id ASC, scheduled_fire_utc DESC;
+                """, conn);
+            occCmd.Parameters.Add(new NpgsqlParameter("@plan_ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = pagePlanIds });
+
+            await using NpgsqlDataReader occReader = await occCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await occReader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                latestByPlan[occReader.GetString(0)] = (
+                    occReader.GetString(1),
+                    occReader.IsDBNull(2) ? null : occReader.GetString(2),
+                    occReader.IsDBNull(3) ? null : new RunId(occReader.GetInt64(3)),
+                    occReader.GetFieldValue<DateTimeOffset>(4).ToUniversalTime());
+            }
+        }
+
+        List<PlanCatalogEntry> entries = new(plans.Count);
+        foreach (TriggerPlanStateRecord p in plans)
+        {
+            bool hasOcc = latestByPlan.TryGetValue(p.Plan.PlanId, out var occ);
+            entries.Add(new PlanCatalogEntry(
+                p.Plan,
+                p.NextFireAtUtc,
+                p.LastFireAtUtc,
+                p.ActiveRunId,
+                p.UpdatedAtUtc,
+                hasOcc ? occ.Status : null,
+                hasOcc ? occ.Reason : null,
+                hasOcc ? occ.RunId : null,
+                hasOcc ? occ.FiredAt : null));
+        }
+
+        string? nextCursor = hasMore && entries.Count > 0
+            ? EncodePlanCursor(entries[^1].Plan.PlanId, scopeHash)
+            : null;
+        return new PagedQueryResult<PlanCatalogEntry>(entries, nextCursor, hasMore);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PagedQueryResult<PlanExecutionRecord>> QueryPlanExecutionsPagedAsync(
+        string planId,
+        DateTimeOffset? fromUtc = null,
+        DateTimeOffset? toUtc = null,
+        string? cursor = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        string trimmedPlanId = planId.Trim();
+        int clampedLimit = Math.Clamp(limit, 1, 200);
+        DateTimeOffset? from = fromUtc?.ToUniversalTime();
+        DateTimeOffset? to = toUtc?.ToUniversalTime();
+        string scopeHash = ComputeExecutionsScopeHash(trimmedPlanId, from, to);
+        long? cursorTicks = DecodeExecutionCursor(cursor, scopeHash);
+        DateTimeOffset? cursorUtc = cursorTicks.HasValue ? new DateTimeOffset(cursorTicks.Value, TimeSpan.Zero) : null;
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT plan_id, scheduled_fire_utc, fired_at, status, reason, run_id, replaced_run_id, fire_id
+            FROM runtime.plan_occurrence
+            WHERE plan_id = @plan_id
+              AND (@from_utc IS NULL OR scheduled_fire_utc >= @from_utc)
+              AND (@to_utc IS NULL OR scheduled_fire_utc < @to_utc)
+              AND (@cursor_utc IS NULL OR scheduled_fire_utc < @cursor_utc)
+            ORDER BY scheduled_fire_utc DESC
+            LIMIT @limit_plus_one;
+            """, conn);
+        cmd.Parameters.AddWithValue("@plan_id", trimmedPlanId);
+        cmd.Parameters.Add(new NpgsqlParameter("@from_utc", NpgsqlDbType.TimestampTz) { Value = from.HasValue ? from.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@to_utc", NpgsqlDbType.TimestampTz) { Value = to.HasValue ? to.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@cursor_utc", NpgsqlDbType.TimestampTz) { Value = cursorUtc.HasValue ? cursorUtc.Value : DBNull.Value });
+        cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+        List<PlanExecutionRecord> rows = [];
+        await using (NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string rowPlanId = reader.GetString(0);
+                DateTimeOffset scheduled = reader.GetFieldValue<DateTimeOffset>(1).ToUniversalTime();
+                DateTimeOffset fired = reader.GetFieldValue<DateTimeOffset>(2).ToUniversalTime();
+                string rowStatus = reader.GetString(3);
+                string? rowReason = reader.IsDBNull(4) ? null : reader.GetString(4);
+                RunId? runId = reader.IsDBNull(5) ? null : new RunId(reader.GetInt64(5));
+                RunId? replacedId = reader.IsDBNull(6) ? null : new RunId(reader.GetInt64(6));
+                string rowFireId = reader.IsDBNull(7) ? TriggerPlanFireId.Format(rowPlanId, scheduled) : reader.GetString(7);
+
+                rows.Add(new PlanExecutionRecord(
+                    rowPlanId,
+                    rowFireId,
+                    scheduled,
+                    fired,
+                    rowStatus,
+                    rowReason,
+                    runId,
+                    replacedId));
+            }
+        }
+
+        bool hasMore = rows.Count > clampedLimit;
+        if (hasMore)
+        {
+            rows.RemoveAt(rows.Count - 1);
+        }
+
+        string? nextCursor = hasMore && rows.Count > 0
+            ? EncodeExecutionCursor(rows[^1].ScheduledAtUtc.UtcTicks, scopeHash)
+            : null;
+        return new PagedQueryResult<PlanExecutionRecord>(rows, nextCursor, hasMore);
+    }
+
+    private static (bool Wildcard, string[] AllowedTenants) ResolveTenantScope(IReadOnlyList<string>? allowed, TenantId? requested)
+    {
+        if (allowed is null || allowed.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal)))
+        {
+            return (true, []);
+        }
+
+        string[] normalized = allowed
+            .Where(static t => !string.IsNullOrWhiteSpace(t))
+            .Select(static t => t.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        if (requested.HasValue && !normalized.Contains(requested.Value.Value, StringComparer.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"Caller is not authorized for tenant '{requested.Value.Value}'.");
+        }
+
+        return (false, normalized);
+    }
+
+    private static string ComputePlansScopeHash(bool wildcard, string[] allowedTenants, PlansCatalogQuery query)
+    {
+        string raw = string.Join(
+            '|',
+            wildcard ? "*" : string.Join(',', allowedTenants),
+            query.TenantId?.Value ?? string.Empty,
+            query.SpiderId?.Value ?? string.Empty,
+            query.Enabled?.ToString() ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string ComputeExecutionsScopeHash(string planId, DateTimeOffset? fromUtc, DateTimeOffset? toUtc)
+    {
+        string raw = string.Join(
+            '|',
+            planId,
+            fromUtc?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+            toUtc?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string EncodePlanCursor(string planId, string scopeHash)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new PlanCursorPayload(planId, scopeHash));
+        return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private static string? DecodePlanCursor(string? cursor, string expectedScopeHash)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+        {
+            return null;
+        }
+
+        try
+        {
+            string b64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
+            int pad = b64.Length % 4;
+            if (pad > 0)
+            {
+                b64 += new string('=', 4 - pad);
+            }
+
+            PlanCursorPayload? payload = JsonSerializer.Deserialize<PlanCursorPayload>(Convert.FromBase64String(b64));
+            if (payload is null || !string.Equals(payload.H, expectedScopeHash, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Cursor does not match the current query scope and filters.", nameof(cursor));
+            }
+
+            return payload.P;
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("Cursor format is invalid.", nameof(cursor), ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("Cursor payload is invalid.", nameof(cursor), ex);
+        }
+    }
+
+    private static string EncodeExecutionCursor(long ticks, string scopeHash)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new ExecutionCursorPayload(ticks, scopeHash));
+        return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private static long? DecodeExecutionCursor(string? cursor, string expectedScopeHash)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+        {
+            return null;
+        }
+
+        try
+        {
+            string b64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
+            int pad = b64.Length % 4;
+            if (pad > 0)
+            {
+                b64 += new string('=', 4 - pad);
+            }
+
+            ExecutionCursorPayload? payload = JsonSerializer.Deserialize<ExecutionCursorPayload>(Convert.FromBase64String(b64));
+            if (payload is null || !string.Equals(payload.H, expectedScopeHash, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Cursor does not match the current plan execution query scope.", nameof(cursor));
+            }
+
+            return payload.T;
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("Cursor format is invalid.", nameof(cursor), ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("Cursor payload is invalid.", nameof(cursor), ex);
+        }
+    }
+
+    private sealed record PlanCursorPayload(string P, string H);
+
+    private sealed record ExecutionCursorPayload(long T, string H);
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()

@@ -245,14 +245,47 @@ public static class MaguireOpenControlExtensions
             });
 
         v1.MapGet("/capabilities", (MaguireServerOptions opts) =>
-            Results.Ok(new CapabilitiesDto(
+        {
+            List<string> features =
+            [
+                "spiders",
+                "operations",
+                "runs",
+                "runs-catalog",
+                "runs-summary",
+                "failures-catalog",
+                "tasks",
+                "attempts",
+                "replay",
+                "resource-policies",
+                "resources-snapshot",
+                "plans",
+                "plans-catalog",
+                "plan-executions",
+                "workers",
+                "worker-activity",
+                "run-workers",
+                "run-assets",
+                "partitions",
+                "subscriptions",
+                "secrets",
+            ];
+            if (opts.EnablePackageUploads)
+            {
+                features.Add("package-uploads");
+            }
+
+            return Results.Ok(new CapabilitiesDto(
                 MaguireFrameworkVersion.ProductName,
                 MaguireFrameworkVersion.TargetFramework,
                 opts.Storage.ToString().ToLowerInvariant(),
-                10,
+                11,
                 opts.Role.ToString().ToLowerInvariant(),
                 ["http/1.1", "sse", "grpc", "openapi"],
-                ["spiders", "operations", "runs", "tasks", "attempts", "replay", "resource-policies", "plans", "workers", "partitions", "subscriptions", "secrets"])));
+                features));
+        });
+
+        MaguireOpenControlCatalogEndpoints.MapCatalogEndpoints(v1);
 
         v1.MapPost("/spiders", InstallSpiderAsync);
         v1.MapGet("/spiders", ListSpidersAsync);
@@ -977,14 +1010,25 @@ public static class MaguireOpenControlExtensions
         string tasksCanonical = request.Tasks is { Count: > 0 }
             ? JsonSerializer.Serialize(request.Tasks, JsonOptions)
             : "[]";
-        string bodyHash = ComputeCanonicalSha256Hex(
-            tenantId.Value,
-            solutionId.Value,
-            spiderId.Value,
-            requestedVersion,
-            initialState.ToString(),
-            request.SealInput ? "1" : "0",
-            tasksCanonical);
+        string bodyHash = string.IsNullOrWhiteSpace(request.SourceKind) && string.IsNullOrWhiteSpace(request.PlanId)
+            ? ComputeCanonicalSha256Hex(
+                tenantId.Value,
+                solutionId.Value,
+                spiderId.Value,
+                requestedVersion,
+                initialState.ToString(),
+                request.SealInput ? "1" : "0",
+                tasksCanonical)
+            : ComputeCanonicalSha256Hex(
+                tenantId.Value,
+                solutionId.Value,
+                spiderId.Value,
+                requestedVersion,
+                initialState.ToString(),
+                request.SealInput ? "1" : "0",
+                tasksCanonical,
+                request.SourceKind?.Trim() ?? string.Empty,
+                request.PlanId?.Trim() ?? string.Empty);
 
         if (idemKey is not null)
         {
@@ -1058,7 +1102,9 @@ public static class MaguireOpenControlExtensions
                     idemKey,
                     bodyHash,
                     initialTasks,
-                    Math.Max(1, serverOptions.PartitionCount)),
+                    Math.Max(1, serverOptions.PartitionCount),
+                    SourceKind: string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim(),
+                    PlanId: string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim()),
                 ct).ConfigureAwait(false);
 
             if (atomic.CreatedNew)
@@ -2863,7 +2909,7 @@ public static class MaguireOpenControlExtensions
         return true;
     }
 
-    private static SpiderVersionDto ToSpiderDto(PluginVersionRecord record) =>
+    internal static SpiderVersionDto ToSpiderDto(PluginVersionRecord record) =>
         new(
             record.VersionId.PackageId,
             record.VersionId.Version,
@@ -2875,7 +2921,7 @@ public static class MaguireOpenControlExtensions
             record.Revision,
             record.UpdatedAtUtc);
 
-    private static RunRecordDto ToRunDto(RunRecord run) =>
+    internal static RunRecordDto ToRunDto(RunRecord run) =>
         new(
             run.RunId.ToString(),
             run.TenantId.Value,
@@ -2892,7 +2938,11 @@ public static class MaguireOpenControlExtensions
             run.DiscoveredCount,
             run.DuplicateCount,
             run.CreatedAtUtc,
-            run.UpdatedAtUtc);
+            run.UpdatedAtUtc,
+            run.StartedAtUtc,
+            run.TerminalAtUtc,
+            run.SourceKind,
+            run.PlanId);
 
     private static PluginActivationMode ParseActivationMode(string? raw) =>
         Enum.TryParse<PluginActivationMode>(raw, ignoreCase: true, out PluginActivationMode mode)

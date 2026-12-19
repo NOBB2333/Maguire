@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Maguire.Abstractions.Identifiers;
+using Maguire.Abstractions.Models;
 using Maguire.Abstractions.Ports;
 
 namespace Maguire.Assets;
@@ -11,10 +12,16 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<(string TenantId, string Digest), AssetObjectRecord> _objects = new();
-    private readonly List<AssetReferenceRecord> _references = [];
+    private readonly List<ReferenceEntry> _references = [];
     private readonly ConcurrentDictionary<(string TenantId, string AssetKey), AssetDownloadCheckpoint> _checkpoints = new();
     private readonly TimeProvider _timeProvider;
     private long _nextRefId;
+
+    private sealed record ReferenceEntry(
+        AssetReferenceRecord Record,
+        string? BusinessKey,
+        string? FileName,
+        string? IdempotencyKey);
 
     /// <summary>
     /// Initializes a new <see cref="InMemoryAssetCatalogStore"/>.
@@ -64,8 +71,21 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
                 _objects[key] = obj;
             }
 
+            if (!string.IsNullOrWhiteSpace(request.IdempotencyKey) && request.RunId.HasValue)
+            {
+                string idem = request.IdempotencyKey.Trim();
+                bool duplicate = _references.Any(r =>
+                    r.Record.TenantId == request.TenantId &&
+                    r.Record.RunId == request.RunId &&
+                    string.Equals(r.IdempotencyKey, idem, StringComparison.Ordinal));
+                if (duplicate)
+                {
+                    return ValueTask.FromResult(obj);
+                }
+            }
+
             long refId = ++_nextRefId;
-            _references.Add(new AssetReferenceRecord(
+            AssetReferenceRecord refRecord = new(
                 refId,
                 request.TenantId,
                 request.RunId,
@@ -74,7 +94,12 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
                 request.SourceUri,
                 request.AuthorizationScope,
                 request.ETag,
-                now));
+                now);
+            _references.Add(new ReferenceEntry(
+                refRecord,
+                string.IsNullOrWhiteSpace(request.BusinessKey) ? null : request.BusinessKey.Trim(),
+                string.IsNullOrWhiteSpace(request.FileName) ? null : request.FileName.Trim(),
+                string.IsNullOrWhiteSpace(request.IdempotencyKey) ? null : request.IdempotencyKey.Trim()));
 
             return ValueTask.FromResult(obj);
         }
@@ -90,7 +115,8 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
         using (_gate.EnterScope())
         {
             List<AssetReferenceRecord> matches = _references
-                .Where(r => r.TenantId == tenantId && r.TaskId == taskId)
+                .Where(r => r.Record.TenantId == tenantId && r.Record.TaskId == taskId)
+                .Select(static r => r.Record)
                 .ToList();
             return ValueTask.FromResult<IReadOnlyList<AssetReferenceRecord>>(matches);
         }
@@ -105,7 +131,7 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
         ct.ThrowIfCancellationRequested();
         using (_gate.EnterScope())
         {
-            int count = _references.Count(r => r.TenantId == tenantId && r.Digest == digest);
+            int count = _references.Count(r => r.Record.TenantId == tenantId && r.Record.Digest == digest);
             return ValueTask.FromResult(count);
         }
     }
@@ -142,5 +168,106 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
         ArgumentException.ThrowIfNullOrWhiteSpace(assetKey);
         ct.ThrowIfCancellationRequested();
         return ValueTask.FromResult(_checkpoints.TryRemove((tenantId.Value, assetKey.Trim()), out _));
+    }
+
+    /// <inheritdoc />
+    public ValueTask<RunAssetsPage> QueryRunAssetsPagedAsync(
+        TenantId tenantId,
+        RunId runId,
+        long? cursorReferenceId = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        int clampedLimit = Math.Clamp(limit, 1, 200);
+
+        using (_gate.EnterScope())
+        {
+            List<ReferenceEntry> allForRun = _references
+                .Where(r => r.Record.TenantId == tenantId && r.Record.RunId == runId)
+                .OrderBy(static r => r.Record.ReferenceId)
+                .ToList();
+
+            long totalRefCount = allForRun.Count;
+            long distinctObjCount = allForRun
+                .Select(static r => r.Record.Digest.Value)
+                .Distinct(StringComparer.Ordinal)
+                .Count();
+
+            List<ReferenceEntry> slice = allForRun
+                .Where(r => !cursorReferenceId.HasValue || r.Record.ReferenceId > cursorReferenceId.Value)
+                .Take(clampedLimit + 1)
+                .ToList();
+
+            bool hasMore = slice.Count > clampedLimit;
+            if (hasMore)
+            {
+                slice.RemoveAt(slice.Count - 1);
+            }
+
+            List<RunAssetReferenceItem> items = new(slice.Count);
+            foreach (ReferenceEntry entry in slice)
+            {
+                AssetReferenceRecord r = entry.Record;
+                bool hasObj = _objects.TryGetValue((r.TenantId.Value, r.Digest.Value), out AssetObjectRecord? obj);
+                items.Add(new RunAssetReferenceItem(
+                    r.ReferenceId,
+                    runId,
+                    r.TaskId,
+                    entry.BusinessKey,
+                    AssetFileNameSanitizer.DeriveSafeFileName(entry.FileName, r.SourceUri, r.ReferenceId),
+                    obj?.ContentType ?? "application/octet-stream",
+                    obj?.LengthBytes ?? 0L,
+                    r.Digest,
+                    r.CreatedAtUtc,
+                    hasObj ? "Available" : "Missing"));
+            }
+
+            long? nextCursor = hasMore && items.Count > 0 ? items[^1].ReferenceId : null;
+            return ValueTask.FromResult(new RunAssetsPage(items, nextCursor, hasMore, totalRefCount, distinctObjCount));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<ResolvedRunAssetReadDescriptor?> ResolveRunAssetForReadAsync(
+        TenantId tenantId,
+        RunId runId,
+        long referenceId,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        using (_gate.EnterScope())
+        {
+            ReferenceEntry? entry = _references.FirstOrDefault(r =>
+                r.Record.TenantId == tenantId &&
+                r.Record.RunId == runId &&
+                r.Record.ReferenceId == referenceId);
+            if (entry is null)
+            {
+                return ValueTask.FromResult<ResolvedRunAssetReadDescriptor?>(null);
+            }
+
+            if (!_objects.TryGetValue((tenantId.Value, entry.Record.Digest.Value), out AssetObjectRecord? obj))
+            {
+                return ValueTask.FromResult<ResolvedRunAssetReadDescriptor?>(null);
+            }
+
+            string contentType = obj.ContentType ?? "application/octet-stream";
+            StoredObjectRef objRef = new(
+                obj.StoreId,
+                obj.Bucket,
+                obj.ObjectKey,
+                obj.Digest,
+                obj.LengthBytes,
+                contentType);
+
+            return ValueTask.FromResult<ResolvedRunAssetReadDescriptor?>(new ResolvedRunAssetReadDescriptor(
+                entry.Record.ReferenceId,
+                objRef,
+                AssetFileNameSanitizer.DeriveSafeFileName(entry.FileName, entry.Record.SourceUri, entry.Record.ReferenceId),
+                contentType,
+                obj.LengthBytes,
+                entry.Record.CreatedAtUtc));
+        }
     }
 }

@@ -120,16 +120,22 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             }
         }
 
+        string? sourceKind = string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim();
+        string? planId = string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim();
+        DateTimeOffset txNow = await ReadClockTimestampAsync(conn, tx, ct).ConfigureAwait(false);
+        DateTimeOffset? startedAt = request.InitialState == RunState.Running ? txNow : null;
+
         await using NpgsqlCommand cmd = new("""
             INSERT INTO runtime.run (
                 run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                 state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                discovered_count, duplicate_count, created_at, updated_at)
+                discovered_count, duplicate_count, created_at, updated_at,
+                started_at, terminal_at, source_kind, plan_id)
             VALUES (
                 @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                 @state, NULL, @generation, @command_revision, @is_input_sealed, @idempotency_key,
-                0, 0, clock_timestamp(), clock_timestamp())
-            RETURNING created_at, updated_at;
+                0, 0, @now, @now,
+                @started_at, NULL, @source_kind, @plan_id);
             """, conn, tx);
         cmd.Parameters.AddWithValue("@run_id", runId.Value);
         cmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
@@ -146,12 +152,14 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         {
             Value = (object?)idem ?? DBNull.Value,
         });
+        cmd.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = txNow });
+        cmd.Parameters.Add(new NpgsqlParameter("@started_at", NpgsqlDbType.TimestampTz) { Value = startedAt.HasValue ? startedAt.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@source_kind", NpgsqlDbType.Text) { Value = (object?)sourceKind ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@plan_id", NpgsqlDbType.Text) { Value = (object?)planId ?? DBNull.Value });
 
-        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        await reader.ReadAsync(ct).ConfigureAwait(false);
-        DateTimeOffset createdAt = reader.GetFieldValue<DateTimeOffset>(0);
-        DateTimeOffset updatedAt = reader.GetFieldValue<DateTimeOffset>(1);
-        await reader.CloseAsync().ConfigureAwait(false);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        DateTimeOffset createdAt = txNow;
+        DateTimeOffset updatedAt = txNow;
         await InsertRunEventInTxAsync(
             conn,
             tx,
@@ -183,7 +191,11 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             0,
             0,
             createdAt,
-            updatedAt);
+            updatedAt,
+            startedAt,
+            TerminalAtUtc: null,
+            sourceKind,
+            planId);
     }
 
     /// <inheritdoc />
@@ -205,7 +217,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             RunState.Running,
             nextRev);
 
-        DateTimeOffset updatedAt = await UpdateRunLifecycleAsync(conn, tx, runId, next, ct).ConfigureAwait(false);
+        (DateTimeOffset updatedAt, DateTimeOffset? startedAt, DateTimeOffset? terminalAt) =
+            await UpdateRunLifecycleAsync(conn, tx, runId, next, ct).ConfigureAwait(false);
         await InsertRunEventInTxAsync(
             conn,
             tx,
@@ -228,6 +241,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             Generation = next.Generation,
             CommandRevision = next.CommandRevision,
             UpdatedAtUtc = updatedAt,
+            StartedAtUtc = startedAt,
+            TerminalAtUtc = terminalAt,
         };
     }
 
@@ -388,7 +403,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             RunState.Running,
             nextRev);
 
-        DateTimeOffset updatedAt = await UpdateRunLifecycleAsync(conn, tx, runId, next, ct).ConfigureAwait(false);
+        (DateTimeOffset updatedAt, DateTimeOffset? startedAt, DateTimeOffset? terminalAt) =
+            await UpdateRunLifecycleAsync(conn, tx, runId, next, ct).ConfigureAwait(false);
         await InsertRunEventInTxAsync(
             conn,
             tx,
@@ -412,6 +428,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             Generation = next.Generation,
             CommandRevision = next.CommandRevision,
             UpdatedAtUtc = updatedAt,
+            StartedAtUtc = startedAt,
+            TerminalAtUtc = terminalAt,
         };
     }
 
@@ -472,7 +490,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             await cancelTasks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        DateTimeOffset updatedAt = await UpdateRunLifecycleAsync(conn, tx, runId, cancelled, ct).ConfigureAwait(false);
+        (DateTimeOffset updatedAt, DateTimeOffset? startedAt, DateTimeOffset? terminalAt) =
+            await UpdateRunLifecycleAsync(conn, tx, runId, cancelled, ct).ConfigureAwait(false);
         await InsertRunEventInTxAsync(
             conn,
             tx,
@@ -495,6 +514,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             Generation = cancelled.Generation,
             CommandRevision = cancelled.CommandRevision,
             UpdatedAtUtc = updatedAt,
+            StartedAtUtc = startedAt,
+            TerminalAtUtc = terminalAt,
         };
     }
 
@@ -603,7 +624,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             terminalState,
             nextRev);
 
-        DateTimeOffset updatedAt = await UpdateRunLifecycleAsync(conn, tx, runId, next, ct).ConfigureAwait(false);
+        (DateTimeOffset updatedAt, DateTimeOffset? startedAt, DateTimeOffset? terminalAt) =
+            await UpdateRunLifecycleAsync(conn, tx, runId, next, ct).ConfigureAwait(false);
         await InsertRunEventInTxAsync(
             conn,
             tx,
@@ -628,6 +650,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             Generation = next.Generation,
             CommandRevision = next.CommandRevision,
             UpdatedAtUtc = updatedAt,
+            StartedAtUtc = startedAt,
+            TerminalAtUtc = terminalAt,
         };
     }
 
@@ -1470,7 +1494,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             await using NpgsqlCommand lockRunsCmd = new("""
                 SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                        state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                       discovered_count, duplicate_count, created_at, updated_at
+                       discovered_count, duplicate_count, created_at, updated_at,
+                       started_at, terminal_at, source_kind, plan_id
                 FROM runtime.run
                 WHERE run_id = ANY(@run_ids)
                 ORDER BY run_id ASC
@@ -1895,6 +1920,48 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     outcome.ErrorMessage,
                     ct).ConfigureAwait(false);
                 committedNextState = nextState;
+
+                if (outcome.Kind is AttemptOutcomeKind.RetryableFailure or AttemptOutcomeKind.PermanentFailure)
+                {
+                    await InsertTaskFailureEventInTxAsync(
+                        conn,
+                        tx,
+                        run.TenantId.Value,
+                        task.RunId.Value,
+                        run.SpiderId.Value,
+                        run.SpiderVersion.Version,
+                        item.TaskId.Value,
+                        item.AttemptEpoch.Value,
+                        "AttemptFailed",
+                        task.LeaseOwner,
+                        task.LeaseOwnerIncarnation > 0 ? task.LeaseOwnerIncarnation : null,
+                        task.Spec.BusinessKey,
+                        outcome.ErrorCategory,
+                        outcome.ErrorMessage,
+                        now,
+                        ct).ConfigureAwait(false);
+                }
+
+                if (nextState == TaskState.Dead)
+                {
+                    await InsertTaskFailureEventInTxAsync(
+                        conn,
+                        tx,
+                        run.TenantId.Value,
+                        task.RunId.Value,
+                        run.SpiderId.Value,
+                        run.SpiderVersion.Version,
+                        item.TaskId.Value,
+                        item.AttemptEpoch.Value,
+                        "EnteredDead",
+                        task.LeaseOwner,
+                        task.LeaseOwnerIncarnation > 0 ? task.LeaseOwnerIncarnation : null,
+                        task.Spec.BusinessKey,
+                        outcome.ErrorCategory,
+                        outcome.ErrorMessage,
+                        now,
+                        ct).ConfigureAwait(false);
+                }
             }
 
             await UpdateAttemptOutcomeAsync(conn, tx, item.TaskId, item.AttemptEpoch, outcome, ct).ConfigureAwait(false);
@@ -2066,14 +2133,19 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                        WHERE w.worker_id = t.lease_owner
                          AND w.incarnation > COALESCE(t.lease_owner_incarnation, 0)
                    ) AS is_incarnation_valid,
-                   t.lease_partition_epoch
+                   t.lease_partition_epoch,
+                   r.tenant_id, r.spider_id, r.spider_version
             FROM runtime.task t
+            INNER JOIN runtime.run r ON r.run_id = t.run_id
             WHERE t.task_id = @task_id
             FOR UPDATE OF t;
             """, conn, tx);
         lockCmd.Parameters.AddWithValue("@task_id", taskId.Value);
 
         TaskRow? task = null;
+        string releaseTenantId = string.Empty;
+        string releaseSpiderId = string.Empty;
+        string releaseSpiderVersion = string.Empty;
         await using (NpgsqlDataReader reader = await lockCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
         {
             if (await reader.ReadAsync(ct).ConfigureAwait(false))
@@ -2091,6 +2163,9 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     reader.GetInt64(9),
                     !reader.IsDBNull(10) && reader.GetBoolean(10),
                     reader.GetInt64(11));
+                releaseTenantId = reader.GetString(12);
+                releaseSpiderId = reader.GetString(13);
+                releaseSpiderVersion = reader.GetString(14);
             }
         }
 
@@ -2140,6 +2215,48 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await UpdateTaskTerminalOrRetryAsync(conn, tx, taskId, nextState, nextAvailable, outcome.ErrorCategory, outcome.ErrorMessage, ct)
             .ConfigureAwait(false);
         await UpdateAttemptOutcomeAsync(conn, tx, taskId, epoch, outcome, ct).ConfigureAwait(false);
+        if (outcome.Kind is AttemptOutcomeKind.RetryableFailure or AttemptOutcomeKind.PermanentFailure)
+        {
+            await InsertTaskFailureEventInTxAsync(
+                conn,
+                tx,
+                releaseTenantId,
+                task.RunId.Value,
+                releaseSpiderId,
+                releaseSpiderVersion,
+                taskId.Value,
+                epoch.Value,
+                "AttemptFailed",
+                task.LeaseOwner,
+                task.LeaseOwnerIncarnation > 0 ? task.LeaseOwnerIncarnation : null,
+                task.Spec.BusinessKey,
+                outcome.ErrorCategory,
+                outcome.ErrorMessage,
+                now,
+                ct).ConfigureAwait(false);
+        }
+
+        if (nextState == TaskState.Dead)
+        {
+            await InsertTaskFailureEventInTxAsync(
+                conn,
+                tx,
+                releaseTenantId,
+                task.RunId.Value,
+                releaseSpiderId,
+                releaseSpiderVersion,
+                taskId.Value,
+                epoch.Value,
+                "EnteredDead",
+                task.LeaseOwner,
+                task.LeaseOwnerIncarnation > 0 ? task.LeaseOwnerIncarnation : null,
+                task.Spec.BusinessKey,
+                outcome.ErrorCategory,
+                outcome.ErrorMessage,
+                now,
+                ct).ConfigureAwait(false);
+        }
+
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return true;
     }
@@ -2167,33 +2284,37 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             await promoteCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        List<(long TaskId, long Epoch, bool Exhausted)> recovered = [];
+        List<(long TaskId, long Epoch, bool Exhausted, string TenantId, long RunId, string SpiderId, string SpiderVersion, string? WorkerId, long? WorkerIncarnation, string? BusinessKey, DateTimeOffset OccurredAt)> recovered = [];
         await using (NpgsqlCommand recCmd = new("""
             WITH expired AS (
-                SELECT task_id
-                FROM runtime.task
-                WHERE state IN (@leased, @running)
-                  AND lease_until IS NOT NULL
-                  AND lease_until <= LEAST(@cutoff, clock_timestamp())
-                ORDER BY lease_until ASC
+                SELECT t.task_id, t.run_id, t.lease_epoch, t.lease_owner, t.lease_owner_incarnation,
+                       t.business_key, (t.attempt_count >= t.max_attempts) AS exhausted
+                FROM runtime.task t
+                WHERE t.state IN (@leased, @running)
+                  AND t.lease_until IS NOT NULL
+                  AND t.lease_until <= LEAST(@cutoff, clock_timestamp())
+                ORDER BY t.lease_until ASC
                 LIMIT @max_batch
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF t SKIP LOCKED
             )
             UPDATE runtime.task t
-            SET state = CASE WHEN t.attempt_count >= t.max_attempts THEN @dead ELSE @ready END,
+            SET state = CASE WHEN expired.exhausted THEN @dead ELSE @ready END,
                 lease_owner = NULL,
                 lease_owner_incarnation = NULL,
                 lease_partition_epoch = 0,
                 lease_until = NULL,
                 last_error_category = 'LeaseExpired',
-                last_error_message = CASE WHEN t.attempt_count >= t.max_attempts THEN 'MaxAttempts exhausted on lease expiry.' ELSE NULL END,
+                last_error_message = CASE WHEN expired.exhausted THEN 'MaxAttempts exhausted on lease expiry.' ELSE NULL END,
                 updated_at = clock_timestamp()
             FROM expired
+            INNER JOIN runtime.run r ON r.run_id = expired.run_id
             WHERE t.task_id = expired.task_id
               AND t.state IN (@leased, @running)
               AND t.lease_until IS NOT NULL
               AND t.lease_until <= LEAST(@cutoff, clock_timestamp())
-            RETURNING t.task_id, t.lease_epoch, (t.state = @dead) AS exhausted;
+            RETURNING t.task_id, expired.lease_epoch, expired.exhausted,
+                      r.tenant_id, t.run_id, r.spider_id, r.spider_version,
+                      expired.lease_owner, expired.lease_owner_incarnation, expired.business_key, t.updated_at;
             """, conn, tx))
         {
             recCmd.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
@@ -2206,14 +2327,25 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             await using NpgsqlDataReader reader = await recCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
-                recovered.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetBoolean(2)));
+                recovered.Add((
+                    reader.GetInt64(0),
+                    reader.GetInt64(1),
+                    reader.GetBoolean(2),
+                    reader.GetString(3),
+                    reader.GetInt64(4),
+                    reader.GetString(5),
+                    reader.GetString(6),
+                    reader.IsDBNull(7) ? null : reader.GetString(7),
+                    reader.IsDBNull(8) ? null : reader.GetInt64(8),
+                    reader.IsDBNull(9) ? null : reader.GetString(9),
+                    reader.GetFieldValue<DateTimeOffset>(10).ToUniversalTime()));
             }
         }
 
         if (recovered.Count > 0)
         {
             await using NpgsqlBatch attBatch = new(conn, tx);
-            foreach ((long taskId, long epoch, bool exhausted) in recovered)
+            foreach (var r in recovered)
             {
                 NpgsqlBatchCommand cmd = new("""
                     UPDATE runtime.attempt
@@ -2226,11 +2358,26 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 cmd.Parameters.AddWithValue("@lease_lost", (int)AttemptOutcomeKind.LeaseLost);
                 cmd.Parameters.Add(new NpgsqlParameter("@err_msg", NpgsqlDbType.Text)
                 {
-                    Value = exhausted ? "MaxAttempts exhausted on lease expiry." : DBNull.Value,
+                    Value = r.Exhausted ? "MaxAttempts exhausted on lease expiry." : DBNull.Value,
                 });
-                cmd.Parameters.AddWithValue("@task_id", taskId);
-                cmd.Parameters.AddWithValue("@epoch", epoch);
+                cmd.Parameters.AddWithValue("@task_id", r.TaskId);
+                cmd.Parameters.AddWithValue("@epoch", r.Epoch);
                 attBatch.BatchCommands.Add(cmd);
+
+                attBatch.BatchCommands.Add(BuildTaskFailureEventBatchCommand(
+                    r.TenantId, r.RunId, r.SpiderId, r.SpiderVersion, r.TaskId, r.Epoch,
+                    "AttemptFailed", r.WorkerId, r.WorkerIncarnation, r.BusinessKey,
+                    "LeaseExpired", r.Exhausted ? "MaxAttempts exhausted on lease expiry." : "Lease expired.",
+                    r.OccurredAt));
+
+                if (r.Exhausted)
+                {
+                    attBatch.BatchCommands.Add(BuildTaskFailureEventBatchCommand(
+                        r.TenantId, r.RunId, r.SpiderId, r.SpiderVersion, r.TaskId, r.Epoch,
+                        "EnteredDead", r.WorkerId, r.WorkerIncarnation, r.BusinessKey,
+                        "LeaseExpired", "MaxAttempts exhausted on lease expiry.",
+                        r.OccurredAt));
+                }
             }
 
             await attBatch.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -2858,22 +3005,110 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    private static async ValueTask<DateTimeOffset> UpdateRunLifecycleAsync(
+    private static async ValueTask InsertTaskFailureEventInTxAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        string tenantId,
+        long runId,
+        string spiderId,
+        string spiderVersion,
+        long taskId,
+        long attemptEpoch,
+        string eventKind,
+        string? workerId,
+        long? workerIncarnation,
+        string? businessKey,
+        string? errorCategory,
+        string? errorMessage,
+        DateTimeOffset occurredAtUtc,
+        CancellationToken ct)
+    {
+        await using NpgsqlCommand cmd = new("""
+            INSERT INTO runtime.task_failure_event (
+                tenant_id, run_id, spider_id, spider_version, task_id, attempt_epoch,
+                event_kind, worker_id, worker_incarnation, business_key,
+                error_category, error_message, occurred_at)
+            VALUES (
+                @tenant_id, @run_id, @spider_id, @spider_version, @task_id, @attempt_epoch,
+                @event_kind, @worker_id, @worker_incarnation, @business_key,
+                @error_category, @error_message, @occurred_at);
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("@tenant_id", tenantId);
+        cmd.Parameters.AddWithValue("@run_id", runId);
+        cmd.Parameters.AddWithValue("@spider_id", spiderId);
+        cmd.Parameters.AddWithValue("@spider_version", spiderVersion);
+        cmd.Parameters.AddWithValue("@task_id", taskId);
+        cmd.Parameters.AddWithValue("@attempt_epoch", attemptEpoch);
+        cmd.Parameters.AddWithValue("@event_kind", eventKind);
+        cmd.Parameters.Add(new NpgsqlParameter("@worker_id", NpgsqlDbType.Text) { Value = (object?)workerId ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@worker_incarnation", NpgsqlDbType.Bigint) { Value = workerIncarnation.HasValue ? workerIncarnation.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@business_key", NpgsqlDbType.Text) { Value = (object?)businessKey ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@error_category", NpgsqlDbType.Text) { Value = (object?)errorCategory ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@error_message", NpgsqlDbType.Text) { Value = (object?)errorMessage ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@occurred_at", NpgsqlDbType.TimestampTz) { Value = occurredAtUtc.ToUniversalTime() });
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static NpgsqlBatchCommand BuildTaskFailureEventBatchCommand(
+        string tenantId,
+        long runId,
+        string spiderId,
+        string spiderVersion,
+        long taskId,
+        long attemptEpoch,
+        string eventKind,
+        string? workerId,
+        long? workerIncarnation,
+        string? businessKey,
+        string? errorCategory,
+        string? errorMessage,
+        DateTimeOffset occurredAtUtc)
+    {
+        NpgsqlBatchCommand cmd = new("""
+            INSERT INTO runtime.task_failure_event (
+                tenant_id, run_id, spider_id, spider_version, task_id, attempt_epoch,
+                event_kind, worker_id, worker_incarnation, business_key,
+                error_category, error_message, occurred_at)
+            VALUES (
+                @tenant_id, @run_id, @spider_id, @spider_version, @task_id, @attempt_epoch,
+                @event_kind, @worker_id, @worker_incarnation, @business_key,
+                @error_category, @error_message, @occurred_at);
+            """);
+        cmd.Parameters.AddWithValue("@tenant_id", tenantId);
+        cmd.Parameters.AddWithValue("@run_id", runId);
+        cmd.Parameters.AddWithValue("@spider_id", spiderId);
+        cmd.Parameters.AddWithValue("@spider_version", spiderVersion);
+        cmd.Parameters.AddWithValue("@task_id", taskId);
+        cmd.Parameters.AddWithValue("@attempt_epoch", attemptEpoch);
+        cmd.Parameters.AddWithValue("@event_kind", eventKind);
+        cmd.Parameters.Add(new NpgsqlParameter("@worker_id", NpgsqlDbType.Text) { Value = (object?)workerId ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@worker_incarnation", NpgsqlDbType.Bigint) { Value = workerIncarnation.HasValue ? workerIncarnation.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@business_key", NpgsqlDbType.Text) { Value = (object?)businessKey ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@error_category", NpgsqlDbType.Text) { Value = (object?)errorCategory ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@error_message", NpgsqlDbType.Text) { Value = (object?)errorMessage ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@occurred_at", NpgsqlDbType.TimestampTz) { Value = occurredAtUtc.ToUniversalTime() });
+        return cmd;
+    }
+
+    private static async ValueTask<(DateTimeOffset UpdatedAt, DateTimeOffset? StartedAt, DateTimeOffset? TerminalAt)> UpdateRunLifecycleAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         RunId runId,
         RunLifecycleSnapshot snapshot,
         CancellationToken ct)
     {
+        DateTimeOffset txNow = await ReadClockTimestampAsync(conn, tx, ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
             UPDATE runtime.run
             SET state = @state,
                 pause_mode = @pause_mode,
                 generation = @generation,
                 command_revision = @revision,
-                updated_at = clock_timestamp()
+                started_at = CASE WHEN @state = 1 THEN COALESCE(started_at, @now) ELSE started_at END,
+                terminal_at = CASE WHEN @state IN (5, 6, 7, 8) THEN COALESCE(terminal_at, @now) ELSE terminal_at END,
+                updated_at = @now
             WHERE run_id = @run_id
-            RETURNING updated_at;
+            RETURNING updated_at, started_at, terminal_at;
             """, conn, tx);
         cmd.Parameters.AddWithValue("@state", (int)snapshot.State);
         cmd.Parameters.Add(new NpgsqlParameter("@pause_mode", NpgsqlDbType.Integer)
@@ -2882,10 +3117,14 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         });
         cmd.Parameters.AddWithValue("@generation", snapshot.Generation.Value);
         cmd.Parameters.AddWithValue("@revision", snapshot.CommandRevision.Value);
+        cmd.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = txNow });
         cmd.Parameters.AddWithValue("@run_id", runId.Value);
         await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         await reader.ReadAsync(ct).ConfigureAwait(false);
-        return reader.GetFieldValue<DateTimeOffset>(0);
+        return (
+            reader.GetFieldValue<DateTimeOffset>(0),
+            reader.IsDBNull(1) ? null : reader.GetFieldValue<DateTimeOffset>(1),
+            reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2));
     }
 
     private static async ValueTask InsertRunEventInTxAsync(
@@ -2972,7 +3211,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await using NpgsqlCommand cmd = new($"""
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at
+                   discovered_count, duplicate_count, created_at, updated_at,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime.run
             WHERE run_id = @run_id
             {lockClause};
@@ -2992,7 +3232,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await using NpgsqlCommand cmd = new("""
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at
+                   discovered_count, duplicate_count, created_at, updated_at,
+                   started_at, terminal_at, source_kind, plan_id
             FROM runtime.run
             WHERE idempotency_key = @idem;
             """, conn, tx);
@@ -3018,7 +3259,11 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             reader.GetInt64(13),
             reader.GetInt64(14),
             reader.GetFieldValue<DateTimeOffset>(15),
-            reader.GetFieldValue<DateTimeOffset>(16));
+            reader.GetFieldValue<DateTimeOffset>(16),
+            reader.IsDBNull(17) ? null : reader.GetFieldValue<DateTimeOffset>(17),
+            reader.IsDBNull(18) ? null : reader.GetFieldValue<DateTimeOffset>(18),
+            reader.IsDBNull(19) ? null : reader.GetString(19),
+            reader.IsDBNull(20) ? null : reader.GetString(20));
 
     private static async ValueTask<long> CountActiveLeasesAsync(
         NpgsqlConnection conn,

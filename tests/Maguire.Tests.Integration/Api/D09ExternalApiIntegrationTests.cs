@@ -387,7 +387,7 @@ public sealed class D09ExternalApiIntegrationTests
 
             JsonElement caps = await remote.GetCapabilitiesAsync(ct);
             Assert.Equal("Maguire.Framework", caps.GetProperty("product").GetString());
-            Assert.Equal(10, caps.GetProperty("schemaVersion").GetInt32());
+            Assert.Equal(11, caps.GetProperty("schemaVersion").GetInt32());
 
             RemoteSpiderOperationsResponse ops = await remote.GetSpiderOperationsAsync("cli-demo", ct: ct);
             Assert.Contains(ops.Operations, static o => o.OperationId == "ping");

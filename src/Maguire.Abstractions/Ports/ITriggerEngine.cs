@@ -124,6 +124,9 @@ public sealed record TriggerPlanStateRecord(
 /// <param name="RunRequest">Run creation request when a Run should be created; <see langword="null"/> for skip records.</param>
 /// <param name="OverlapPolicy">Overlap enforcement mode.</param>
 /// <param name="MarkPlanCompleted">Whether to disable the plan after this firing (e.g., one-shot).</param>
+/// <param name="SkipStatus">Optional explicit status string when <paramref name="RunRequest"/> is <see langword="null"/>.</param>
+/// <param name="Reason">Optional sanitized decision reason (e.g., <c>"OverlapActiveRun"</c>, <c>"MisfireSkipped"</c>, <c>"MisfireCoalesced"</c>).</param>
+/// <param name="AdvancePlanCursor">Whether committing this occurrence advances <c>last_fire_at</c>/<c>next_fire_at</c>/<c>active_run_id</c> (false for supplemental coalesced/skipped history rows).</param>
 public sealed record TriggerFireRequest(
     string PlanId,
     long ExpectedScheduleRevision,
@@ -132,7 +135,10 @@ public sealed record TriggerFireRequest(
     DateTimeOffset FiredAtUtc,
     CreateRunRequest? RunRequest,
     OverlapPolicy OverlapPolicy,
-    bool MarkPlanCompleted = false);
+    bool MarkPlanCompleted = false,
+    string? SkipStatus = null,
+    string? Reason = null,
+    bool AdvancePlanCursor = true);
 
 /// <summary>
 /// Durably committed occurrence record returned when <see cref="ITriggerStore.TryFireOccurrenceAsync"/> succeeds.
@@ -142,14 +148,68 @@ public sealed record TriggerFireRequest(
 /// <param name="ActualFiredAtUtc">Actual commit UTC timestamp.</param>
 /// <param name="CreatedRunId">Created Run identifier, or <see langword="null"/> when skipped.</param>
 /// <param name="ReplacedRunId">Previously active Run identifier cancelled under <see cref="OverlapPolicy.ReplaceCancelActive"/>.</param>
-/// <param name="Status">Recorded occurrence status (<c>Fired</c>, <c>Queued</c>, <c>Replaced</c>, <c>SkippedOverlap</c>, <c>SkippedMisfire</c>).</param>
+/// <param name="Status">Recorded occurrence status (<c>Fired</c>, <c>Queued</c>, <c>Replaced</c>, <c>Skipped</c>, <c>Failed</c>, or fail-closed plugin/metadata rejection codes).</param>
+/// <param name="FireId">Deterministic occurrence identifier (<c>{planId}:{yyyyMMddHHmmssfff}</c>).</param>
+/// <param name="Reason">Optional sanitized decision reason.</param>
 public sealed record TriggeredOccurrenceRecord(
     string PlanId,
     DateTimeOffset ScheduledFireUtc,
     DateTimeOffset ActualFiredAtUtc,
     RunId? CreatedRunId,
     RunId? ReplacedRunId,
-    string Status);
+    string Status,
+    string? FireId = null,
+    string? Reason = null);
+
+/// <summary>
+/// Deterministic formatter for logical schedule occurrence identifiers (<c>F02</c>).
+/// </summary>
+public static class TriggerPlanFireId
+{
+    /// <summary>
+    /// Formats the deterministic <c>fire_id</c> for <paramref name="planId"/> and <paramref name="scheduledFireUtc"/>.
+    /// </summary>
+    public static string Format(string planId, DateTimeOffset scheduledFireUtc) =>
+        $"{planId}:{scheduledFireUtc.ToUniversalTime().UtcDateTime.ToString("yyyyMMddHHmmssfff", System.Globalization.CultureInfo.InvariantCulture)}";
+}
+
+/// <summary>
+/// Filter and keyset-pagination specification for <see cref="ITriggerStore.QueryPlansCatalogAsync"/> (<c>F02</c>).
+/// </summary>
+public sealed record PlansCatalogQuery(
+    IReadOnlyList<string>? AllowedTenantIds = null,
+    TenantId? TenantId = null,
+    SpiderId? SpiderId = null,
+    bool? Enabled = null,
+    string? Cursor = null,
+    int Limit = 50);
+
+/// <summary>
+/// Plan catalog row enriched with the latest persisted execution occurrence (<c>F02</c>).
+/// </summary>
+public sealed record PlanCatalogEntry(
+    TriggerPlanSpec Plan,
+    DateTimeOffset? NextFireAtUtc,
+    DateTimeOffset? LastFireAtUtc,
+    RunId? ActiveRunId,
+    DateTimeOffset UpdatedAtUtc,
+    string? LastStatus,
+    string? LastReason,
+    RunId? LastRunId,
+    DateTimeOffset? LastOccurrenceFiredAtUtc);
+
+/// <summary>
+/// Durable logical occurrence decision row returned by <see cref="ITriggerStore.QueryPlanExecutionsPagedAsync"/> (<c>F02</c>).
+/// </summary>
+public sealed record PlanExecutionRecord(
+    string PlanId,
+    string FireId,
+    DateTimeOffset ScheduledAtUtc,
+    DateTimeOffset ActualTriggeredAtUtc,
+    string Status,
+    string? Reason,
+    RunId? RunId,
+    RunId? ReplacedRunId);
 
 /// <summary>
 /// Authoritative persistence port for durable trigger plans and atomic occurrence-plus-Run commits (<c>A09</c>, <c>P17</c>).
@@ -194,6 +254,24 @@ public interface ITriggerStore
     /// </summary>
     ValueTask<TriggeredOccurrenceRecord?> TryFireOccurrenceAsync(
         TriggerFireRequest request,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries scheduled plans with keyset pagination and latest occurrence summary (<c>F02</c>).
+    /// </summary>
+    ValueTask<PagedQueryResult<PlanCatalogEntry>> QueryPlansCatalogAsync(
+        PlansCatalogQuery query,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries persisted execution decisions for <paramref name="planId"/> ordered by <c>scheduled_fire_utc DESC</c> (<c>F02</c>).
+    /// </summary>
+    ValueTask<PagedQueryResult<PlanExecutionRecord>> QueryPlanExecutionsPagedAsync(
+        string planId,
+        DateTimeOffset? fromUtc = null,
+        DateTimeOffset? toUtc = null,
+        string? cursor = null,
+        int limit = 50,
         CancellationToken ct = default);
 }
 

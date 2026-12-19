@@ -1,5 +1,6 @@
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Observability;
 
 namespace Maguire.Abstractions.Ports;
 
@@ -63,4 +64,12 @@ public interface IClusterCoordinator
     /// </summary>
     ValueTask<IReadOnlyList<PartitionOwnership>> GetPartitionsAsync(
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Persists a fenced asynchronous worker activity, plugin status, and resource-sample telemetry report (<c>F04</c>, <c>M01</c>, <c>M02</c>).
+    /// Implementations must reject stale incarnations and out-of-order sequences (<c>telemetry_seq &lt; report.TelemetrySequence</c>).
+    /// </summary>
+    ValueTask<bool> ReportWorkerTelemetryAsync(
+        WorkerTelemetryReport report,
+        CancellationToken ct = default) => ValueTask.FromResult(false);
 }

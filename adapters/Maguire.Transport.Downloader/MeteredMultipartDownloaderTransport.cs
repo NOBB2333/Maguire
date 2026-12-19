@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using Downloader;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Models;
+using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ownership;
 using Maguire.Abstractions.Ports;
 
@@ -24,6 +25,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
     private readonly IResourceGovernor _resourceGovernor;
     private readonly MeteredDownloaderOptions _options;
     private readonly Func<HttpMessageHandler>? _innerHandlerFactory;
+    private readonly IActiveDownloadTracker? _downloadTracker;
     private long _totalPhysicalRequestsMetered;
     private bool _disposed;
 
@@ -33,12 +35,14 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
     public MeteredMultipartDownloaderTransport(
         IResourceGovernor resourceGovernor,
         MeteredDownloaderOptions? options = null,
-        Func<HttpMessageHandler>? innerHandlerFactory = null)
+        Func<HttpMessageHandler>? innerHandlerFactory = null,
+        IActiveDownloadTracker? downloadTracker = null)
     {
         ArgumentNullException.ThrowIfNull(resourceGovernor);
         _resourceGovernor = resourceGovernor;
         _options = options ?? new MeteredDownloaderOptions();
         _innerHandlerFactory = innerHandlerFactory;
+        _downloadTracker = downloadTracker;
 
         if (_options.MaxChunkConcurrency <= 0)
         {
@@ -122,6 +126,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         };
 
         using DownloadService downloader = new(config);
+        using IDisposable? activeDownload = _downloadTracker?.BeginDownload(context.TenantId, context.RunId, context.SpiderId);
 
         try
         {

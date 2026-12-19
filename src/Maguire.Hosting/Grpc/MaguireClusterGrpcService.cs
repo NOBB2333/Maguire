@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Google.Protobuf;
 using Grpc.Core;
 using Maguire.Abstractions;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
 using Maguire.Abstractions.Models;
+using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ports;
 using Maguire.Cluster;
 using Maguire.Hosting.Api;
@@ -20,6 +22,7 @@ namespace Maguire.Hosting.Grpc;
 /// </summary>
 internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireClusterControlBase
 {
+    private static readonly JsonSerializerOptions TelemetryJsonOptions = new(JsonSerializerDefaults.Web);
     private readonly IClusterCoordinator _coordinator;
     private readonly IOpenControlStore _openControlStore;
     private readonly IRunStore _runStore;
@@ -89,6 +92,52 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             context.CancellationToken).ConfigureAwait(false);
 
         return new HeartbeatReply { Accepted = accepted };
+    }
+
+    public override async Task<ReportWorkerTelemetryReply> ReportWorkerTelemetry(
+        ReportWorkerTelemetryRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: true);
+
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.TelemetrySequence <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "worker_id, positive incarnation, and positive telemetry_sequence are required."));
+        }
+
+        if (string.IsNullOrWhiteSpace(request.ActivityJson) || request.ActivityJson.Length > 1024 * 1024)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "activity_json must be non-empty and <= 1 MiB."));
+        }
+
+        WorkerTelemetryReport? report;
+        try
+        {
+            report = JsonSerializer.Deserialize<WorkerTelemetryReport>(request.ActivityJson, TelemetryJsonOptions);
+        }
+        catch (JsonException)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Malformed activity_json payload."));
+        }
+
+        if (report is null)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "activity_json deserialized to null."));
+        }
+
+        // Authoritative identity/sequence taken strictly from validated envelope fields to prevent spoofing.
+        WorkerTelemetryReport normalized = report with
+        {
+            WorkerId = new WorkerId(request.WorkerId.Trim()),
+            Incarnation = request.Incarnation,
+            TelemetrySequence = request.TelemetrySequence,
+        };
+
+        bool accepted = await _coordinator
+            .ReportWorkerTelemetryAsync(normalized, context.CancellationToken)
+            .ConfigureAwait(false);
+
+        return new ReportWorkerTelemetryReply { Accepted = accepted };
     }
 
     public override async Task<AcquirePartitionReply> AcquirePartition(

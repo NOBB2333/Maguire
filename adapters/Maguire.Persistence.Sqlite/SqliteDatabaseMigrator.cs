@@ -10,7 +10,7 @@ public static class SqliteDatabaseMigrator
     /// <summary>
     /// Current schema migration version applied by this migrator.
     /// </summary>
-    public const int CurrentSchemaVersion = 10;
+    public const int CurrentSchemaVersion = 11;
 
     /// <summary>
     /// Configures WAL + FULL synchronous pragmas and applies idempotent DDL migrations.
@@ -631,6 +631,23 @@ public static class SqliteDatabaseMigrator
                 PRIMARY KEY (tenant_id, secret_ref)
             );
 
+            CREATE TABLE IF NOT EXISTS runtime_task_failure_event (
+                failure_event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                run_id INTEGER NOT NULL,
+                spider_id TEXT NOT NULL,
+                spider_version TEXT NOT NULL,
+                task_id INTEGER NOT NULL,
+                attempt_epoch INTEGER NOT NULL,
+                event_kind TEXT NOT NULL,
+                worker_id TEXT NULL,
+                worker_incarnation INTEGER NULL,
+                business_key TEXT NULL,
+                error_category TEXT NULL,
+                error_message TEXT NULL,
+                occurred_at TEXT NOT NULL
+            );
+
             INSERT OR IGNORE INTO runtime_schema_migrations (version, applied_at_utc)
             VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -641,7 +658,8 @@ public static class SqliteDatabaseMigrator
                    (7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (8, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (9, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                   (10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+                   (10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                   (11, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
             """;
 
         await using SqliteCommand cmd = connection.CreateCommand();
@@ -671,6 +689,14 @@ public static class SqliteDatabaseMigrator
         await EnsureColumnExistsAsync(connection, "cluster_rebalance", "source_epoch", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "cluster_rebalance", "target_incarnation", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "runtime_plugin_version", "operations_metadata_json", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_run", "started_at", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_run", "terminal_at", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_run", "source_kind", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_run", "plan_id", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_plan_occurrence", "fire_id", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_plan_occurrence", "reason", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "cluster_worker", "activity_json", "BLOB NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "cluster_worker", "telemetry_updated_at", "TEXT NULL", ct).ConfigureAwait(false);
 
         await using SqliteCommand idxCmd = connection.CreateCommand();
         idxCmd.CommandText = """
@@ -685,6 +711,25 @@ public static class SqliteDatabaseMigrator
             CREATE INDEX IF NOT EXISTS ix_events_outbox_due_v10
                 ON events_outbox (available_at_utc, event_id)
                 WHERE delivery_state IN (0, 2, 4);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_run_tenant_created
+                ON runtime_run (tenant_id, created_at_utc DESC, run_id DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_run_state_created
+                ON runtime_run (state, created_at_utc DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_plan_occurrence_plan_fire
+                ON runtime_plan_occurrence (plan_id, scheduled_fire_unix_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_task_failure_event_tenant_occurred
+                ON runtime_task_failure_event (tenant_id, occurred_at DESC, failure_event_id DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_task_failure_event_run_occurred
+                ON runtime_task_failure_event (run_id, occurred_at DESC, failure_event_id DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_assets_reference_run
+                ON assets_reference (tenant_id, run_id, reference_id)
+                WHERE run_id IS NOT NULL;
 
             UPDATE events_outbox
             SET tenant_id = (

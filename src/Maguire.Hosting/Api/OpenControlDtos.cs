@@ -62,7 +62,9 @@ public sealed record CreateRunHttpRequest(
     bool SealInput = false,
     string? InitialState = null,
     string? IdempotencyKey = null,
-    IReadOnlyList<SubmitTaskItemRequest>? Tasks = null);
+    IReadOnlyList<SubmitTaskItemRequest>? Tasks = null,
+    string? SourceKind = null,
+    string? PlanId = null);
 
 /// <summary>
 /// Request payload for <c>POST /v1/runs/{id}/tasks</c>.
@@ -229,7 +231,11 @@ public sealed record RunRecordDto(
     long DiscoveredCount,
     long DuplicateCount,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    DateTimeOffset? StartedAtUtc = null,
+    DateTimeOffset? TerminalAtUtc = null,
+    string? SourceKind = null,
+    string? PlanId = null);
 
 /// <summary>
 /// Response payload for <c>GET /v1/runs/{id}/progress</c>.

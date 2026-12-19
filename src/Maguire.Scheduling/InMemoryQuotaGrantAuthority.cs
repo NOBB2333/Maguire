@@ -9,7 +9,7 @@ namespace Maguire.Scheduling;
 /// Thread-safe in-memory authoritative implementation of <see cref="IQuotaGrantAuthority"/>
 /// matching PostgreSQL grant/freeze/fence/rate-bucket semantics for unit tests and single-node embedded runs.
 /// </summary>
-public sealed class InMemoryQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPolicyChangeNotifier
+public sealed class InMemoryQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPolicyChangeNotifier, IQuotaScopeInspector
 {
     private readonly Lock _gate = new();
     private readonly TimeProvider _timeProvider;
@@ -162,6 +162,55 @@ public sealed class InMemoryQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPo
                 entry.FrozenConcurrency,
                 available,
                 tokens));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<IReadOnlyList<QuotaScopeOccupancy>> ListScopeOccupanciesAsync(
+        ResourceScopeKind? kind = null,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        DateTimeOffset now = _timeProvider.GetUtcNow().ToUniversalTime();
+
+        using (_gate.EnterScope())
+        {
+            List<QuotaScopeOccupancy> results = new(_policies.Count);
+            foreach ((ResourceScopeKey scope, PolicyEntry entry) in _policies)
+            {
+                if (kind.HasValue && scope.Kind != kind.Value)
+                {
+                    continue;
+                }
+
+                double? tokens = null;
+                if (_rateBuckets.TryGetValue(scope, out RateBucketEntry? bucket))
+                {
+                    double elapsed = Math.Max(0.0, (now - bucket.LastRefillUtc).TotalSeconds);
+                    tokens = Math.Min(bucket.Capacity, bucket.AvailableTokens + (elapsed * bucket.RefillPerSec));
+                }
+
+                int available = Math.Max(0, entry.Policy.MaxConcurrency - (entry.ActiveConcurrency + entry.FrozenConcurrency));
+                results.Add(new QuotaScopeOccupancy(
+                    scope,
+                    entry.Policy.Revision,
+                    entry.Policy.MaxConcurrency,
+                    entry.Policy.MaxRequestsPerSecond,
+                    entry.Policy.MaxBufferedBytes,
+                    entry.Policy.State,
+                    entry.ActiveConcurrency,
+                    entry.FrozenConcurrency,
+                    available,
+                    tokens));
+            }
+
+            results.Sort(static (a, b) =>
+            {
+                int cmp = a.Scope.Kind.CompareTo(b.Scope.Kind);
+                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Scope.ScopeId, b.Scope.ScopeId);
+            });
+
+            return ValueTask.FromResult<IReadOnlyList<QuotaScopeOccupancy>>(results);
         }
     }
 

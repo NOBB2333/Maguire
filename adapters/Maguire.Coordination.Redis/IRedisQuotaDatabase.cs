@@ -1,3 +1,4 @@
+using System.Globalization;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ports;
@@ -54,6 +55,16 @@ public interface IRedisQuotaDatabase : IAsyncDisposable
         ResourceScopeKey scope,
         DateTimeOffset utcNow,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists read-only occupancy snapshots for indexed quota scopes under <paramref name="domainTag"/> (<c>F03</c>).
+    /// </summary>
+    ValueTask<IReadOnlyList<QuotaScopeOccupancy>> ListScopeOccupanciesAsync(
+        string domainTag,
+        ResourceScopeKind? kind,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default) =>
+        ValueTask.FromResult<IReadOnlyList<QuotaScopeOccupancy>>([]);
 
     /// <summary>
     /// Executes an atomic single-slot multi-scope Lua script checking worker fencing, recovery freeze,
@@ -379,6 +390,7 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
             new HashEntry("max_bytes", policy.MaxBufferedBytes.HasValue ? policy.MaxBufferedBytes.Value : -1L),
             new HashEntry("state", (int)effectiveState),
         ]).ConfigureAwait(false);
+        await db.SetAddAsync($"{{{domainTag}}}:policy_index", $"{(int)policy.Scope.Kind}:{policy.Scope.ScopeId}").ConfigureAwait(false);
 
         if (policy.MaxRequestsPerSecond.HasValue)
         {
@@ -481,6 +493,53 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
             frozen,
             Math.Max(0, snap.Policy.MaxConcurrency - active - frozen),
             tokens);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<QuotaScopeOccupancy>> ListScopeOccupanciesAsync(
+        string domainTag,
+        ResourceScopeKind? kind,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        IDatabase db = _mux.GetDatabase();
+        RedisValue[] members = await db.SetMembersAsync($"{{{domainTag}}}:policy_index").ConfigureAwait(false);
+        if (members.Length == 0)
+        {
+            return [];
+        }
+
+        List<QuotaScopeOccupancy> results = new(members.Length);
+        foreach (RedisValue member in members)
+        {
+            string raw = member.ToString();
+            int colon = raw.IndexOf(':', StringComparison.Ordinal);
+            if (colon <= 0 || !int.TryParse(raw[..colon], NumberStyles.Integer, CultureInfo.InvariantCulture, out int kindInt))
+            {
+                continue;
+            }
+
+            ResourceScopeKind memberKind = (ResourceScopeKind)kindInt;
+            if (!Enum.IsDefined(memberKind) || (kind.HasValue && memberKind != kind.Value))
+            {
+                continue;
+            }
+
+            ResourceScopeKey scope = new(memberKind, raw[(colon + 1)..]);
+            QuotaScopeOccupancy? occ = await GetScopeOccupancyAsync(domainTag, scope, utcNow, ct).ConfigureAwait(false);
+            if (occ is not null)
+            {
+                results.Add(occ);
+            }
+        }
+
+        results.Sort(static (a, b) =>
+        {
+            int cmp = a.Scope.Kind.CompareTo(b.Scope.Kind);
+            return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Scope.ScopeId, b.Scope.ScopeId);
+        });
+        return results;
     }
 
     /// <inheritdoc />

@@ -68,8 +68,9 @@ public sealed class FrontierStoreFixture : IAsyncDisposable
         }
         else
         {
-            string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
+            string adminConnRaw = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
                 ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+            string adminConn = new NpgsqlConnectionStringBuilder(adminConnRaw) { Pooling = false }.ConnectionString;
             string dbName = $"maguire_test_{Guid.NewGuid():N}"[..25];
 
             await using (NpgsqlConnection admin = new(adminConn))
@@ -79,9 +80,11 @@ public sealed class FrontierStoreFixture : IAsyncDisposable
                 await createDb.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            NpgsqlConnectionStringBuilder csb = new(adminConn)
+            NpgsqlConnectionStringBuilder csb = new(adminConnRaw)
             {
                 Database = dbName,
+                MaxPoolSize = 8,
+                ConnectionIdleLifetime = 5,
             };
 
             FrontierStoreFixture fixture = new(backend, csb.ConnectionString, null, adminConn, dbName);
@@ -163,7 +166,6 @@ public sealed class FrontierStoreFixture : IAsyncDisposable
 
         if (_pgAdminConnectionString is not null && _pgDatabaseName is not null)
         {
-            NpgsqlConnection.ClearAllPools();
             await using NpgsqlConnection admin = new(_pgAdminConnectionString);
             await admin.OpenAsync().ConfigureAwait(false);
             await using NpgsqlCommand dropDb = new($"""DROP DATABASE IF EXISTS "{_pgDatabaseName}" WITH (FORCE);""", admin);

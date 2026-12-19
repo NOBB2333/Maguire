@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ports;
 using Npgsql;
 using NpgsqlTypes;
@@ -103,6 +104,14 @@ public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRe
                 telemetry_seq = CASE
                     WHEN EXCLUDED.incarnation > cluster.worker.incarnation THEN 0
                     ELSE cluster.worker.telemetry_seq
+                END,
+                activity_json = CASE
+                    WHEN EXCLUDED.incarnation > cluster.worker.incarnation THEN NULL
+                    ELSE cluster.worker.activity_json
+                END,
+                telemetry_updated_at = CASE
+                    WHEN EXCLUDED.incarnation > cluster.worker.incarnation THEN NULL
+                    ELSE cluster.worker.telemetry_updated_at
                 END
             WHERE EXCLUDED.incarnation >= cluster.worker.incarnation
             RETURNING state;
@@ -332,6 +341,32 @@ public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRe
         cmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
         cmd.Parameters.AddWithValue("@incarnation", worker.Incarnation);
         cmd.Parameters.AddWithValue("@active", (int)WorkerState.Active);
+        int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return rows == 1;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> ReportWorkerTelemetryAsync(
+        WorkerTelemetryReport report,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        string activityJson = JsonSerializer.Serialize(report, JsonOptions);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            UPDATE cluster.worker
+            SET activity_json = @activity_json::jsonb,
+                telemetry_updated_at = clock_timestamp(),
+                telemetry_seq = @seq
+            WHERE worker_id = @worker_id
+              AND incarnation = @incarnation
+              AND telemetry_seq < @seq;
+            """, conn);
+        cmd.Parameters.AddWithValue("@activity_json", activityJson);
+        cmd.Parameters.AddWithValue("@seq", report.TelemetrySequence);
+        cmd.Parameters.AddWithValue("@worker_id", report.WorkerId.Value);
+        cmd.Parameters.AddWithValue("@incarnation", report.Incarnation);
         int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         return rows == 1;
     }

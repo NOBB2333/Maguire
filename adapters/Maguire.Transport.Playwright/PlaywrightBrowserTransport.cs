@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Models;
+using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ownership;
 using Maguire.Abstractions.Ports;
 
@@ -12,11 +14,12 @@ namespace Maguire.Transport.Playwright;
 /// Enforces bounded <see cref="ResourceStageKind.Browser"/> slots, per-session/tenant isolated browser contexts,
 /// route-level SSRF/origin validation, and mandatory per-physical-subrequest <see cref="IResourceGovernor.AcquireHttpPermitAsync"/> metering.
 /// </summary>
-public sealed class PlaywrightBrowserTransport : ITransport, IAsyncDisposable
+public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDisposable
 {
     private readonly IResourceGovernor _resourceGovernor;
     private readonly IPlaywrightBrowserProvider _browserProvider;
     private readonly PlaywrightTransportOptions _options;
+    private readonly IBrowserSessionTracker _sessionTracker;
     private readonly bool _ownsProvider;
     private long _totalMeteredSubrequests;
     private long _totalBlockedSubrequests;
@@ -28,14 +31,21 @@ public sealed class PlaywrightBrowserTransport : ITransport, IAsyncDisposable
     public PlaywrightBrowserTransport(
         IResourceGovernor resourceGovernor,
         PlaywrightTransportOptions? options = null,
-        IPlaywrightBrowserProvider? browserProvider = null)
+        IPlaywrightBrowserProvider? browserProvider = null,
+        IBrowserSessionTracker? sessionTracker = null)
     {
         ArgumentNullException.ThrowIfNull(resourceGovernor);
         _resourceGovernor = resourceGovernor;
         _options = options ?? new PlaywrightTransportOptions();
         _ownsProvider = browserProvider is null;
         _browserProvider = browserProvider ?? new ChromiumPlaywrightBrowserProvider(_options);
+        _sessionTracker = sessionTracker ?? new BrowserSessionRegistry();
     }
+
+    /// <summary>
+    /// Gets the active isolated browser session tracker (<c>F03</c>).
+    /// </summary>
+    public IBrowserSessionTracker SessionTracker => _sessionTracker;
 
     /// <summary>
     /// Gets the total number of physical page and subresource HTTP requests metered through <see cref="IResourceGovernor"/>.
@@ -87,23 +97,60 @@ public sealed class PlaywrightBrowserTransport : ITransport, IAsyncDisposable
             .ConfigureAwait(false);
 
         string isolationKey = $"{effectiveTenant.Value}:{context.Target.AuthorizationScope}:{context.SessionId ?? Guid.NewGuid().ToString("N")}";
-        await using IPlaywrightBrowserSession session = await _browserProvider
-            .CreateIsolatedSessionAsync(isolationKey, ct)
-            .ConfigureAwait(false);
+        IPlaywrightBrowserSession session;
+        try
+        {
+            session = await _browserProvider
+                .CreateIsolatedSessionAsync(isolationKey, ct)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            _sessionTracker.RecordCreateFailure();
+            throw;
+        }
 
         long startTimestamp = Stopwatch.GetTimestamp();
         DateTimeOffset startedAtUtc = DateTimeOffset.UtcNow;
 
-        TimeSpan navTimeout = request.Spec.Timeout > TimeSpan.Zero && request.Spec.Timeout < _options.NavigationTimeout
-            ? request.Spec.Timeout
-            : _options.NavigationTimeout;
+        // Register strictly AFTER CreateIsolatedSessionAsync succeeds; never expose isolationKey, cookies, or headers.
+        IDisposable sessionRegistration = _sessionTracker.RegisterActiveSession(
+            context.Worker,
+            effectiveTenant,
+            context.RunId,
+            context.SpiderId,
+            startedAtUtc);
 
-        PlaywrightNavigationResult navResult = await session.NavigateAsync(
-            request.ResolvedUri,
-            request.EffectiveHeaders,
-            (routeReq, routeCt) => EvaluateAndMeterRouteAsync(routeReq, context, effectiveTenant, routeCt),
-            navTimeout,
-            ct).ConfigureAwait(false);
+        PlaywrightNavigationResult navResult;
+        try
+        {
+            TimeSpan navTimeout = request.Spec.Timeout > TimeSpan.Zero && request.Spec.Timeout < _options.NavigationTimeout
+                ? request.Spec.Timeout
+                : _options.NavigationTimeout;
+
+            navResult = await session.NavigateAsync(
+                request.ResolvedUri,
+                request.EffectiveHeaders,
+                (routeReq, routeCt) => EvaluateAndMeterRouteAsync(routeReq, context, effectiveTenant, routeCt),
+                navTimeout,
+                ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception closeEx)
+            {
+                string sanitized = SanitizeCloseException(closeEx);
+                _sessionTracker.RecordCloseFailure(sanitized);
+            }
+            finally
+            {
+                sessionRegistration.Dispose();
+            }
+        }
 
         if (!context.Target.MatchesOrigin(navResult.FinalUri))
         {
@@ -255,6 +302,21 @@ public sealed class PlaywrightBrowserTransport : ITransport, IAsyncDisposable
             Interlocked.Increment(ref _totalBlockedSubrequests);
             return new PlaywrightRouteDecision(false, DenialReason: ex.Message);
         }
+    }
+
+    [GeneratedRegex(@"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s@:]+:[^/\s@]+@", RegexOptions.CultureInvariant)]
+    private static partial Regex UriCredentialsRegex();
+
+    [GeneratedRegex(@"((?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|auth|authorization|cookie|set-cookie|signature)\s*[=:]\s*)([^\s;,&""']+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SecretKeyValueRegex();
+
+    private static string SanitizeCloseException(Exception ex)
+    {
+        string raw = $"{ex.GetType().Name}: {ex.Message}";
+        string cleaned = raw.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        cleaned = UriCredentialsRegex().Replace(cleaned, "$1[REDACTED]@");
+        cleaned = SecretKeyValueRegex().Replace(cleaned, "$1[REDACTED]");
+        return cleaned.Length > 256 ? cleaned[..256] : cleaned;
     }
 
     private sealed class PreAcquiredNonOwningPermit : IResourcePermit

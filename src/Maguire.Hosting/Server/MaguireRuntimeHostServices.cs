@@ -142,7 +142,34 @@ public sealed class MaguireWorkerHostedService : BackgroundService
     private readonly IExecutionObserver? _observer;
     private readonly ISessionManager? _sessionManager;
     private readonly IResourceGovernor? _resourceGovernor;
+    private readonly IBrowserSessionTracker? _browserSessionTracker;
+    private readonly IActiveDownloadTracker? _activeDownloadTracker;
+    private readonly IProcessResourceMetricsSource? _processMetrics;
+    private readonly ILocalVolumeMetricsSource? _volumeMetrics;
+    private readonly IHostHardwareMetricsSource? _hardwareMetrics;
+    private readonly ConcurrentDictionary<ActivityBucketKey, ActivityBucketState> _activityBuckets = new();
+    private long _sharedTelemetrySeq;
     private int _evictionScanCursor;
+
+    private readonly record struct ActivityBucketKey(
+        long RunId,
+        string TenantId,
+        string SpiderId,
+        string SpiderVersion,
+        string Stage);
+
+    private sealed class ActivityBucketState
+    {
+        public int LeasedPending;
+        public int Executing;
+        private long _lastActivityTicks = DateTimeOffset.UtcNow.UtcTicks;
+
+        public DateTimeOffset LastActivityAtUtc
+        {
+            get => new(Volatile.Read(ref _lastActivityTicks), TimeSpan.Zero);
+            set => Volatile.Write(ref _lastActivityTicks, value.UtcTicks);
+        }
+    }
 
     private readonly record struct ActiveAttemptKey(GlobalTaskId TaskId, AttemptEpoch AttemptEpoch);
 
@@ -192,7 +219,12 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         ILogger<MaguireWorkerHostedService> logger,
         IExecutionObserver? observer = null,
         ISessionManager? sessionManager = null,
-        IResourceGovernor? resourceGovernor = null)
+        IResourceGovernor? resourceGovernor = null,
+        IBrowserSessionTracker? browserSessionTracker = null,
+        IActiveDownloadTracker? activeDownloadTracker = null,
+        IProcessResourceMetricsSource? processMetrics = null,
+        ILocalVolumeMetricsSource? volumeMetrics = null,
+        IHostHardwareMetricsSource? hardwareMetrics = null)
     {
         ArgumentNullException.ThrowIfNull(frontierStore);
         ArgumentNullException.ThrowIfNull(runStore);
@@ -216,6 +248,11 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         _observer = observer;
         _sessionManager = sessionManager;
         _resourceGovernor = resourceGovernor;
+        _browserSessionTracker = browserSessionTracker;
+        _activeDownloadTracker = activeDownloadTracker;
+        _processMetrics = processMetrics;
+        _volumeMetrics = volumeMetrics;
+        _hardwareMetrics = hardwareMetrics;
         _workerIdentity = new WorkerIdentity(new WorkerId(options.WorkerId), options.WorkerIncarnation);
     }
 
@@ -257,6 +294,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         }
 
         Task maintenanceTask = RunMaintenanceLoopAsync(activeLeases, ownedPartitions, activeObservedRuns, stoppingToken);
+        Task telemetryTask = RunTelemetryLoopAsync(stoppingToken);
 
         try
         {
@@ -400,6 +438,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                                     attemptCts);
 
                                 QueuedWorkItem queued = new(task, pid, fencedEpoch, attemptCts);
+                                RecordTaskLeasedPending(task);
                                 DrrScheduleEntry<QueuedWorkItem> entry = new(
                                     task.Spec.TenantId,
                                     task.Spec.SolutionId,
@@ -462,6 +501,15 @@ public sealed class MaguireWorkerHostedService : BackgroundService
             {
             }
 
+            try
+            {
+                await telemetryTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            _activityBuckets.Clear();
             ClearAndCancelOwnedPartitions(ownedPartitions, disposeCts: true);
         }
     }
@@ -595,6 +643,8 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                 {
                     LeasedTask task = workItem.Task;
                     ActiveAttemptKey leaseKey = new(task.TaskId, task.AttemptEpoch);
+                    ActivityBucketKey activityKey = BuildActivityBucketKey(task);
+                    TransitionLeasedToExecuting(activityKey);
                     try
                     {
                         RunId runId = task.RunId ?? throw new InvalidOperationException($"Leased task {task.TaskId} missing RunId.");
@@ -637,6 +687,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                     }
                     finally
                     {
+                        DecrementExecuting(activityKey);
                         activeLeases.TryRemove(leaseKey, out _);
                         workItem.AttemptCts.Dispose();
                         onCompleted();
@@ -768,7 +819,6 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         ConcurrentDictionary<long, byte> activeObservedRuns,
         CancellationToken ct)
     {
-        long telemetrySeq = 0;
         TimeSpan renewInterval = TimeSpan.FromMilliseconds(Math.Clamp(_options.LeaseDuration.TotalMilliseconds / 3.0, 50.0, 5000.0));
         using PeriodicTimer timer = new(renewInterval);
         try
@@ -777,7 +827,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
             {
                 try
                 {
-                    telemetrySeq++;
+                    long telemetrySeq = Interlocked.Increment(ref _sharedTelemetrySeq);
                     try
                     {
                         await _clusterCoordinator.HeartbeatAsync(_workerIdentity, telemetrySeq, ct).ConfigureAwait(false);
@@ -1073,6 +1123,163 @@ public sealed class MaguireWorkerHostedService : BackgroundService
             if (activeLeases.TryRemove(key, out ActiveLeaseState? state))
             {
                 CancelLeaseCts(state.Cts);
+            }
+        }
+    }
+
+    private async Task RunTelemetryLoopAsync(CancellationToken ct)
+    {
+        TimeSpan interval = TimeSpan.FromMilliseconds(Math.Clamp(_options.TelemetryReportInterval.TotalMilliseconds, 50.0, 60_000.0));
+        await TryReportTelemetryOnceAsync(ct).ConfigureAwait(false);
+        using PeriodicTimer timer = new(interval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                await TryReportTelemetryOnceAsync(ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async ValueTask TryReportTelemetryOnceAsync(CancellationToken ct)
+    {
+        try
+        {
+            WorkerTelemetryReport report = BuildTelemetryReport();
+            await _clusterCoordinator.ReportWorkerTelemetryAsync(report, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Worker telemetry report failed for {WorkerId}: {Error}", _workerIdentity.WorkerId.Value, Maguire.Runtime.Observability.LogRedactor.SanitizeException(ex, 256));
+        }
+    }
+
+    private WorkerTelemetryReport BuildTelemetryReport()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        BrowserSessionTrackerSnapshot? browserSnap = _browserSessionTracker?.GetSnapshot();
+        IReadOnlyDictionary<long, int>? downloadsByRun = _activeDownloadTracker?.GetActiveCountsByRun();
+        Dictionary<long, int> browsersByRun = new();
+        if (browserSnap is not null)
+        {
+            foreach (ActiveBrowserSessionInfo s in browserSnap.Sessions)
+            {
+                if (s.RunId.HasValue)
+                {
+                    long rId = s.RunId.Value.Value;
+                    browsersByRun[rId] = browsersByRun.TryGetValue(rId, out int cur) ? cur + 1 : 1;
+                }
+            }
+        }
+
+        List<WorkerRunActivityItem> items = [];
+        HashSet<long> runsWithItems = [];
+        foreach (KeyValuePair<ActivityBucketKey, ActivityBucketState> kv in _activityBuckets)
+        {
+            int leased = Math.Max(0, Volatile.Read(ref kv.Value.LeasedPending));
+            int executing = Math.Max(0, Volatile.Read(ref kv.Value.Executing));
+            if (leased == 0 && executing == 0)
+            {
+                _activityBuckets.TryRemove(kv.Key, out _);
+                continue;
+            }
+
+            int runBrowsers = runsWithItems.Add(kv.Key.RunId) && browsersByRun.TryGetValue(kv.Key.RunId, out int bc) ? bc : 0;
+            int runDownloads = downloadsByRun is not null &&
+                runBrowsers >= 0 &&
+                downloadsByRun.TryGetValue(kv.Key.RunId, out int dc) &&
+                items.All(i => i.RunId != kv.Key.RunId)
+                ? dc
+                : 0;
+
+            items.Add(new WorkerRunActivityItem(
+                kv.Key.RunId,
+                kv.Key.TenantId,
+                kv.Key.SpiderId,
+                kv.Key.SpiderVersion,
+                kv.Key.Stage,
+                leased,
+                executing,
+                runBrowsers,
+                runDownloads,
+                kv.Value.LastActivityAtUtc));
+        }
+
+        long seq = Interlocked.Increment(ref _sharedTelemetrySeq);
+        return new WorkerTelemetryReport(
+            _workerIdentity.WorkerId,
+            _workerIdentity.Incarnation,
+            seq,
+            now,
+            items,
+            _pluginRegistry.GetLocalPluginStatuses(),
+            browserSnap?.ActiveSessionCount ?? 0,
+            _activeDownloadTracker?.ActiveDownloadCount ?? 0,
+            _processMetrics?.GetLatestSample(),
+            _volumeMetrics?.GetLatestSample(),
+            _hardwareMetrics?.GetLatestSample());
+    }
+
+    private static ActivityBucketKey BuildActivityBucketKey(LeasedTask task)
+    {
+        string stage = task.Spec.Kind switch
+        {
+            TaskKind.AssetDownload => "FileTransfer",
+            TaskKind.Operation => "Operation",
+            _ => "Http",
+        };
+        return new ActivityBucketKey(
+            task.RunId?.Value ?? 0L,
+            task.Spec.TenantId.Value,
+            task.Spec.SpiderId.Value,
+            task.Spec.SpiderVersion.Version,
+            stage);
+    }
+
+    private void RecordTaskLeasedPending(LeasedTask task)
+    {
+        ActivityBucketKey key = BuildActivityBucketKey(task);
+        ActivityBucketState state = _activityBuckets.GetOrAdd(key, static _ => new ActivityBucketState());
+        Interlocked.Increment(ref state.LeasedPending);
+        state.LastActivityAtUtc = DateTimeOffset.UtcNow;
+    }
+
+    private void TransitionLeasedToExecuting(ActivityBucketKey key)
+    {
+        ActivityBucketState state = _activityBuckets.GetOrAdd(key, static _ => new ActivityBucketState());
+        DecrementNonNegative(ref state.LeasedPending);
+        Interlocked.Increment(ref state.Executing);
+        state.LastActivityAtUtc = DateTimeOffset.UtcNow;
+    }
+
+    private void DecrementExecuting(ActivityBucketKey key)
+    {
+        if (_activityBuckets.TryGetValue(key, out ActivityBucketState? state))
+        {
+            DecrementNonNegative(ref state.Executing);
+            state.LastActivityAtUtc = DateTimeOffset.UtcNow;
+        }
+    }
+
+    private static void DecrementNonNegative(ref int target)
+    {
+        while (true)
+        {
+            int cur = Volatile.Read(ref target);
+            if (cur <= 0)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref target, cur - 1, cur) == cur)
+            {
+                return;
             }
         }
     }

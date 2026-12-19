@@ -342,17 +342,20 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                 return null;
             }
 
+            string fireId = TriggerPlanFireId.Format(request.PlanId, scheduledUtc);
+
             await using (SqliteCommand insertOcc = conn.CreateCommand())
             {
                 insertOcc.Transaction = tx;
                 insertOcc.CommandText = """
                     INSERT OR IGNORE INTO runtime_plan_occurrence (
-                        plan_id, scheduled_fire_unix_ms, run_id, replaced_run_id, status, fired_at_utc)
-                    VALUES (@plan_id, @scheduled_ms, NULL, NULL, 'Pending', @fired_at);
+                        plan_id, scheduled_fire_unix_ms, run_id, replaced_run_id, status, fired_at_utc, fire_id, reason)
+                    VALUES (@plan_id, @scheduled_ms, NULL, NULL, 'Pending', @fired_at, @fire_id, NULL);
                     """;
                 insertOcc.Parameters.AddWithValue("@plan_id", request.PlanId);
                 insertOcc.Parameters.AddWithValue("@scheduled_ms", scheduledMs);
                 insertOcc.Parameters.AddWithValue("@fired_at", FormatIso(firedAtUtc));
+                insertOcc.Parameters.AddWithValue("@fire_id", fireId);
                 int inserted = await insertOcc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 if (inserted == 0)
                 {
@@ -380,14 +383,17 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
             RunId? replacedRunId = null;
             RunId? nextActiveRunId = activeRunId.HasValue ? new RunId(activeRunId.Value) : null;
             string status;
+            string? reason = null;
 
             if (request.RunRequest is null)
             {
-                status = "SkippedMisfire";
+                status = string.IsNullOrWhiteSpace(request.SkipStatus) ? "Skipped" : request.SkipStatus.Trim();
+                reason = string.IsNullOrWhiteSpace(request.Reason) ? "MisfireSkipped" : request.Reason.Trim();
             }
             else if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.Forbid)
             {
-                status = "SkippedOverlap";
+                status = "Skipped";
+                reason = "OverlapActiveRun";
             }
             else
             {
@@ -426,6 +432,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                 bool hasSeedOp = !string.IsNullOrWhiteSpace(targetOperation);
                 int effectiveRootMaxAttempts = planRootMaxAttempts;
                 string? metadataRejectionStatus = null;
+                string? metadataRejectionReason = null;
 
                 if (pluginActiveForFire && hasSeedOp)
                 {
@@ -441,14 +448,17 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                         if (lookup.Kind == OperationMetadataLookupKind.MetadataMissing)
                         {
                             metadataRejectionStatus = "SkippedUnverifiedMetadata";
+                            metadataRejectionReason = "OperationMetadataMissing";
                         }
                         else if (lookup.Kind == OperationMetadataLookupKind.OperationMissing)
                         {
                             metadataRejectionStatus = "SkippedOperationNotFound";
+                            metadataRejectionReason = "OperationNotFound";
                         }
                         else if (!lookup.IsOpenApi)
                         {
                             metadataRejectionStatus = "SkippedOperationNotOpenApi";
+                            metadataRejectionReason = "OperationNotOpenApi";
                         }
                         else
                         {
@@ -479,6 +489,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                             if (!embeddedMeta.Value.IsOpenApi)
                             {
                                 metadataRejectionStatus = "SkippedOperationNotOpenApi";
+                                metadataRejectionReason = "OperationNotOpenApi";
                             }
                             else
                             {
@@ -496,10 +507,12 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                 if (!pluginActiveForFire)
                 {
                     status = "SkippedPluginNotActive";
+                    reason = "PluginVersionNotActive";
                 }
                 else if (metadataRejectionStatus is not null)
                 {
                     status = metadataRejectionStatus;
+                    reason = metadataRejectionReason;
                 }
                 else
                 {
@@ -514,6 +527,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                                 UPDATE runtime_run
                                 SET state = @cancelled_state,
                                     command_revision = command_revision + 1,
+                                    terminal_at = COALESCE(terminal_at, @now),
                                     updated_at_utc = @now
                                 WHERE run_id = @run_id;
                                 """;
@@ -550,11 +564,13 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
 
                         replacedRunId = new RunId(activeRunId.Value);
                         status = "Replaced";
+                        reason = "OverlapReplaced";
                     }
                     else if (hasActiveRun && request.OverlapPolicy == OverlapPolicy.Queue)
                     {
                         effectiveInitialState = RunState.Created;
                         status = "Queued";
+                        reason = "OverlapQueued";
                     }
                     else
                     {
@@ -565,9 +581,16 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                     string? idem = string.IsNullOrWhiteSpace(request.RunRequest.IdempotencyKey)
                         ? null
                         : request.RunRequest.IdempotencyKey.Trim();
+                    string effectiveSourceKind = string.IsNullOrWhiteSpace(request.RunRequest.SourceKind)
+                        ? "Plan"
+                        : request.RunRequest.SourceKind.Trim();
+                    string effectivePlanId = string.IsNullOrWhiteSpace(request.RunRequest.PlanId)
+                        ? request.PlanId
+                        : request.RunRequest.PlanId.Trim();
 
                     bool effectiveSealed = request.RunRequest.IsInputSealed || (hasSeedOp && planSealInput);
                     long initialDiscovered = hasSeedOp ? 1L : 0L;
+                    string nowIso = FormatIso(firedAtUtc);
 
                     await using SqliteCommand insertRun = conn.CreateCommand();
                     insertRun.Transaction = tx;
@@ -575,11 +598,13 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                         INSERT INTO runtime_run (
                             run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                             state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                            discovered_count, duplicate_count, created_at_utc, updated_at_utc)
+                            discovered_count, duplicate_count, created_at_utc, updated_at_utc,
+                            started_at, terminal_at, source_kind, plan_id)
                         VALUES (
                             @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                             @state, NULL, @generation, @command_revision, @is_input_sealed, @idempotency_key,
-                            @discovered_count, 0, @now, @now);
+                            @discovered_count, 0, @now, @now,
+                            @started_at, NULL, @source_kind, @plan_id);
                         """;
                     insertRun.Parameters.AddWithValue("@run_id", allocatedRunId.Value);
                     insertRun.Parameters.AddWithValue("@tenant_id", request.RunRequest.TenantId.Value);
@@ -594,7 +619,10 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                     insertRun.Parameters.AddWithValue("@is_input_sealed", effectiveSealed ? 1 : 0);
                     insertRun.Parameters.AddWithValue("@idempotency_key", (object?)idem ?? DBNull.Value);
                     insertRun.Parameters.AddWithValue("@discovered_count", initialDiscovered);
-                    insertRun.Parameters.AddWithValue("@now", FormatIso(firedAtUtc));
+                    insertRun.Parameters.AddWithValue("@now", nowIso);
+                    insertRun.Parameters.AddWithValue("@started_at", effectiveInitialState == RunState.Running ? nowIso : DBNull.Value);
+                    insertRun.Parameters.AddWithValue("@source_kind", effectiveSourceKind);
+                    insertRun.Parameters.AddWithValue("@plan_id", effectivePlanId);
                     await insertRun.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
                     if (hasSeedOp)
@@ -629,7 +657,9 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                     UPDATE runtime_plan_occurrence
                     SET run_id = @run_id,
                         replaced_run_id = @replaced_run_id,
-                        status = @status
+                        status = @status,
+                        reason = @reason,
+                        fire_id = @fire_id
                     WHERE plan_id = @plan_id AND scheduled_fire_unix_ms = @scheduled_ms;
                     """;
                 updateOcc.Parameters.AddWithValue("@plan_id", request.PlanId);
@@ -637,11 +667,14 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                 updateOcc.Parameters.AddWithValue("@run_id", createdRunId.HasValue ? createdRunId.Value.Value : DBNull.Value);
                 updateOcc.Parameters.AddWithValue("@replaced_run_id", replacedRunId.HasValue ? replacedRunId.Value.Value : DBNull.Value);
                 updateOcc.Parameters.AddWithValue("@status", status);
+                updateOcc.Parameters.AddWithValue("@reason", (object?)reason ?? DBNull.Value);
+                updateOcc.Parameters.AddWithValue("@fire_id", fireId);
                 await updateOcc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            await using (SqliteCommand updatePlan = conn.CreateCommand())
+            if (request.AdvancePlanCursor)
             {
+                await using SqliteCommand updatePlan = conn.CreateCommand();
                 updatePlan.Transaction = tx;
                 updatePlan.CommandText = """
                     UPDATE runtime_plan
@@ -669,13 +702,360 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                 firedAtUtc,
                 createdRunId,
                 replacedRunId,
-                status);
+                status,
+                fireId,
+                reason);
         }
         finally
         {
             _writeGate.Release();
         }
     }
+
+    /// <inheritdoc />
+    public async ValueTask<PagedQueryResult<PlanCatalogEntry>> QueryPlansCatalogAsync(
+        PlansCatalogQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        string scopeHash = ComputePlansScopeHash(wildcard, allowedTenants, query);
+        string? cursorPlanId = DecodePlanCursor(query.Cursor, scopeHash);
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new PagedQueryResult<PlanCatalogEntry>([], null, false);
+        }
+
+        await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+        List<TriggerPlanStateRecord> plans = [];
+        await using (SqliteCommand cmd = conn.CreateCommand())
+        {
+            List<string> where = [];
+            if (!wildcard)
+            {
+                List<string> tenantParams = new(allowedTenants.Length);
+                for (int i = 0; i < allowedTenants.Length; i++)
+                {
+                    string pName = $"@at{i}";
+                    tenantParams.Add(pName);
+                    cmd.Parameters.AddWithValue(pName, allowedTenants[i]);
+                }
+
+                where.Add($"tenant_id IN ({string.Join(", ", tenantParams)})");
+            }
+
+            if (query.TenantId.HasValue)
+            {
+                where.Add("tenant_id = @tenant_id");
+                cmd.Parameters.AddWithValue("@tenant_id", query.TenantId.Value.Value);
+            }
+
+            if (query.SpiderId.HasValue)
+            {
+                where.Add("spider_id = @spider_id");
+                cmd.Parameters.AddWithValue("@spider_id", query.SpiderId.Value.Value);
+            }
+
+            if (query.Enabled.HasValue)
+            {
+                where.Add("enabled = @enabled");
+                cmd.Parameters.AddWithValue("@enabled", query.Enabled.Value ? 1 : 0);
+            }
+
+            if (cursorPlanId is not null)
+            {
+                where.Add("plan_id > @cursor");
+                cmd.Parameters.AddWithValue("@cursor", cursorPlanId);
+            }
+
+            string whereSql = where.Count > 0 ? $"WHERE {string.Join(" AND ", where)}" : string.Empty;
+            cmd.CommandText = $"""
+                SELECT plan_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
+                       cron_expression, interval_ms, one_shot_at_unix_ms, timezone_id, enabled,
+                       misfire_policy, overlap_policy, max_catchup_count, excluded_dates_json,
+                       schedule_revision, idempotency_prefix, next_fire_at_unix_ms, last_fire_at_unix_ms, active_run_id, updated_at_utc,
+                       target_operation, input_json, source_id, authorization_scope, seal_input, root_max_attempts
+                FROM runtime_plan
+                {whereSql}
+                ORDER BY plan_id ASC
+                LIMIT @limit_plus_one;
+                """;
+            cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+            await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                plans.Add(ReadPlanState(reader));
+            }
+        }
+
+        bool hasMore = plans.Count > clampedLimit;
+        if (hasMore)
+        {
+            plans.RemoveAt(plans.Count - 1);
+        }
+
+        Dictionary<string, (string Status, string? Reason, RunId? RunId, DateTimeOffset FiredAt)> latestByPlan = new(StringComparer.Ordinal);
+        if (plans.Count > 0)
+        {
+            await using SqliteCommand occCmd = conn.CreateCommand();
+            List<string> inParams = new(plans.Count);
+            for (int i = 0; i < plans.Count; i++)
+            {
+                string pName = $"@pid{i}";
+                inParams.Add(pName);
+                occCmd.Parameters.AddWithValue(pName, plans[i].Plan.PlanId);
+            }
+
+            occCmd.CommandText = $"""
+                SELECT plan_id, status, reason, run_id, fired_at_utc
+                FROM (
+                    SELECT plan_id, status, reason, run_id, fired_at_utc,
+                           ROW_NUMBER() OVER (PARTITION BY plan_id ORDER BY scheduled_fire_unix_ms DESC) AS rn
+                    FROM runtime_plan_occurrence
+                    WHERE plan_id IN ({string.Join(", ", inParams)})
+                )
+                WHERE rn = 1;
+                """;
+
+            await using SqliteDataReader occReader = await occCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await occReader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                latestByPlan[occReader.GetString(0)] = (
+                    occReader.GetString(1),
+                    occReader.IsDBNull(2) ? null : occReader.GetString(2),
+                    occReader.IsDBNull(3) ? null : new RunId(occReader.GetInt64(3)),
+                    DateTimeOffset.Parse(occReader.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime());
+            }
+        }
+
+        List<PlanCatalogEntry> entries = new(plans.Count);
+        foreach (TriggerPlanStateRecord p in plans)
+        {
+            bool hasOcc = latestByPlan.TryGetValue(p.Plan.PlanId, out var occ);
+            entries.Add(new PlanCatalogEntry(
+                p.Plan,
+                p.NextFireAtUtc,
+                p.LastFireAtUtc,
+                p.ActiveRunId,
+                p.UpdatedAtUtc,
+                hasOcc ? occ.Status : null,
+                hasOcc ? occ.Reason : null,
+                hasOcc ? occ.RunId : null,
+                hasOcc ? occ.FiredAt : null));
+        }
+
+        string? nextCursor = hasMore && entries.Count > 0
+            ? EncodePlanCursor(entries[^1].Plan.PlanId, scopeHash)
+            : null;
+        return new PagedQueryResult<PlanCatalogEntry>(entries, nextCursor, hasMore);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PagedQueryResult<PlanExecutionRecord>> QueryPlanExecutionsPagedAsync(
+        string planId,
+        DateTimeOffset? fromUtc = null,
+        DateTimeOffset? toUtc = null,
+        string? cursor = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        string trimmedPlanId = planId.Trim();
+        int clampedLimit = Math.Clamp(limit, 1, 200);
+        DateTimeOffset? from = fromUtc?.ToUniversalTime();
+        DateTimeOffset? to = toUtc?.ToUniversalTime();
+        string scopeHash = ComputeExecutionsScopeHash(trimmedPlanId, from, to);
+        long? cursorMs = DecodeExecutionCursor(cursor, scopeHash);
+
+        await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT plan_id, scheduled_fire_unix_ms, fired_at_utc, status, reason, run_id, replaced_run_id, fire_id
+            FROM runtime_plan_occurrence
+            WHERE plan_id = @plan_id
+              AND (@from_ms IS NULL OR scheduled_fire_unix_ms >= @from_ms)
+              AND (@to_ms IS NULL OR scheduled_fire_unix_ms < @to_ms)
+              AND (@cursor_ms IS NULL OR scheduled_fire_unix_ms < @cursor_ms)
+            ORDER BY scheduled_fire_unix_ms DESC
+            LIMIT @limit_plus_one;
+            """;
+        cmd.Parameters.AddWithValue("@plan_id", trimmedPlanId);
+        cmd.Parameters.AddWithValue("@from_ms", from.HasValue ? from.Value.ToUnixTimeMilliseconds() : DBNull.Value);
+        cmd.Parameters.AddWithValue("@to_ms", to.HasValue ? to.Value.ToUnixTimeMilliseconds() : DBNull.Value);
+        cmd.Parameters.AddWithValue("@cursor_ms", cursorMs.HasValue ? cursorMs.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("@limit_plus_one", clampedLimit + 1);
+
+        List<PlanExecutionRecord> rows = [];
+        await using (SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string rowPlanId = reader.GetString(0);
+                DateTimeOffset scheduled = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(1)).ToUniversalTime();
+                DateTimeOffset fired = DateTimeOffset.Parse(reader.GetString(2), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+                string rowStatus = reader.GetString(3);
+                string? rowReason = reader.IsDBNull(4) ? null : reader.GetString(4);
+                RunId? runId = reader.IsDBNull(5) ? null : new RunId(reader.GetInt64(5));
+                RunId? replacedId = reader.IsDBNull(6) ? null : new RunId(reader.GetInt64(6));
+                string rowFireId = reader.IsDBNull(7) ? TriggerPlanFireId.Format(rowPlanId, scheduled) : reader.GetString(7);
+
+                rows.Add(new PlanExecutionRecord(
+                    rowPlanId,
+                    rowFireId,
+                    scheduled,
+                    fired,
+                    rowStatus,
+                    rowReason,
+                    runId,
+                    replacedId));
+            }
+        }
+
+        bool hasMore = rows.Count > clampedLimit;
+        if (hasMore)
+        {
+            rows.RemoveAt(rows.Count - 1);
+        }
+
+        string? nextCursor = hasMore && rows.Count > 0
+            ? EncodeExecutionCursor(rows[^1].ScheduledAtUtc.ToUnixTimeMilliseconds(), scopeHash)
+            : null;
+        return new PagedQueryResult<PlanExecutionRecord>(rows, nextCursor, hasMore);
+    }
+
+    private static (bool Wildcard, string[] AllowedTenants) ResolveTenantScope(IReadOnlyList<string>? allowed, TenantId? requested)
+    {
+        if (allowed is null || allowed.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal)))
+        {
+            return (true, []);
+        }
+
+        string[] normalized = allowed
+            .Where(static t => !string.IsNullOrWhiteSpace(t))
+            .Select(static t => t.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        if (requested.HasValue && !normalized.Contains(requested.Value.Value, StringComparer.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"Caller is not authorized for tenant '{requested.Value.Value}'.");
+        }
+
+        return (false, normalized);
+    }
+
+    private static string ComputePlansScopeHash(bool wildcard, string[] allowedTenants, PlansCatalogQuery query)
+    {
+        string raw = string.Join(
+            '|',
+            wildcard ? "*" : string.Join(',', allowedTenants),
+            query.TenantId?.Value ?? string.Empty,
+            query.SpiderId?.Value ?? string.Empty,
+            query.Enabled?.ToString() ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string ComputeExecutionsScopeHash(string planId, DateTimeOffset? fromUtc, DateTimeOffset? toUtc)
+    {
+        string raw = string.Join(
+            '|',
+            planId,
+            fromUtc?.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+            toUtc?.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) ?? string.Empty);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+    }
+
+    private static string EncodePlanCursor(string planId, string scopeHash)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new PlanCursorPayload(planId, scopeHash));
+        return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private static string? DecodePlanCursor(string? cursor, string expectedScopeHash)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+        {
+            return null;
+        }
+
+        try
+        {
+            string b64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
+            int pad = b64.Length % 4;
+            if (pad > 0)
+            {
+                b64 += new string('=', 4 - pad);
+            }
+
+            PlanCursorPayload? payload = JsonSerializer.Deserialize<PlanCursorPayload>(Convert.FromBase64String(b64));
+            if (payload is null || !string.Equals(payload.H, expectedScopeHash, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Cursor does not match the current query scope and filters.", nameof(cursor));
+            }
+
+            return payload.P;
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("Cursor format is invalid.", nameof(cursor), ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("Cursor payload is invalid.", nameof(cursor), ex);
+        }
+    }
+
+    private static string EncodeExecutionCursor(long ms, string scopeHash)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new ExecutionCursorPayload(ms, scopeHash));
+        return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private static long? DecodeExecutionCursor(string? cursor, string expectedScopeHash)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+        {
+            return null;
+        }
+
+        try
+        {
+            string b64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
+            int pad = b64.Length % 4;
+            if (pad > 0)
+            {
+                b64 += new string('=', 4 - pad);
+            }
+
+            ExecutionCursorPayload? payload = JsonSerializer.Deserialize<ExecutionCursorPayload>(Convert.FromBase64String(b64));
+            if (payload is null || !string.Equals(payload.H, expectedScopeHash, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Cursor does not match the current plan execution query scope.", nameof(cursor));
+            }
+
+            return payload.T;
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("Cursor format is invalid.", nameof(cursor), ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("Cursor payload is invalid.", nameof(cursor), ex);
+        }
+    }
+
+    private sealed record PlanCursorPayload(string P, string H);
+
+    private sealed record ExecutionCursorPayload(long T, string H);
 
     /// <inheritdoc />
     public ValueTask DisposeAsync()

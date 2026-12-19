@@ -322,8 +322,9 @@ internal static class DynamicPluginBuildHelper
         string prefix = "maguire_test_wp09",
         CancellationToken ct = default)
     {
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
+        string adminConnRaw = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
             ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = new NpgsqlConnectionStringBuilder(adminConnRaw) { Pooling = false }.ConnectionString;
         string dbName = $"{prefix}_{Guid.NewGuid():N}"[..28];
 
         await using (NpgsqlConnection admin = new(adminConn))
@@ -333,14 +334,19 @@ internal static class DynamicPluginBuildHelper
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        string dbConn = new NpgsqlConnectionStringBuilder(adminConn) { Database = dbName }.ConnectionString;
+        string dbConn = new NpgsqlConnectionStringBuilder(adminConnRaw)
+        {
+            Database = dbName,
+            MaxPoolSize = 8,
+            ConnectionIdleLifetime = 5,
+        }.ConnectionString;
         return (adminConn, dbName, dbConn);
     }
 
     public static async ValueTask DropEphemeralPgDatabaseAsync(string adminConn, string dbName)
     {
-        NpgsqlConnection.ClearAllPools();
-        await using NpgsqlConnection admin = new(adminConn);
+        string nonPooledAdmin = new NpgsqlConnectionStringBuilder(adminConn) { Pooling = false }.ConnectionString;
+        await using NpgsqlConnection admin = new(nonPooledAdmin);
         await admin.OpenAsync().ConfigureAwait(false);
         await using NpgsqlCommand cmd = new($"""DROP DATABASE IF EXISTS "{dbName}" WITH (FORCE);""", admin);
         await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
