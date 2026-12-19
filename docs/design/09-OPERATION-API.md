@@ -40,3 +40,10 @@ D09：独立 Python/Java/HTTP 客户端不安装 Platform，通过 API 查询能
 
 
 审查补充：跨租户物理请求合并不纳入默认实现，只有未来所有者明确批准并证明数据授权、表示、时效、幂等与独立交付完全等价才可 ADR；作用域内精确去重仍必做。
+
+## 3. 凭据管理、严格信封与导出语义（设计补充）
+
+- **租户密钥托管与保留回调引用**：提供 `PUT /v1/secrets/{secretRef}` 将长期凭据写入加密 Vault（`runtime.tenant_secret`），业务接口仅接受 `secretRef` 并校验与数据源绑定一致；平台 Webhook 的保留引用（如 `platform-webhook-signing`、`platform-webhook*`、`platform:*`）与缺省签名密钥均须先通过可信回调 Origin 精确校验（协议 + IDN 主机 + 端口 + 规范化路径相等，无 Query/Fragment/UserInfo），未配置可信 Origin 时 fail-closed。
+- **动态策略规范键**：`GET/PATCH /v1/resource-policies/{scope}/{id}` 严格执行 `08-CONCURRENCY-OPTIONS.md` §4.4 规范键语法与租户/管理员权限校验，拒绝无法匹配的别名。
+- **严格 JSON 请求信封与错误契约**：写接口在 DTO 绑定前递归校验原始 JSON（拒绝顶层及任意嵌套对象中的大小写重复键，返回 `400`）；超出请求体上限统一返回 `413 Payload Too Large` RFC 7807 `ProblemDetails`（零副作用）；零字节必填请求体应统一明确错误语义并与允许空体的控制端点区分。
+- **结果导出契约**：CSV 导出须对公式前缀字符执行防注入转义；基于 keyset 游标的流式导出需向调用方明确不承诺导出期间的全表事务快照一致性。

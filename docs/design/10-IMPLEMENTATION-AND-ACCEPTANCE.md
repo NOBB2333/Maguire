@@ -44,3 +44,10 @@ A–E 可先以现有 30 工程中的最小真实纵向切片验证，SQLite/PG 
 ## 4. 证据模板
 
 每项记录 ID、版本/commit、环境、前置条件、输入 fixture hash、实际命令、期望/实际输出、指标、原始证据路径、PASS/FAIL/NOT_RUN/BLOCKED、原因与下一步；不能运行须标明。依赖、公开接口、持久化格式、项目数量与门禁变更须 ADR。测试不得使用未授权真实网站；不记录真实秘密。此包是规范，不包含已实现代码或已执行测试。
+
+## 5. 可复现交付、CI Runner 与异步测试硬约束（设计补充）
+
+- **干净检出与确定性双仓打包**：CI 首步须在干净检出下校验跟踪 `.csproj` 数与 Solution 一致（防止 `.gitignore` 如 `*.sqlite` 误忽略源码工程），启用 `--locked-mode` 还原；双仓解耦交付的 `.nupkg`（`Maguire.Abstractions` / `Maguire.Sdk`）须通过跨目录（含无 `.git` 目录）逐字节 `cmp -s` 确定性打包与隔离 `NUGET_PACKAGES` 冷 `maguire.*` 缓存还原验证。
+- **`.NET 11 Microsoft.Testing.Platform` 门禁契约**：启用 MTP runner 后，CI 禁止使用旧 VSTest `--filter`（会误报 0 用例空跑假绿），须显式传入 `--minimum-expected-tests <N>` 及 MTP 过滤器（如 `-- --filter-not-class ...`），杜绝静默跳过测试。
+- **异步轮询 fail-closed 断言**：集成/故障测试中所有等待任务排干、暂停屏障或状态收敛的 `while` 轮询必须设定有界超时，并在退出循环后显式断言目标终态已达成（打印完整进度与在途计数），严禁超时静默跳出后继续拍摄基线快照或推进后续步骤。
+- **对抗回归基线**：上述 `01`–`09` 与总体规范补充的核心不变量（并发首写租户谓词、Outbox `claim_epoch` 迟到回执拒写、`MaxConcurrency = 1` 分片/浏览器许可移交、锁等待后租约过期重验、`PackedSpecPage` 旧金样本兼容、`LocalObjectStore` 原子发布故障、缺 `EventId` 毒消息直进 DLQ、Webhook 缺价/非 ISO/微秒 UTC 精度）须作为常驻回归用例纳入 CI/验证脚本。

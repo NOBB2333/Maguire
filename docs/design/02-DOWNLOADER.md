@@ -49,6 +49,14 @@ public interface ITransport
 
 插件可注册 ITransport（如厂商 SDK），执行前必须声明授权 source、资源消耗及内部子请求预算；支持取消、deadline、响应所有权和错误分类；不得绕过准入。受信插件为开发契约，ALC 非沙箱；不可信插件独立进程/网络限制。自定义实现无法报告内部请求或限制并发时不准进入生产共享资源池。标准实现不因某网站有特殊签名而新增 Transport。
 
+### 复合多请求传输的单主许可移交契约（设计补充）
+
+分段下载器（Range 分片）与浏览器（主文档 + 子资源 + 30x）在单次 `ITransport.SendAsync` 内会发起多个物理 HTTP 请求。为避免 `MaxConcurrency = 1` 时与外层 `RequestExecutor` 的主许可发生自死锁或双重计数：
+- `TransportContext` 必须携带真实归属上下文（`TenantId`、`SolutionId`、`SpiderId`、`RunId`）及单次**所有权移交**回调（`TryTakePreAcquiredPrimaryPermit`），不得以非拥有型标记代替所有权移交，也不得硬编码默认租户归属。
+- 首条物理请求接管主许可并在响应体结束/释放时立即归还；后续每个分片、子资源与重定向请求均须按顺序独立向 `IResourceGovernor` 重新准入与归还。
+- 阶段许可（`Browser` / `Storage` / `File`）与 HTTP 并发许可使用相互独立的计量空间，禁止互相挤占或死锁（见 `08-CONCURRENCY-OPTIONS.md` §4.2）。
+- 浏览器、分段下载器与 Webhook 等出站传输均须在连接建立阶段钉扎已校验 IP（防 DNS 重绑定 TOCTOU），拒绝空 DNS、IPv6 ULA（`fc00::/7`）与未授权重定向跳。
+
 ## 7. 验收 D02/D04
 
 模拟源校验三个请求独立 headers/method/body/签名、签名过期与重试；POST 大文件 checksum、无 Range 回退、取消/断开/超时释放许可、连接复用与 Cookie 隔离；恶意改变 source 拒绝；所有请求计量与模拟源计数一致；比较原生 HttpClient 与固定执行器 P10，禁止为跑分移除真实限制。

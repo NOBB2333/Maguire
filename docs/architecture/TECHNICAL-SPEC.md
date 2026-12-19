@@ -468,6 +468,8 @@ L3 块任务不支持无索引的任意全局优先级：块记录 source、prio
 
 每页 64KiB–1MiB，段 64–256MiB 初始配置；页 header 记录 magic、format version、codec、record count、长度、checksum，footer 为页偏移与段 digest。变长字段 offset 32bit 仅在页范围保证不溢出时使用；段内 ordinal 是稳定身份，不随 compaction 改变；可变状态/override/tombstone 在 L2。展开前读取校验页，再锁 manifest/cursor/generation，`UNIQUE(block_id,ordinal)` + canonical key 精确插入，cursor/计数/重复状态同事务。单任务取消/改优先级先登记覆盖项，展开时检查；需要任意实时随机修改的任务选择 ExplicitTask。取消 Run 不同步更新全部行。冷段回收必须考虑读者、任务引用、审计与去重保留期。禁止未复制本地 spool 作为集群已确认任务的唯一副本。
 
+> **格式演进与兼容硬规则（设计补充）**：不仅段级 Header，凡页内/子编码布局（如 `PackedSpecPage`）发生字节变更，必须显式递增版本或引入不可歧义的魔数标记（如负值魔数区分 V1/V2），保留存量合法不可变段金样本的读取回归；不能可靠识别的历史格式须 fail-closed 停止升级并输出诊断，严禁试错解码。
+
 ### 7.5 L1 队列、执行状态、长任务的所有权
 
 - ReadyQueue 只负责等待；出队即归还槽位或引用。没有 Slab 整批完成屏障；普通 HTTP、CPU、Asset、Browser 各有执行窗口，长文件只占自身状态/实际缓冲/额度。
@@ -609,9 +611,17 @@ C#15 Union 是类型建模，不是天然零装箱；先核对 SDK 实际语法�
 
 URL 索引（按授权/表示 scope）与内容索引分离。HTTP 条件请求可以省网络；SHA-256 内容匹配只能省重复存储/计算，不能自动省掉首次下载。对象键按租户权限域 + digest，物理共享须受授权与保留策略控制。临时文件/对象→完整校验→提交不可变对象→PG asset ref+任务状态→Outbox。删除用引用/保留策略与 mark-sweep，处理孤儿文件及竞态。文件路径必须经过安全解析，不接受未受约束的外部任意绝对路径。
 
+> **本地双文件原子发布契约（设计补充）**：本地对象存储若采用“数据文件 + sidecar 元数据”，严禁在覆盖写时先改最终数据路径再动元数据；必须写入唯一版本化不可变 `.blob` 文件并通过单次原子元数据指针替换（`File.Move(..., overwrite: true)`）发布，容量预留须覆盖流式写入至发布/清理的全生命周期，且仅在指针提交成功后清理旧版本对象。
+
 ### 11.3 PG、Redis/Garnet、MQ 的明确职责
 
 PG 是权威状态机，L3 是 manifest 管理的权威不可变 payload；Redis/Garnet 缓存、限额、唤醒、可重建索引；RabbitMQ/Kafka 传输事件、可选任务唤醒；禁止在三处平行维护任务成功真相。外部消息优先小 metadata + 对象引用，不转发整块响应体。所有 Event 持久化 Outbox 与状态同事务；Publisher Confirm 后标发送，ACK 丢失可能重发，消费者 Inbox 唯一 EventId 与业务事务同提交。RabbitMQ 持久/复制队列、发布确认、路由失败处理、手工消费确认、prefetch 与 DLQ；Kafka 保留和 offset 重放、按业务键分区，依然需要外部幂等。数据库断开时不把 Redis 临时状态冒充成功。Redis 配额恢复采取保守模式。Webhook 提供签名、超时、重试、投递审计、速率限制、死信；避免目标地址 SSRF。
+
+> **Outbox 扇出、租约围栏、权威归属与 MQ 毒消息语义（设计补充）**：
+> - **多订阅独立扇出**：每条 Outbox 事件须按订阅维度独立持久化投递状态（如 `events.outbox_target(event_id, subscription_id)`），单订阅失败不得阻塞或覆盖其他订阅状态。
+> - **投递租约代次围栏（`claim_epoch`）**：每次领取须原子递增 `claim_epoch` 并分配 lease 到期时刻；全部状态写回（成功/重试/失败/DLQ/汇总）必须在事务内核验 `claim_epoch` 与 `InFlight` 状态，迟到的旧投递者严禁将已 `Succeeded` 目标或事件回退。
+> - **权威租户路由与订阅首写原子性**：存在关联 Run 时，Outbox `tenant_id` 唯一权威源为 `runtime.run.tenant_id`（显式入参冲突即拒绝），**严禁从不可信 JSON 载荷推导路由租户**；订阅注册采用单语句原子 `INSERT ... ON CONFLICT (subscription_id) DO UPDATE ... WHERE tenant_id = EXCLUDED.tenant_id`。
+> - **MQ 缺失/非法 EventId 毒消息原则**：消费端遇到缺失或非正整数业务 `EventId`（Kafka `x-maguire-event-id` / RabbitMQ `MessageId`）时，**严禁合成兜底 ID（如 `EventId(1)` 或 `DeliveryTag + 1`）**，必须绕过 `IInboxStore` 直接转入 DLQ（仅在 DLQ 持久化确认后提交 offset 或 `BasicNack(requeue: false)`）。
 
 PG 持久策略：fsync=on、核心事务 synchronous_commit=on（或按明确同步复制级别）；批量结果以条数/字节/最长时间触发，例 200–1000 行或 100ms；ACK 以 commit 为准。Npgsql COPY staging + merge，批量 state update；HOT update、fillfactor、autovacuum、索引数量、WAL 写放大和 checkpoint 需要实测，禁止单条先 SELECT 再 INSERT。任务尝试历史、日志和进度聚合分表；低频对账修正计数。SQLite 用 WAL + 单写者，断电保障按同步配置；不能暴露与 PG 不同却不说明的承诺。
 
@@ -675,6 +685,11 @@ RETURNING owner_epoch;
 ```
 
 续租必须检查 owner、epoch 和有效期。PG 时钟用于租约，Worker monotonic clock 用于本地超时。任务领取必须在同一权威事务检查分区代次、Run 状态、任务可领取条件，不能只依赖内存 owner 缓存。热路径可用短分区批量许可代替每条远程查询，但提交检查仍不可跳过。对已领取任务采用明确策略：正常迁移允许原 task lease drain；强制迁移使旧代次的未提交任务失效并重新领取；结果提交检查任务及约定的分区/Run fence，不混用代次。所有权失去后停止发新许可。
+
+> **权威围栏四元不变量、ABA 防护与锁后时钟重验（设计补充）**：
+> - 所有普通存储端口与围栏存储端口在领取、续租、释放与批量提交时须统一校验完整权威身份：**`worker.state == Active && worker.incarnation == req.Incarnation && partition.owner_incarnation == req.Incarnation && task.lease_partition_epoch == partition.owner_epoch`**；`runtime.task` 持久化 `lease_partition_epoch` 以封堵分区 `A → B → A` 回切 ABA 漏洞。
+> - **取锁后二次时钟重验**：在获取全部 `FOR SHARE`/`FOR UPDATE` 行锁**之后**，必须再次读取数据库权威 `clock_timestamp()` 并重验任务与分区 `lease_until > nowAfterLocks`，杜绝等锁跨租期后凭过期预检继续写入。
+> - **再平衡切主唯一原子步与恢复表**：严格区分切主前（`Draining` / `Checkpointed` / `Expired`，禁止提前传切主参数）与切主后（唯一发生于 `OwnerTransferred` / `Fenced`）；禁止未注册目标接管（不得写入 `owner_incarnation = 0`），旧代次进程重启或换代须中止或精确回滚/收敛陈旧交接记录。
 
 #### 12.3.3 Filter → Score → Reserve → Bind
 
@@ -800,9 +815,17 @@ API 的真正价值：不使用 Platform 也能用第三方语言通过 HTTP/gRP
 
 Redis、RabbitMQ、Kafka、S3 适配均属于交付能力；不得因嵌入式不启动它们而不实现。在集群部署采用它们适用的职责；Kafka 与 RabbitMQ 不是两套同样的任务状态，Flink 仅下游可接入。GPU 不需要（AI/OCR 业务插件可独立配置）；百万任务≠百万连接，HTTP/2 连接复用，单节点连接受 FD、内核 buffer、端口/NAT、目标配额和内存约束。测试目标为有效结果，不人为保持无意义长连接。Linux 生产优先，x64 与 arm64 验证；Compose 使用固定 image digest/tag、持久卷、健康检查、秘密配置；Kubernetes 角色独立 Deployment、资源 requests/limits、anti-affinity、PDB、排空 preStop，PG/对象存储依其 HA 方案部署，不用无状态 Deployment 假装持久 HA。无硬件时按可用环境执行子集并标注 NOT_RUN，不能伪造极限容量测试。
 
+> **宿主配置优先级与远程 Worker 数据面口径（设计补充）**：`Maguire.Host` 统一绑定 `appsettings.json` `"Maguire"` 节（支持 `${ENV_VAR}` 占位符）并覆盖全部可选适配器开关（`ObjectStorage:S3`、`Redis`、`Messaging:RabbitMq`、`Messaging:Kafka`、`CoordinatorGrpcUrl`、`Observability`），优先级严格为：**显式 CLI 参数 > `MAGUIRE_*` 环境变量 > `appsettings.json` > 默认值**。集群 Worker 除直连 DB 分片模式外，须通过 gRPC 数据面（`PullTasks`、`RenewLeases`、`ReleaseTask`、`CommitBatch`）支持无直连数据库的远程 Worker 部署。
+
 ### 13.5 Platform 业务功能与验收
 
 平台只在独立仓库实现：业务用户、角色、数据源及授权配置、Spider artifact/版本配置、Run/计划管理、实时进度、Worker/分区/存储观测、任务失败与重放、业务结果查询/导出、事件订阅与告警规则、操作日志；至少一个模拟电商 Solution 与多层动态请求案例。平台无需知道 L1/L3 编码和内部租约；同一数据库不同 Schema 可减少基础设施成本，但跨组件调用用公共 API。前端 UI 非 Framework 的完成前提，Framework Host+SDK+CLI 应先独立通过验收。平台不得借界面功能倒逼内核存储形态或引入第二套任务执行器。所有权限、分页、导出、状态变化、并发命令及审计测试通过；平台断开不影响采集 Runtime。
+
+> **Platform 应用侧数据一致性、迁移与安全契约（设计补充）**：
+> - **Webhook 接收端契约**：写 Inbox 前必须按事件版本严格校验必填字段（区分合法 `0` 与缺字段，禁止缺失回退 `0`）、强制 RFC 3339 带时区时间；快照更新须基于事件时间戳单调乱序归并（旧观测不得覆盖新价格或产生伪告警）；缺省或保留 `SecretRef` 仅限精确匹配平台配置的可信回调 Origin。
+> - **Schema 共存迁移与 UTC 微秒精度**：PostgreSQL 由 `public.*` 迁入独立 Schema（如 `platform.*`/`ecommerce.*`）时，须先取 `pg_advisory_xact_lock` 并按确定性顺序对全部受影响表加 `ACCESS EXCLUSIVE` 锁；校验主键、完整 CLR↔PG 列类型映射、可空性及 **`datetime_precision >= 6`**（`TIMESTAMPTZ` 无损转规范 UTC `timestamp(6) without time zone`），杜绝精度舍入或会话时区（如 `Asia/Shanghai`）偏移吞没新事件，并以双向 `EXCEPT` 零差异核对后再清理旧表。
+> - **并发首写与部署预留**：多租户共享主键表（告警规则、数据源、制品）首写竞争须由数据库唯一约束 + 带租户谓词的原子 `ON CONFLICT ... WHERE tenantid = EXCLUDED.tenantid` 保护；部署插件包须先在 Platform 本地冻结不可变 `.spider` 快照验证哈希并原子占位，再调用高权限 Host 安装接口（双端包限额与噪声过滤口径须对齐，见 `05-SPIDER-PACKAGE.md`）。
+> - **严格信封与导出**：DTO 绑定前拒绝顶层及任意嵌套的大小写重复 JSON 键，超限统一 `413` `ProblemDetails`，CSV 导出转义公式注入前缀并明确 keyset 游标不承诺全表快照一致性（详见 `09-OPERATION-API.md`）。
 
 ## 14. DotnetSpider 源码对照及竞争目标
 

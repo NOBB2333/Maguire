@@ -56,6 +56,11 @@ public sealed class CatalogSpider : Spider
 
 普通不签名请求直接 SendAsync(RequestSpec)；短时签名使用目标已声明的单次构造回调，实际许可后执行，禁止持久化。若框架允许默认重试，必须每次重建签名；不可重放的请求由 Operation 处理或终止，不盲重试。代码中不写假造签名算法；测试使用授权模拟源。返回值与 EmitResult 对同一结果不能重复提交；默认 Operation 返回值进入结果分支，显式 Emit 适合多结果。
 
+### 长期凭据与重试策略多源交集（设计补充）
+
+- **长期密钥引用（`SecretRef`）**：外部平台或数据源配置的长期凭据（如 `signingSecret`、API Token）不得解密后注入持久化 `TaskSpec` 或 `Plan` 输入 JSON；持久层仅保存 `secretRef`（与绑定 `AuthorizedDataSource.SecretRef` 一致），执行期由 `SpiderContext` 通过 `ITenantSecretVault` 按租户动态解析（见 `03-EXECUTION-AND-STATE.md` 与 `09-OPERATION-API.md`）。
+- **重试约束保守交集**：编译期 `[SpiderOperation(IsOpenApi, IsRetryable)]` 元数据为权威下界。`Plan` 触发、任务预算、物理请求可重放性与失租恢复（`LeaseLost`）之间发生冲突时一律取**最保守交集**：`IsRetryable = false` 或 `MaxAttempts = 1` 的操作不得因旧计划快照、网络异常或失租自动重领而二次执行，须终态化并转人工核验。
+
 ## 4. 生命周期与依赖
 
 包加载时构造不可变注册表；按 Run/Task scope 建立业务对象与依赖，默认无跨租户可变字段。不得把包的 Type、delegate、DTO、异常实例长期缓存于宿主默认上下文；跨边界只保留共享契约或序列化数据。Spider 不持有运行时线程池、调度器或 HttpClient 所有权；后台任务必须由受控宿主注册和取消，禁止孤立线程。插件可注册特殊 ITransport/ResultSink，默认不重复实现。

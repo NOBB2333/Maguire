@@ -74,4 +74,12 @@ Concurrency=实际正在占用某类资源的数量；Rate=单位时间请求发
 
 配置管理用版本化 scope 策略，包含生效状态 Applied/Draining/Satisfied（命名可细化）、current in-flight、available、granted、pending、wait reason。降额 1000→500 时停止超出新额度的发放，撤销可确认未使用 credits，已在途自然结束；所有节点确认策略或旧授权安全失效后方可声明新约束生效。严格源授权硬降额若需立即停止则走显式取消及安全确认，不能假装瞬时全局下降。速率限制变更不得重置令牌桶而引入额外突发。DRR 按租户/Solution/Spider/Run/task class 成本调度，不让无资格的队首任务阻塞其他来源；适度优先级、aging、实时保留及批任务最低服务份额需测试。限额不是公平权重、也不是保证吞吐量。
 
+### 4.4 规范作用域键语法（Canonical Resource Scope Keys，设计补充）
+
+控制面（`GET/PATCH /v1/resource-policies/{scope}/{id}`）与数据面（`LocalResourceGovernor` / `ClusterResourceGovernor`）必须共享同一套严格键格式，拒绝无法匹配的别名（防止“校验通过、写入成功，但运行时不生效”）：
+- `Global` 唯一规范键为 `"global"`（禁止 `"default"` 等不可匹配别名）；
+- `Source` / `Worker` / `Tenant` 禁止携带 `tenant:` 前缀；
+- `Solution` / `Spider` / `Run` 支持共享裸键（需管理员权限）与租户限定键 `tenant:<tenantId>:<id>`；数据面准入须同时匹配对应裸键与租户限定键，Run 级裸键须经权威 `IRunStore` 验证租户归属，且 Run 终态淘汰时同步清理两类键；
+- `Stage` 许可（`Browser` / `Storage` / `File`）使用独立于 HTTP `_scopes` 的计量容器（按 `(stageKind, scopeKey)` 隔离），不得与 HTTP 并发槽互相挤占。
+
 D08 补充硬门槛：按图 A/B/C/D 模拟 4 Worker；验证每层 in-flight 与模拟源实测一致（含流式 body、POST、重试、Range、重定向、并发请求），超订时全局≤1000且各 scope 未超发；同商家两个 Run 不突破 Spider；跨商家共用源的额度不翻倍；重复 grant/归还、Coordinator 双发、Worker kill、网络分区、过期但仍在途、Redis/PG 切换及动态降额逐项故障注入。验证 CPU 等待释放、文件内存峰值、Observer 开关无配额差异。未能证明严格约束的适配器不得生产启用。P14 公平和吞吐挑战沿用总纲，不用一次正常路径测试宣布通过。

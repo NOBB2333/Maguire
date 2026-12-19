@@ -47,6 +47,11 @@ Task 是最小 durable/retry/fence 单元，不等于 HTTP request。命令式�
 
 Session 可由框架持久化引用或仅绑定 Worker；如果不可迁移，应记录亲和及重建策略，不伪装能恢复。不同请求 header 完全独立；不盲继承上游 Cookie/Header。不同系统不是首版业务专项，不为其设计额外引擎，但基本 URI/授权机制可处理合法多来源。临时凭据过期，重新执行必要业务前置步骤，不盲用旧值。源站签名不保存在日志/可观测明文中。
 
+### 长期凭据与编译期元数据权威约束（设计补充）
+
+- **长期凭据托管（`ITenantSecretVault`）**：`TaskSpec` / `Plan` 持久化载荷禁止携带解密后的明文业务密钥；仅存 `secretRef`（并与绑定数据源精确一致），执行期经加密 Vault 动态解析。
+- **操作元数据 fail-closed 校验**：`runtime.plugin_version` 须持久化编译期 `[SpiderOperation(IsOpenApi, IsRetryable)]` 完整严格 Schema（显式布尔字段、无空 `spiderId`、无重复键/歧义限定）。未固定版本的定时 `Plan` 在触发事务内必须锁住实际选中版本并重算重试预算：元数据残缺或损坏一律拒绝触发（fail-closed），`!IsRetryable` 强制落为 `max_attempts = 1` / `RetryPolicy.None`，`LeaseLost` 不绕过禁止重试约束。
+
 ## 3. 提交和背压
 
 Task claim 不持有数据库事务跨网络。结果、child tasks、checkpoint、outbox、终态按既定原子边界提交；大 fan-out 可分批 durable emit + seal；外部 sink 通过可靠 outbox/idempotency，不能宣称任意第三方 exactly-once。文件先可靠落盘/发布并校验再提交引用；阶段独立资源预算；下游拥塞向前传递。直接结果入库：通过 Pipeline/ResultSink；不让业务逻辑直接改 runtime 权威状态。若业务确需跨库写入，走幂等交付契约。

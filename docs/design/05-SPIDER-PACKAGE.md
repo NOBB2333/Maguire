@@ -58,6 +58,11 @@ product-1.1.0.spider (ZIP)
 
 文件 watcher 只作为发现通知，需完整扫描与幂等 reconciliation；自动装载至验证/待启用状态，开发态可自动启用；正式是否自动激活由明确策略控制，失败保留上一版本。禁止扫描任意 DLL 并执行入口。路径安全、ZIP 解包上限、hash、可信来源、SDK 兼容性是基本门禁；高级签名体系/供应链平台不在本轮扩张范围。
 
+### 跨平台噪声过滤、双仓限额对齐与部署预留契约（设计补充）
+
+- **跨平台噪声与半成品标记**：包哈希计算与解包校验需明确忽略规则（如 `.DS_Store`、`Thumbs.db`、`.verified`）与半成品拒收标记（如 `.writing`、`.incomplete`、`.tmp`）。该列表及包体积/条目数上限应作为单一可配置契约暴露（避免在 Framework 与 Platform 两端各写死一套常量），哈希计算与解包过滤口径必须完全一致；若两端独立校验，体积/条目上限须保持一致（防止上游放行而 `Maguire.Host` 拒收）。
+- **部署前不可变冻结与原子归属预留**：外部控制端（如 `Maguire.Platform`）调用高权限 `Install` 网关之前，必须先在本地拷贝/封存为不可变 `.spider` 快照（防 TOCTOU 替换），完成清单解析与 SHA-256 校验，并在自身数据库以原子锁完成 `(tenant, packageId, version)` 归属占位；预检或归属校验失败时严禁调用安装网关，安装失败则回滚占位。
+
 ## 4. AOT
 
 动态托管插件默认 JIT/PGO；NativeAOT 不能承诺任意动态托管程序集加载。预留运行类型与执行器边界，固定代码 AOT 或独立 native process 仅专项验证，不造 native ABI。参考 [官方插件教程](https://learn.microsoft.com/dotnet/core/tutorials/creating-app-with-plugin-support)；具体 net11 包和 SDK 版本须 WP00 锁定。

@@ -13,6 +13,7 @@ Maguire（马奎尔）基于历史迭代文档包逐项修订，完整继承底�
 | 图示 | 文档内简图 | 完整架构、层级配额、阶段资源三张 SVG/PNG 与可编辑 DOT 源码 |
 | 验收 | D01–D10 | D04 改为无业务 Middleware；D08 强化资源授权故障验证；新增 D11 观测与日志门禁 |
 | 工程 | 30+6 | 不变；Observer 在 Runtime/Observability，provider 装配在 Hosting，Resource Engine 在 Scheduling，禁止新增重复工程 |
+| 规范盲区回补（2026-12-19） | 原初版设计未细化跨组件边界与双仓运维契约 | 依据 Codex R1–R9 与 `ADR-0008`–`ADR-0015` 提炼 10 项架构级遗漏回补至 `TECHNICAL-SPEC.md` 及 `docs/design/01,02,03,05,08,09,10`（排除纯实现失误）：单主许可移交与 Stage 分桶、Outbox 多订阅+`claim_epoch`+权威租户源、`SecretRef` Vault 托管与可信回调 Origin、重试多源保守交集、四元围栏+ABA+锁后时钟重验、规范资源作用域键语法、页级格式版本头与不可变对象原子指针发布、Platform Webhook/Migration/UTC 微秒精度/严格 JSON/部署预留契约、插件噪声与双端限额对齐、确定性双仓打包/MTP 过滤/fail-closed 轮询/MQ 缺 ID 直进 DLQ/Host 配置优先级与 gRPC 数据面口径 |
 
 ## 继续保留的决定
 
