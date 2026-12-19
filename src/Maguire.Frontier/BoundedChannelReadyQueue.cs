@@ -157,17 +157,27 @@ public sealed class BoundedChannelReadyQueue : IReadyQueue
 
         if (estimatedBytes > 0)
         {
-            long nextBytes = Interlocked.Add(ref _activeInFlightBytes, -estimatedBytes);
-            if (nextBytes < 0)
-            {
-                Interlocked.Exchange(ref _activeInFlightBytes, 0);
-            }
+            DecrementClampedAtZero(ref _activeInFlightBytes, estimatedBytes);
         }
 
-        long nextTasks = Interlocked.Decrement(ref _activeInFlightTasks);
-        if (nextTasks < 0)
+        DecrementClampedAtZero(ref _activeInFlightTasks, 1);
+    }
+
+    private static void DecrementClampedAtZero(ref long location, long amount)
+    {
+        while (true)
         {
-            Interlocked.Exchange(ref _activeInFlightTasks, 0);
+            long current = Volatile.Read(ref location);
+            if (current <= 0)
+            {
+                return;
+            }
+
+            long next = current > amount ? current - amount : 0;
+            if (Interlocked.CompareExchange(ref location, next, current) == current)
+            {
+                return;
+            }
         }
     }
 

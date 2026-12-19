@@ -90,59 +90,12 @@ public static class DedupKeyFactory
     }
 
     /// <summary>
-    /// Builds an exact canonical <see cref="DedupKey"/> for a <see cref="TaskSpec"/> within <paramref name="runId"/>.
+    /// Builds an exact canonical <see cref="DedupKey"/> for a <see cref="TaskSpec"/> within <paramref name="runId"/>
+    /// using the single authoritative <see cref="DedupKeyFingerprint.CreateForTask"/> implementation shared across
+    /// submission and persistence child fan-out.
     /// </summary>
-    public static DedupKey CreateForTask(RunId runId, TaskSpec spec)
-    {
-        ArgumentNullException.ThrowIfNull(spec);
-
-        string scopeId = spec.DedupPolicy.ScopeKind switch
-        {
-            DedupScopeKind.Run => runId.Value.ToString(CultureInfo.InvariantCulture),
-            DedupScopeKind.Spider => spec.SpiderId.Value,
-            DedupScopeKind.CrossRun => string.IsNullOrWhiteSpace(spec.DedupPolicy.CustomScopeId)
-                ? spec.SpiderId.Value
-                : spec.DedupPolicy.CustomScopeId.Trim(),
-            _ => throw new ArgumentOutOfRangeException(nameof(spec)),
-        };
-
-        DedupScope scope = new(
-            spec.TenantId,
-            spec.DedupPolicy.ScopeKind,
-            scopeId,
-            spec.SourceId,
-            spec.AuthorizationScope,
-            spec.TargetName);
-
-        ArrayBufferWriter<byte> writer = new(256);
-        WriteUtf8Segment(writer, spec.Kind.ToString());
-        WriteUtf8Segment(writer, spec.TargetName);
-        WriteUtf8Segment(writer, spec.SchemaId);
-        WriteUtf8Segment(writer, spec.SourceId);
-        WriteUtf8Segment(writer, spec.AuthorizationScope);
-        WriteUtf8Segment(writer, spec.BusinessKey ?? string.Empty);
-
-        if (spec.DeclarativeRequest is RequestSpec req)
-        {
-            WriteUtf8Segment(writer, req.Method);
-            WriteUtf8Segment(writer, req.RequestUri.OriginalString);
-            WriteRequestBodyDigest(writer, req.Body);
-        }
-
-        if (!spec.InputUtf8Json.IsEmpty)
-        {
-            WriteUtf8Segment(writer, "input");
-            WriteRawLengthPrefixed(writer, spec.InputUtf8Json.Span);
-        }
-
-        if (spec.LargeInputRef is StoredObjectRef largeRef)
-        {
-            WriteUtf8Segment(writer, largeRef.Digest?.Value ?? largeRef.Key);
-        }
-
-        ReadOnlyMemory<byte> bytes = writer.WrittenMemory.ToArray();
-        return CreateFromCanonicalBytes(scope, bytes);
-    }
+    public static DedupKey CreateForTask(RunId runId, TaskSpec spec) =>
+        DedupKeyFingerprint.CreateForTask(runId, spec);
 
     private static void WriteRequestBodyDigest(ArrayBufferWriter<byte> writer, RequestBodySpec body)
     {

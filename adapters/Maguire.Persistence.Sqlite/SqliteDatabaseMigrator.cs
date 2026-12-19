@@ -13,13 +13,33 @@ public static class SqliteDatabaseMigrator
     public const int CurrentSchemaVersion = 11;
 
     /// <summary>
+    /// Normalizes file-backed SQLite WAL connection strings away from <c>Cache=Shared</c> (which degrades WAL MVCC
+    /// into shared-cache table locks and causes <c>SQLITE_LOCKED</c> under <c>BEGIN IMMEDIATE</c>), while preserving
+    /// <c>Cache=Shared</c> for in-memory databases.
+    /// </summary>
+    internal static string NormalizeWalConnectionString(string connectionString)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        SqliteConnectionStringBuilder builder = new(connectionString);
+        bool isMemory = builder.Mode == SqliteOpenMode.Memory ||
+                        string.Equals(builder.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase);
+        if (!isMemory && builder.Cache == SqliteCacheMode.Shared)
+        {
+            builder.Cache = SqliteCacheMode.Private;
+            return builder.ConnectionString;
+        }
+
+        return connectionString;
+    }
+
+    /// <summary>
     /// Configures WAL + FULL synchronous pragmas and applies idempotent DDL migrations.
     /// </summary>
     public static async ValueTask MigrateAsync(string connectionString, CancellationToken ct = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        string normalized = NormalizeWalConnectionString(connectionString);
 
-        await using SqliteConnection connection = new(connectionString);
+        await using SqliteConnection connection = new(normalized);
         await connection.OpenAsync(ct).ConfigureAwait(false);
         await MigrateAsync(connection, ct).ConfigureAwait(false);
     }
@@ -697,6 +717,9 @@ public static class SqliteDatabaseMigrator
         await EnsureColumnExistsAsync(connection, "runtime_plan_occurrence", "reason", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "cluster_worker", "activity_json", "BLOB NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "cluster_worker", "telemetry_updated_at", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "commit_idempotency_key", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "resulting_state", "INTEGER NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "cluster_resource_policy", "is_inherited_default", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
 
         await using SqliteCommand idxCmd = connection.CreateCommand();
         idxCmd.CommandText = """

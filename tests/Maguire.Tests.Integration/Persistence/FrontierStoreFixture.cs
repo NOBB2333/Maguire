@@ -60,7 +60,7 @@ public sealed class FrontierStoreFixture : IAsyncDisposable
             string tempDir = Path.Combine(Path.GetTempPath(), $"maguire_sqlite_{Guid.NewGuid():N}"[..27]);
             Directory.CreateDirectory(tempDir);
             string dbPath = Path.Combine(tempDir, "frontier.db");
-            string connStr = $"Data Source={dbPath};Mode=ReadWriteCreate;Cache=Shared";
+            string connStr = $"Data Source={dbPath};Mode=ReadWriteCreate";
 
             FrontierStoreFixture fixture = new(backend, connStr, tempDir, null, null);
             await fixture.OpenStoreAsync(ct).ConfigureAwait(false);
@@ -68,8 +68,7 @@ public sealed class FrontierStoreFixture : IAsyncDisposable
         }
         else
         {
-            string adminConnRaw = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-                ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+            string adminConnRaw = await TestPostgresServer.GetAdminConnectionStringAsync(ct).ConfigureAwait(false);
             string adminConn = new NpgsqlConnectionStringBuilder(adminConnRaw) { Pooling = false }.ConnectionString;
             string dbName = $"maguire_test_{Guid.NewGuid():N}"[..25];
 
@@ -84,7 +83,7 @@ public sealed class FrontierStoreFixture : IAsyncDisposable
             {
                 Database = dbName,
                 MaxPoolSize = 8,
-                ConnectionIdleLifetime = 5,
+                ConnectionIdleLifetime = 15,
             };
 
             FrontierStoreFixture fixture = new(backend, csb.ConnectionString, null, adminConn, dbName);
@@ -154,7 +153,11 @@ public sealed class FrontierStoreFixture : IAsyncDisposable
 
         if (_sqliteTempDir is not null && Directory.Exists(_sqliteTempDir))
         {
-            SqliteConnection.ClearAllPools();
+            using (SqliteConnection poolConn = new(_connectionString))
+            {
+                SqliteConnection.ClearPool(poolConn);
+            }
+
             try
             {
                 Directory.Delete(_sqliteTempDir, recursive: true);

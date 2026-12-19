@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -29,13 +30,14 @@ public sealed class GrpcClusterDataPlaneIntegrationTests
         string tempRoot = Path.Combine(Path.GetTempPath(), $"maguire_grpc_dp_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempRoot);
 
+        string? connStr = null;
         try
         {
             string dbPath = Path.Combine(tempRoot, "grpc_dp.db");
-            string connStr = $"Data Source={dbPath};Mode=ReadWriteCreate;Cache=Shared";
+            connStr = $"Data Source={dbPath};Mode=ReadWriteCreate;Cache=Private";
             await SqliteDatabaseMigrator.MigrateAsync(connStr, ct);
 
-            SqliteFrontierStore frontierStore = new(connStr);
+            await using SqliteFrontierStore frontierStore = new(connStr);
             SqliteOpenControlStore openControlStore = new(connStr);
             SqliteDeliveryStore deliveryStore = new(connStr);
             InMemoryClusterCoordinator coordinator = new();
@@ -252,6 +254,12 @@ public sealed class GrpcClusterDataPlaneIntegrationTests
         }
         finally
         {
+            if (connStr is not null)
+            {
+                using SqliteConnection poolConn = new(SqliteDatabaseMigrator.NormalizeWalConnectionString(connStr));
+                SqliteConnection.ClearPool(poolConn);
+            }
+
             if (Directory.Exists(tempRoot))
             {
                 Directory.Delete(tempRoot, recursive: true);

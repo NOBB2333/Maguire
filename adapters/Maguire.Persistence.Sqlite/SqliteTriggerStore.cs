@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -36,9 +37,8 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
         int partitionCount = 1,
         ISpiderPackageExecutor? embeddedExecutor = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         ArgumentOutOfRangeException.ThrowIfLessThan(partitionCount, 1);
-        _connectionString = connectionString;
+        _connectionString = SqliteDatabaseMigrator.NormalizeWalConnectionString(connectionString);
         _timeProvider = timeProvider ?? TimeProvider.System;
         _partitionCount = partitionCount;
         _embeddedExecutor = embeddedExecutor;
@@ -88,7 +88,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             await using (SqliteCommand checkTenant = conn.CreateCommand())
             {
@@ -289,7 +289,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             bool enabled = false;
             long scheduleRev = 0;
@@ -537,6 +537,8 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                             await cancelRun.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                         }
 
+                        // O(active) cancel: immediately fence Leased/Running tasks; queued/retry tasks are fenced by
+                        // runtime_run.state = Cancelled and lazily swept without locking millions of queued rows.
                         await using (SqliteCommand cancelTasks = conn.CreateCommand())
                         {
                             cancelTasks.Transaction = tx;
@@ -549,16 +551,13 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                                     lease_until_unix_ms = NULL,
                                     updated_at_utc = @now
                                 WHERE run_id = @run_id
-                                  AND state IN (@blocked, @ready, @leased, @running, @retry_wait);
+                                  AND state IN (@leased, @running);
                                 """;
                             cancelTasks.Parameters.AddWithValue("@cancelled_task_state", (int)TaskState.Cancelled);
                             cancelTasks.Parameters.AddWithValue("@now", firedIso);
                             cancelTasks.Parameters.AddWithValue("@run_id", activeRunId.Value);
-                            cancelTasks.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
-                            cancelTasks.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
                             cancelTasks.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
                             cancelTasks.Parameters.AddWithValue("@running", (int)TaskState.Running);
-                            cancelTasks.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
                             await cancelTasks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                         }
 
@@ -1488,10 +1487,9 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
             retryPolicy: seedRetryPolicy);
 
         byte[] specBytes = TaskSpecJsonCodec.Serialize(seedSpec);
-        byte[] hash = SHA256.HashData(specBytes);
-        UInt128 fp = BinaryPrimitives.ReadUInt128BigEndian(hash.AsSpan(0, 16));
-        (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(fp);
-        int partitionId = partitionCount == 1 ? 0 : (int)((ulong)fp % (uint)partitionCount);
+        DedupKey seedDedupKey = DedupKeyFingerprint.CreateForTask(runId, seedSpec);
+        (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(seedDedupKey.Fingerprint);
+        int partitionId = partitionCount == 1 ? 0 : (int)((ulong)seedDedupKey.Fingerprint % (uint)partitionCount);
         string nowIso = FormatIso(firedAtUtc);
 
         await using (SqliteCommand taskCmd = conn.CreateCommand())
@@ -1527,14 +1525,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
             await taskCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        DedupScope rootScope = new(
-            runRequest.TenantId,
-            DedupScopeKind.Run,
-            runId.Value.ToString(CultureInfo.InvariantCulture),
-            seedSpec.SourceId,
-            seedSpec.AuthorizationScope,
-            seedSpec.TargetName);
-        string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(rootScope);
+        string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(seedDedupKey.Scope);
 
         await using (SqliteCommand keyCmd = conn.CreateCommand())
         {
@@ -1547,7 +1538,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
             keyCmd.Parameters.AddWithValue("@scope", scopeKey);
             keyCmd.Parameters.AddWithValue("@hi", fpHi);
             keyCmd.Parameters.AddWithValue("@lo", fpLo);
-            keyCmd.Parameters.AddWithValue("@key", specBytes);
+            keyCmd.Parameters.AddWithValue("@key", seedDedupKey.CanonicalKeyBytes.ToArray());
             keyCmd.Parameters.AddWithValue("@task_id", taskId);
             keyCmd.Parameters.AddWithValue("@now_iso", nowIso);
             await keyCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);

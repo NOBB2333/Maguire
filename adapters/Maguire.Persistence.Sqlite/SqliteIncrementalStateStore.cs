@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using Maguire.Abstractions.Identifiers;
@@ -22,8 +23,7 @@ public sealed class SqliteIncrementalStateStore : IIncrementalStateStore, IAsync
     /// </summary>
     public SqliteIncrementalStateStore(string connectionString)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        _connectionString = connectionString;
+        _connectionString = SqliteDatabaseMigrator.NormalizeWalConnectionString(connectionString);
     }
 
     /// <summary>
@@ -80,7 +80,7 @@ public sealed class SqliteIncrementalStateStore : IIncrementalStateStore, IAsync
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             await using SqliteCommand cmd = conn.CreateCommand();
             cmd.Transaction = tx;
@@ -130,7 +130,7 @@ public sealed class SqliteIncrementalStateStore : IIncrementalStateStore, IAsync
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             long existingVersion = 0;
             string? existingHash = null;
@@ -393,9 +393,7 @@ public sealed class SqliteIncrementalStateStore : IIncrementalStateStore, IAsync
     {
         SqliteConnection conn = new(_connectionString);
         await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using SqliteCommand pragma = conn.CreateCommand();
-        pragma.CommandText = "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;";
-        await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await SqliteDatabaseMigrator.ConfigureConnectionPragmasAsync(conn, ct).ConfigureAwait(false);
         return conn;
     }
 
@@ -420,7 +418,8 @@ public sealed class SqliteIncrementalStateStore : IIncrementalStateStore, IAsync
         {
             _disposed = true;
             _writeGate.Dispose();
-            SqliteConnection.ClearAllPools();
+            using SqliteConnection poolConn = new(_connectionString);
+            SqliteConnection.ClearPool(poolConn);
         }
 
         return ValueTask.CompletedTask;

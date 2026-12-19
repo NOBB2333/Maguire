@@ -799,6 +799,29 @@ public static class PostgresDatabaseMigrator
             ALTER TABLE cluster.worker
                 ADD COLUMN IF NOT EXISTS telemetry_updated_at TIMESTAMPTZ NULL;
 
+            -- Additive V11 hardening: attempt commit idempotency replay, non-serializing per-partition run counters,
+            -- per-run ready index for bounded multi-tenant SKIP LOCKED claims, and wildcard policy inheritance flag.
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS commit_idempotency_key TEXT NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS resulting_state INT NULL;
+
+            CREATE TABLE IF NOT EXISTS runtime.run_partition_counters (
+                run_id BIGINT NOT NULL REFERENCES runtime.run(run_id) ON DELETE CASCADE,
+                partition_id INT NOT NULL,
+                discovered_count BIGINT NOT NULL DEFAULT 0,
+                duplicate_count BIGINT NOT NULL DEFAULT 0,
+                updated_at TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (run_id, partition_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_task_ready_run
+                ON runtime.task (partition_id, run_id, priority_bucket DESC, available_at, task_id)
+                WHERE state = 1;
+
+            ALTER TABLE cluster.resource_policy
+                ADD COLUMN IF NOT EXISTS is_inherited_default BOOLEAN NOT NULL DEFAULT FALSE;
+
             INSERT INTO runtime.schema_migrations (version)
             VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11)
             ON CONFLICT (version) DO NOTHING;

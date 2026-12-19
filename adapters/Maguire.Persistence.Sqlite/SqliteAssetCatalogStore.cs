@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using System.Text.Json;
 using Maguire.Abstractions.Identifiers;
@@ -23,8 +24,7 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
     /// </summary>
     public SqliteAssetCatalogStore(string connectionString, TimeProvider? timeProvider = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        _connectionString = connectionString;
+        _connectionString = SqliteDatabaseMigrator.NormalizeWalConnectionString(connectionString);
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
@@ -81,7 +81,7 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             string nowIso = _timeProvider.GetUtcNow().ToString("O", CultureInfo.InvariantCulture);
 
@@ -486,7 +486,8 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
         {
             _disposed = true;
             _writeGate.Dispose();
-            SqliteConnection.ClearAllPools();
+            using SqliteConnection poolConn = new(_connectionString);
+            SqliteConnection.ClearPool(poolConn);
         }
 
         return ValueTask.CompletedTask;

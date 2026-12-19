@@ -24,8 +24,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
     /// </summary>
     public SqliteOpenControlStore(string connectionString)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        _connectionString = connectionString;
+        _connectionString = SqliteDatabaseMigrator.NormalizeWalConnectionString(connectionString);
     }
 
     /// <summary>
@@ -115,10 +114,10 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 retryPolicy: retryPolicy);
 
             byte[] specBytes = TaskSpecJsonCodec.Serialize(rootSpec);
-            UInt128 fp = ComputeFingerprint128(specBytes);
-            (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(fp);
+            DedupKey rootDedupKey = DedupKeyFingerprint.CreateForTask(runId, rootSpec);
+            (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(rootDedupKey.Fingerprint);
             int partitionCount = Math.Max(1, request.PartitionCount);
-            int partitionId = partitionCount == 1 ? 0 : (int)((ulong)fp % (uint)partitionCount);
+            int partitionId = partitionCount == 1 ? 0 : (int)((ulong)rootDedupKey.Fingerprint % (uint)partitionCount);
 
             await using (SqliteCommand runCmd = conn.CreateCommand())
             {
@@ -180,17 +179,10 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 await taskCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            DedupScope rootScope = new(
-                request.TenantId,
-                DedupScopeKind.Run,
-                runId.Value.ToString(CultureInfo.InvariantCulture),
-                rootSpec.SourceId,
-                rootSpec.AuthorizationScope,
-                rootSpec.TargetName);
-            string scopeHash = TaskSpecJsonCodec.EncodeDedupScope(rootScope);
-
-            await using (SqliteCommand keyCmd = conn.CreateCommand())
+            if (rootSpec.DedupPolicy.Enabled)
             {
+                string scopeHash = TaskSpecJsonCodec.EncodeDedupScope(rootDedupKey.Scope);
+                await using SqliteCommand keyCmd = conn.CreateCommand();
                 keyCmd.Transaction = tx;
                 keyCmd.CommandText = """
                     INSERT OR IGNORE INTO frontier_key_index (
@@ -200,7 +192,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 keyCmd.Parameters.AddWithValue("@scope", scopeHash);
                 keyCmd.Parameters.AddWithValue("@hi", fpHi);
                 keyCmd.Parameters.AddWithValue("@lo", fpLo);
-                keyCmd.Parameters.AddWithValue("@key", specBytes);
+                keyCmd.Parameters.AddWithValue("@key", rootDedupKey.CanonicalKeyBytes.ToArray());
                 keyCmd.Parameters.AddWithValue("@task_id", rootTaskId.Value);
                 keyCmd.Parameters.AddWithValue("@now", nowIso);
                 await keyCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -586,7 +578,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         try
         {
             await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             InvocationRecord? existing = await ReadInvocationByIdemAsync(conn, tx, record.TenantId, record.IdempotencyKey, ct).ConfigureAwait(false);
             if (existing is not null)
@@ -674,7 +666,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         try
         {
             await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             if (!string.IsNullOrWhiteSpace(record.IdempotencyKey))
             {
@@ -865,16 +857,39 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
         await using SqliteCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT task_id, run_id, state, lease_epoch, spec_json, created_at_utc, updated_at_utc
-            FROM runtime_task
-            WHERE run_id = @run_id
-              AND (@state IS NULL OR state = @state)
-              AND (@bk IS NULL OR business_key = @bk)
-              AND (@cursor IS NULL OR task_id > @cursor)
-            ORDER BY task_id ASC
+            SELECT t.task_id,
+                   t.run_id,
+                   CASE
+                       WHEN r.state = @run_cancelled AND t.state IN (@blocked, @ready, @retry_wait)
+                           THEN @task_cancelled
+                       ELSE t.state
+                   END AS effective_state,
+                   t.lease_epoch,
+                   t.spec_json,
+                   t.created_at_utc,
+                   t.updated_at_utc
+            FROM runtime_task t
+            INNER JOIN runtime_run r ON r.run_id = t.run_id
+            WHERE t.run_id = @run_id
+              AND (
+                    @state IS NULL
+                    OR (CASE
+                            WHEN r.state = @run_cancelled AND t.state IN (@blocked, @ready, @retry_wait)
+                                THEN @task_cancelled
+                            ELSE t.state
+                        END) = @state
+                  )
+              AND (@bk IS NULL OR t.business_key = @bk)
+              AND (@cursor IS NULL OR t.task_id > @cursor)
+            ORDER BY t.task_id ASC
             LIMIT @limit_plus_one;
             """;
         cmd.Parameters.AddWithValue("@run_id", runId.Value);
+        cmd.Parameters.AddWithValue("@run_cancelled", (int)RunState.Cancelled);
+        cmd.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
+        cmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+        cmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
+        cmd.Parameters.AddWithValue("@task_cancelled", (int)TaskState.Cancelled);
         cmd.Parameters.AddWithValue("@state", state.HasValue ? (int)state.Value : DBNull.Value);
         cmd.Parameters.AddWithValue("@bk", string.IsNullOrWhiteSpace(businessKey) ? DBNull.Value : businessKey.Trim());
         cmd.Parameters.AddWithValue("@cursor", cursorTaskId.HasValue ? cursorTaskId.Value : DBNull.Value);
@@ -972,10 +987,10 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         try
         {
             await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             long runIdVal;
-            TaskState previousState;
+            TaskState rawPreviousState;
             long leaseEpoch;
             await using (SqliteCommand lookupCmd = conn.CreateCommand())
             {
@@ -994,14 +1009,8 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 }
 
                 runIdVal = reader.GetInt64(0);
-                previousState = (TaskState)reader.GetInt32(1);
+                rawPreviousState = (TaskState)reader.GetInt32(1);
                 leaseEpoch = reader.GetInt64(2);
-            }
-
-            if (previousState is not (TaskState.Dead or TaskState.Cancelled))
-            {
-                throw new InvalidStateTransitionException(
-                    $"Task {taskId} is in state '{previousState}'; only Dead or Cancelled tasks can be replayed.");
             }
 
             string tenantId;
@@ -1019,6 +1028,23 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
 
                 tenantId = reader.GetString(0);
                 runState = (RunState)reader.GetInt32(1);
+            }
+
+            TaskState previousState = runState == RunState.Cancelled &&
+                                      rawPreviousState is TaskState.Blocked or TaskState.Ready or TaskState.RetryWait
+                ? TaskState.Cancelled
+                : rawPreviousState;
+
+            if (runState == RunState.Cancelled)
+            {
+                throw new InvalidStateTransitionException(
+                    $"Run {runIdVal} is in terminal state 'Cancelled'; tasks belonging to a cancelled run cannot be replayed.");
+            }
+
+            if (previousState is not (TaskState.Dead or TaskState.Cancelled))
+            {
+                throw new InvalidStateTransitionException(
+                    $"Task {taskId} is in state '{previousState}'; only Dead or Cancelled tasks can be replayed.");
             }
 
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -1186,7 +1212,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         try
         {
             await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             await using (SqliteCommand relCmd = conn.CreateCommand())
             {
@@ -1564,6 +1590,12 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
         Dictionary<long, (long Succeeded, long Dead, long Active, long Total)> countsByRun = new(runs.Count);
         if (runs.Count > 0)
         {
+            Dictionary<long, RunState> runStateById = new(runs.Count);
+            foreach (RunRecord r in runs)
+            {
+                runStateById[r.RunId.Value] = r.State;
+            }
+
             await using SqliteCommand cntCmd = conn.CreateCommand();
             List<string> inParams = new(runs.Count);
             for (int i = 0; i < runs.Count; i++)
@@ -1586,6 +1618,7 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 long rid = cntReader.GetInt64(0);
                 TaskState st = (TaskState)cntReader.GetInt32(1);
                 long cnt = cntReader.GetInt64(2);
+                bool runCancelled = runStateById.TryGetValue(rid, out RunState rs) && rs == RunState.Cancelled;
                 countsByRun.TryGetValue(rid, out var acc);
                 acc.Total += cnt;
                 if (st == TaskState.Succeeded)
@@ -1596,7 +1629,8 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
                 {
                     acc.Dead += cnt;
                 }
-                else if (st is TaskState.Blocked or TaskState.Ready or TaskState.Leased or TaskState.Running or TaskState.RetryWait)
+                else if (st is TaskState.Leased or TaskState.Running ||
+                         (!runCancelled && st is TaskState.Blocked or TaskState.Ready or TaskState.RetryWait))
                 {
                     acc.Active += cnt;
                 }
@@ -2683,12 +2717,4 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
             ParseIso(reader.GetString(6)));
     }
 
-    private static UInt128 ComputeFingerprint128(ReadOnlySpan<byte> canonicalBytes)
-    {
-        Span<byte> sha = stackalloc byte[32];
-        SHA256.HashData(canonicalBytes, sha);
-        return new UInt128(
-            BitConverter.ToUInt64(sha[..8]),
-            BitConverter.ToUInt64(sha[8..16]));
-    }
 }

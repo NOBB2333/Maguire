@@ -163,6 +163,16 @@ public sealed class AutoThrottleOptions
     /// Gets or sets the transient error ratio threshold above which concurrency backs off.
     /// </summary>
     public double ErrorRateThreshold { get; set; } = 0.05;
+
+    /// <summary>
+    /// Gets or sets the hard upper bound on distinct scope entries tracked by <c>AutoThrottleController</c> (default 4,096; P18).
+    /// </summary>
+    public int MaxTrackedScopes { get; set; } = 4_096;
+
+    /// <summary>
+    /// Gets or sets the idle duration after which untouched scope entries may be evicted (default 30 minutes; P18).
+    /// </summary>
+    public TimeSpan IdleScopeEvictionThreshold { get; set; } = TimeSpan.FromMinutes(30);
 }
 
 /// <summary>

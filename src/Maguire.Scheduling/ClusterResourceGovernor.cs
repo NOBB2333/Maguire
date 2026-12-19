@@ -16,9 +16,10 @@ namespace Maguire.Scheduling;
 public sealed class ClusterResourceGovernorOptions
 {
     /// <summary>
-    /// Gets or sets the small-batch credit grant size requested from <see cref="IQuotaGrantAuthority"/> (defaults to 4).
+    /// Gets or sets the small-batch credit grant size requested from <see cref="IQuotaGrantAuthority"/>
+    /// (defaults to 1 so concurrency slots are never hoarded across peers unless explicitly opted in).
     /// </summary>
-    public int GrantBatchSize { get; init; } = 4;
+    public int GrantBatchSize { get; init; } = 1;
 
     /// <summary>
     /// Gets or sets the lease TTL for worker-held batch grants (defaults to 30 seconds).
@@ -39,6 +40,12 @@ public sealed class ClusterResourceGovernorOptions
     /// Gets or sets an optional <see cref="IBrowserSessionTracker"/> exposed in read-only resource snapshots (<c>F03</c>).
     /// </summary>
     public IBrowserSessionTracker? BrowserSessionTracker { get; init; }
+
+    /// <summary>
+    /// Gets or sets an optional <see cref="AutoThrottleController"/> clamping per-source concurrency strictly inside hard caps.
+    /// When omitted and <c>ConcurrencyOptions.AutoThrottle.Enabled</c> is true, an internal controller is instantiated automatically.
+    /// </summary>
+    public AutoThrottleController? AutoThrottle { get; init; }
 }
 
 /// <summary>
@@ -55,10 +62,13 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
     private readonly Lock _cacheLock = new();
     private readonly Dictionary<(string ScopesKey, bool ConsumeRate), List<LocalGrantBucket>> _cachedBuckets = new();
     private readonly Dictionary<string, LocalGrantBucket> _pendingSettlementBuckets = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<(string ScopesKey, bool ConsumeRate), SemaphoreSlim> _acquireGates = new();
+    private readonly Lock _acquireGateLock = new();
+    private readonly Dictionary<(string ScopesKey, bool ConsumeRate), RefCountedAcquireGate> _acquireGates = new();
     private readonly Dictionary<ResourceScopeKey, long> _knownRevisions = new();
     private readonly Dictionary<ResourceScopeKey, long> _scopeMaxBufferedBytes = new();
     private readonly Dictionary<ResourceScopeKey, long> _scopeBufferedBytes = new();
+    private readonly Dictionary<string, int> _localSourceInFlight = new(StringComparer.Ordinal);
+    private readonly AutoThrottleController? _autoThrottle;
     private readonly Dictionary<ResourceStageKind, ConcurrencyLimiter> _stageLimiters;
     private readonly Dictionary<ResourceStageKind, int> _stageLimits;
     private readonly int[] _stageInUse = new int[5];
@@ -75,8 +85,8 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
     private readonly ConcurrentDictionary<ResourceScopeKey, WaiterCounter> _scopeWaiters = new();
     private readonly Channel<SettlementCommand> _settlementChannel;
     private readonly Task _settlementLoopTask;
-    private readonly object _waiterLock = new();
-    private readonly List<TaskCompletionSource<bool>> _waiters = [];
+    private readonly Lock _signalLock = new();
+    private TaskCompletionSource _stateChanged = CreateSignal();
     private long _workerBufferedBytes;
     private long _activeHttpPermits;
     private long _nextPermitId;
@@ -133,11 +143,52 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             SingleReader = true,
         });
         _settlementLoopTask = Task.Run(RunSettlementLoopAsync);
+        _autoThrottle = _options.AutoThrottle
+            ?? (_options.ConcurrencyOptions.AutoThrottle.Enabled
+                ? new AutoThrottleController(_options.ConcurrencyOptions.AutoThrottle, _options.TimeProvider)
+                : null);
 
         if (_authority is IQuotaPolicyChangeNotifier notifier)
         {
             notifier.PolicyUpdated += OnAuthorityPolicyUpdated;
         }
+    }
+
+    /// <summary>
+    /// Gets the active adaptive <see cref="AutoThrottleController"/> if enabled.
+    /// </summary>
+    public AutoThrottleController? AutoThrottle => _autoThrottle;
+
+    /// <summary>
+    /// Gets the number of currently active single-flight acquire gates (bounded &amp; ref-counted, zero P18 leak).
+    /// </summary>
+    public int TrackedAcquireGateCount
+    {
+        get
+        {
+            using (_acquireGateLock.EnterScope())
+            {
+                return _acquireGates.Count;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Records an adaptive latency/throttle observation for <paramref name="scopeKey"/> strictly within <paramref name="hardQuotaCeiling"/>.
+    /// </summary>
+    public void RecordThrottleFeedback(
+        string scopeKey,
+        TimeSpan observedLatency,
+        bool isTransientThrottleOrError,
+        int hardQuotaCeiling)
+    {
+        if (_autoThrottle is null)
+        {
+            return;
+        }
+
+        _autoThrottle.RecordSample(scopeKey, observedLatency, isTransientThrottleOrError, hardQuotaCeiling);
+        NotifyWaiters();
     }
 
     /// <summary>
@@ -180,6 +231,9 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
 
         List<ResourceScopeKey> scopes = BuildCanonicalHttpScopes(request);
         string scopesKey = FormatScopesKey(scopes);
+        string? throttleSourceKey = _autoThrottle is not null && _autoThrottle.Options.Enabled
+            ? request.Target.SourceId
+            : null;
         ResourceScopeKey byteScope = new(ResourceScopeKind.Worker, request.Worker.WorkerId.Value);
         ResourceWaitReason firstWaitReason = ResourceWaitReason.None;
         bool enteredHttpWait = false;
@@ -193,6 +247,27 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             ct.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+            if (throttleSourceKey is not null && !TryReserveAutoThrottleSlot(throttleSourceKey))
+            {
+                if (firstWaitReason == ResourceWaitReason.None)
+                {
+                    firstWaitReason = ResourceWaitReason.SourceLimit;
+                }
+
+                if (!enteredHttpWait)
+                {
+                    enteredHttpWait = true;
+                    httpWaitStartTicks = _httpWaiters.BeginWait(KnownWaitCondition.QuotaConcurrency);
+                }
+
+                lastHttpWaitCondition = KnownWaitCondition.QuotaConcurrency;
+                await WaitForSignalAsync(TimeSpan.FromMilliseconds(15), ct).ConfigureAwait(false);
+                continue;
+            }
+
+            bool throttleHeld = throttleSourceKey is not null;
+            try
+            {
             if (!TryReserveBytesCore(byteScope, scopes, request.EstimatedResponseBytes))
             {
                 if (firstWaitReason == ResourceWaitReason.None)
@@ -210,6 +285,12 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                 long byteWaitStart = _byteWaiters.BeginWait(KnownWaitCondition.BufferedBytes);
                 try
                 {
+                    if (throttleHeld)
+                    {
+                        ReleaseAutoThrottleSlot(throttleSourceKey!);
+                        throttleHeld = false;
+                    }
+
                     await WaitForSignalAsync(TimeSpan.FromMilliseconds(15), ct).ConfigureAwait(false);
                 }
                 finally
@@ -223,22 +304,28 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             bool bytesHeld = true;
             try
             {
-                if (TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? localBucket))
+                if (request.ConsumeRateToken && TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? localBucket))
                 {
                     bytesHeld = false;
-                    return CreateHttpPermit(localBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason);
+                    throttleHeld = false;
+                    return CreateHttpPermit(localBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason, throttleSourceKey);
                 }
 
-                // Single-flight authority grant acquisition per (scopesKey, consumeRate) so concurrent tasks on one worker share one batch.
-                SemaphoreSlim acquireGate = _acquireGates.GetOrAdd((scopesKey, request.ConsumeRateToken), static _ => new SemaphoreSlim(1, 1));
-                await acquireGate.WaitAsync(ct).ConfigureAwait(false);
+                // Single-flight authority grant acquisition per (scopesKey, consumeRate) using ref-counted gates (zero P18 leak).
+                (string ScopesKey, bool ConsumeRate) gateKey = (scopesKey, request.ConsumeRateToken);
+                RefCountedAcquireGate acquireGate = RentAcquireGate(gateKey);
+                bool gateAcquired = false;
                 QuotaGrantReceipt receipt;
                 try
                 {
-                    if (TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? sharedBucket))
+                    await acquireGate.Semaphore.WaitAsync(ct).ConfigureAwait(false);
+                    gateAcquired = true;
+
+                    if (request.ConsumeRateToken && TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? sharedBucket))
                     {
                         bytesHeld = false;
-                        return CreateHttpPermit(sharedBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason);
+                        throttleHeld = false;
+                        return CreateHttpPermit(sharedBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason, throttleSourceKey);
                     }
 
                     try
@@ -246,10 +333,14 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                         // Drain any completed local settlements before requesting fresh capacity from the authority.
                         await FlushSettlementsAsync(ct).ConfigureAwait(false);
 
+                        // NEVER hoard pure concurrency slots; when ConsumeRateToken == true and explicit GrantBatchSize > 1
+                        // receives a partial/tight grant (GrantedCount < requestedCount), immediately return unused slots
+                        // so peer workers on constrained concurrency ceilings are never starved!
+                        int requestedCount = request.ConsumeRateToken ? _options.GrantBatchSize : 1;
                         QuotaGrantRequest grantRequest = new(
                             request.Worker,
                             scopes,
-                            _options.GrantBatchSize,
+                            requestedCount,
                             request.ConsumeRateToken,
                             _options.GrantTtl);
                         receipt = await _authority.TryAcquireGrantAsync(grantRequest, ct).ConfigureAwait(false);
@@ -261,10 +352,11 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                     catch (Exception ex)
                     {
                         // On authority partition, allow spending ONLY already-held valid unexpired local credits; otherwise fail closed (A08).
-                        if (TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? fallbackBucket))
+                        if (request.ConsumeRateToken && TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? fallbackBucket))
                         {
                             bytesHeld = false;
-                            return CreateHttpPermit(fallbackBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason);
+                            throttleHeld = false;
+                            return CreateHttpPermit(fallbackBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason, throttleSourceKey);
                         }
 
                         lastHttpWaitCondition = KnownWaitCondition.GrantUnavailable;
@@ -304,6 +396,12 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                             _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
                             ReleaseBytesCore(byteScope, scopes, request.EstimatedResponseBytes);
                             bytesHeld = false;
+                            if (throttleHeld)
+                            {
+                                ReleaseAutoThrottleSlot(throttleSourceKey!);
+                                throttleHeld = false;
+                            }
+
                             await WaitForSignalAsync(TimeSpan.FromMilliseconds(20), ct).ConfigureAwait(false);
                             continue;
                         }
@@ -316,6 +414,42 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                             reserveOneForCaller: true,
                             out List<LocalGrantBucket> staleToRecall);
 
+                        // If an explicit batch request received fewer credits than requested, at least one scope is
+                        // concurrency-saturated: return the unconsumed extra slots immediately rather than hoarding them!
+                        int requestedBatch = request.ConsumeRateToken ? _options.GrantBatchSize : 1;
+                        if (receipt.GrantedCount > 1 && receipt.GrantedCount < requestedBatch)
+                        {
+                            bool recallTight = false;
+                            using (_cacheLock.EnterScope())
+                            {
+                                if (newBucket.RemainingUnused > 0)
+                                {
+                                    newBucket.UnusedReturnedCount += newBucket.RemainingUnused;
+                                    newBucket.RemainingUnused = 0;
+                                    newBucket.Recalled = true;
+                                    _pendingSettlementBuckets[newBucket.GrantId] = newBucket;
+                                    recallTight = true;
+                                }
+                            }
+
+                            if (recallTight)
+                            {
+                                try
+                                {
+                                    await SettleBucketAsync(newBucket, ct).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                                {
+                                    ReleaseReservedSlotBeforePermitCreated(newBucket);
+                                    throw;
+                                }
+                                catch
+                                {
+                                    _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
+                                }
+                            }
+                        }
+
                         if (staleToRecall.Count > 0)
                         {
                             try
@@ -324,7 +458,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                             }
                             catch (OperationCanceledException) when (ct.IsCancellationRequested)
                             {
-                                CompleteHttpConcurrency(newBucket, synchronous: true);
+                                ReleaseReservedSlotBeforePermitCreated(newBucket);
                                 throw;
                             }
                             catch
@@ -335,12 +469,18 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                         }
 
                         bytesHeld = false;
-                        return CreateHttpPermit(newBucket, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason);
+                        throttleHeld = false;
+                        return CreateHttpPermit(newBucket, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason, throttleSourceKey);
                     }
                 }
                 finally
                 {
-                    acquireGate.Release();
+                    if (gateAcquired)
+                    {
+                        acquireGate.Semaphore.Release();
+                    }
+
+                    ReturnAcquireGate(gateKey, acquireGate);
                 }
 
                 if (receipt.GrantedCount == 0)
@@ -360,6 +500,11 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
 
                     ReleaseBytesCore(byteScope, scopes, request.EstimatedResponseBytes);
                     bytesHeld = false;
+                    if (throttleHeld)
+                    {
+                        ReleaseAutoThrottleSlot(throttleSourceKey!);
+                        throttleHeld = false;
+                    }
 
                     TimeSpan delay = receipt.SuggestedRetryDelay is TimeSpan suggested && suggested > TimeSpan.Zero
                         ? (suggested > TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : suggested)
@@ -367,7 +512,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                     ResourceScopeKey? waitScope = TryMapReasonToScope(receipt.WaitReason, request);
                     if (waitScope.HasValue)
                     {
-                        WaiterCounter sc = _scopeWaiters.GetOrAdd(waitScope.Value, static _ => new WaiterCounter());
+                        WaiterCounter sc = GetOrAddBoundedScopeWaiter(waitScope.Value);
                         long sw = sc.BeginWait(cond);
                         try
                         {
@@ -391,6 +536,14 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                 if (bytesHeld)
                 {
                     ReleaseBytesCore(byteScope, scopes, request.EstimatedResponseBytes);
+                }
+            }
+            }
+            finally
+            {
+                if (throttleHeld)
+                {
+                    ReleaseAutoThrottleSlot(throttleSourceKey!);
                 }
             }
         }
@@ -1158,7 +1311,8 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         ResourceScopeKey byteScope,
         List<ResourceScopeKey> scopes,
         long reservedBytes,
-        ResourceWaitReason waitReason)
+        ResourceWaitReason waitReason,
+        string? throttleSourceKey)
     {
         Interlocked.Increment(ref _activeHttpPermits);
         return new HttpResourcePermit(
@@ -1169,7 +1323,143 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             bucket,
             byteScope,
             scopes,
+            throttleSourceKey,
             this);
+    }
+
+    private RefCountedAcquireGate RentAcquireGate((string ScopesKey, bool ConsumeRate) key)
+    {
+        using (_acquireGateLock.EnterScope())
+        {
+            if (!_acquireGates.TryGetValue(key, out RefCountedAcquireGate? gate))
+            {
+                gate = new RefCountedAcquireGate();
+                _acquireGates[key] = gate;
+            }
+
+            gate.RefCount++;
+            return gate;
+        }
+    }
+
+    private void ReturnAcquireGate((string ScopesKey, bool ConsumeRate) key, RefCountedAcquireGate gate)
+    {
+        bool dispose = false;
+        using (_acquireGateLock.EnterScope())
+        {
+            gate.RefCount--;
+            if (gate.RefCount <= 0)
+            {
+                if (_acquireGates.TryGetValue(key, out RefCountedAcquireGate? current) && ReferenceEquals(current, gate))
+                {
+                    _acquireGates.Remove(key);
+                }
+
+                dispose = true;
+            }
+        }
+
+        if (dispose)
+        {
+            gate.Semaphore.Dispose();
+        }
+    }
+
+    private bool TryReserveAutoThrottleSlot(string sourceKey)
+    {
+        if (_autoThrottle is null || !_autoThrottle.Options.Enabled)
+        {
+            return true;
+        }
+
+        if (_options.ConcurrencyOptions.Concurrency.PerSourceRequests == 0)
+        {
+            return false;
+        }
+
+        int hardCeiling = _options.ConcurrencyOptions.Concurrency.PerSourceRequests is > 0
+            ? _options.ConcurrencyOptions.Concurrency.PerSourceRequests.Value
+            : _autoThrottle.Options.MaxConcurrency;
+        int effectiveLimit = _autoThrottle.GetEffectiveLimit(sourceKey, hardCeiling);
+        if (effectiveLimit <= 0)
+        {
+            return false;
+        }
+
+        using (_cacheLock.EnterScope())
+        {
+            int cur = _localSourceInFlight.GetValueOrDefault(sourceKey);
+            if (cur >= effectiveLimit)
+            {
+                return false;
+            }
+
+            _localSourceInFlight[sourceKey] = cur + 1;
+            return true;
+        }
+    }
+
+    private void ReleaseAutoThrottleSlot(string? sourceKey)
+    {
+        if (string.IsNullOrEmpty(sourceKey))
+        {
+            return;
+        }
+
+        using (_cacheLock.EnterScope())
+        {
+            if (_localSourceInFlight.TryGetValue(sourceKey, out int cur))
+            {
+                if (cur <= 1)
+                {
+                    _localSourceInFlight.Remove(sourceKey);
+                }
+                else
+                {
+                    _localSourceInFlight[sourceKey] = cur - 1;
+                }
+            }
+        }
+
+        NotifyWaiters();
+    }
+
+    private WaiterCounter GetOrAddBoundedScopeWaiter(ResourceScopeKey scope)
+    {
+        if (_scopeWaiters.TryGetValue(scope, out WaiterCounter? existing))
+        {
+            return existing;
+        }
+
+        if (_scopeWaiters.Count >= 4_096)
+        {
+            foreach (KeyValuePair<ResourceScopeKey, WaiterCounter> kvp in _scopeWaiters)
+            {
+                if (kvp.Value.CurrentWaiting == 0)
+                {
+                    _scopeWaiters.TryRemove(kvp.Key, out _);
+                }
+            }
+        }
+
+        return _scopeWaiters.GetOrAdd(scope, static _ => new WaiterCounter());
+    }
+
+    private void ReleaseReservedSlotBeforePermitCreated(LocalGrantBucket bucket)
+    {
+        using (_cacheLock.EnterScope())
+        {
+            if (bucket.InFlightCount > 0)
+            {
+                bucket.InFlightCount--;
+            }
+
+            bucket.CompletedCount++;
+            _pendingSettlementBuckets[bucket.GrantId] = bucket;
+        }
+
+        _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
+        NotifyWaiters();
     }
 
     private void CompleteHttpConcurrency(LocalGrantBucket bucket, bool synchronous)
@@ -1269,10 +1559,6 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             if (list.Count == 0)
             {
                 _cachedBuckets.Remove(key);
-                if (bucket.EvictWhenSettled)
-                {
-                    _acquireGates.TryRemove(key, out _);
-                }
             }
         }
     }
@@ -1477,46 +1763,36 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
 
     private async Task WaitForSignalAsync(TimeSpan timeout, CancellationToken ct)
     {
-        TaskCompletionSource<bool> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        lock (_waiterLock)
+        Task signalTask;
+        using (_signalLock.EnterScope())
         {
-            _waiters.Add(tcs);
+            signalTask = _stateChanged.Task;
         }
 
         try
         {
-            Task delay = Task.Delay(timeout, ct);
-            await Task.WhenAny(tcs.Task, delay).ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
+            await signalTask.WaitAsync(timeout, _options.TimeProvider, ct).ConfigureAwait(false);
         }
-        finally
+        catch (TimeoutException)
         {
-            lock (_waiterLock)
-            {
-                _waiters.Remove(tcs);
-            }
+            // Normal fallback timeout when waiting for remote worker capacity release.
         }
     }
 
     private void NotifyWaiters()
     {
-        TaskCompletionSource<bool>[] snapshot;
-        lock (_waiterLock)
+        TaskCompletionSource previous;
+        using (_signalLock.EnterScope())
         {
-            if (_waiters.Count == 0)
-            {
-                return;
-            }
-
-            snapshot = _waiters.ToArray();
-            _waiters.Clear();
+            previous = _stateChanged;
+            _stateChanged = CreateSignal();
         }
 
-        foreach (TaskCompletionSource<bool> waiter in snapshot)
-        {
-            waiter.TrySetResult(true);
-        }
+        previous.TrySetResult();
     }
+
+    private static TaskCompletionSource CreateSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static List<ResourceScopeKey> BuildCanonicalHttpScopes(HttpAdmissionRequest request)
     {
@@ -1591,7 +1867,6 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         string runToken = $"{(int)ResourceScopeKind.Run}:{runScope.ScopeId}";
         string runPrefix = $"{(int)ResourceScopeKind.Run}:tenant:";
         string runSuffix = $":{runIdStr}";
-        List<(string ScopesKey, bool ConsumeRate)> removedGateKeys = [];
         bool queuedSettlement = false;
 
         using (_cacheLock.EnterScope())
@@ -1654,7 +1929,6 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                 if (buckets.Count == 0)
                 {
                     _cachedBuckets.Remove(key);
-                    removedGateKeys.Add(key);
                 }
             }
         }
@@ -1665,9 +1939,12 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             NotifyWaiters();
         }
 
-        foreach ((string ScopesKey, bool ConsumeRate) key in removedGateKeys)
+        foreach (KeyValuePair<ResourceScopeKey, WaiterCounter> kvp in _scopeWaiters)
         {
-            _acquireGates.TryRemove(key, out _);
+            if (IsMatchingRunScope(kvp.Key, runIdStr) && kvp.Value.CurrentWaiting == 0)
+            {
+                _scopeWaiters.TryRemove(kvp.Key, out _);
+            }
         }
     }
 
@@ -1758,6 +2035,12 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             (CompletedCount + UnusedReturnedCount) >= GrantedCount;
     }
 
+    private sealed class RefCountedAcquireGate
+    {
+        public readonly SemaphoreSlim Semaphore = new(1, 1);
+        public int RefCount;
+    }
+
     private sealed class HttpResourcePermit(
         long permitId,
         PolicyRevision policyRevision,
@@ -1766,6 +2049,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         LocalGrantBucket bucket,
         ResourceScopeKey byteScope,
         List<ResourceScopeKey> scopes,
+        string? throttleSourceKey,
         ClusterResourceGovernor owner) : IResourcePermitMetadata
     {
         private int _concurrencyReleased;
@@ -1781,6 +2065,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         {
             if (Interlocked.Exchange(ref _concurrencyReleased, 1) == 0)
             {
+                owner.ReleaseAutoThrottleSlot(throttleSourceKey);
                 owner.CompleteHttpConcurrency(bucket, synchronous: true);
             }
         }
@@ -1789,6 +2074,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         {
             if (Interlocked.Exchange(ref _concurrencyReleased, 1) == 0)
             {
+                owner.ReleaseAutoThrottleSlot(throttleSourceKey);
                 owner.CompleteHttpConcurrency(bucket, synchronous: true);
             }
 
@@ -1802,6 +2088,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         {
             if (Interlocked.Exchange(ref _concurrencyReleased, 1) == 0)
             {
+                owner.ReleaseAutoThrottleSlot(throttleSourceKey);
                 await owner.CompleteHttpConcurrencyAsync(bucket).ConfigureAwait(false);
             }
 
@@ -1835,6 +2122,8 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         private long _totalWaitCount;
         private long _cumulativeWaitTicks;
         private int _lastCondition;
+
+        public long CurrentWaiting => Math.Max(0L, Volatile.Read(ref _currentWaiting));
 
         public long BeginWait(KnownWaitCondition condition)
         {

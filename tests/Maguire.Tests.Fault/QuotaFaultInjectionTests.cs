@@ -32,8 +32,7 @@ public sealed class QuotaFaultInjectionTests
 
         public static async ValueTask<EphemeralPgDb> CreateAsync(CancellationToken ct)
         {
-            string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-                ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+            string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct).ConfigureAwait(false);
             string dbName = $"maguire_qfault_{Guid.NewGuid():N}"[..27];
 
             await using (NpgsqlConnection admin = new(adminConn))
@@ -80,8 +79,9 @@ public sealed class QuotaFaultInjectionTests
             GrantTtl: TimeSpan.FromMilliseconds(150)), ct);
         Assert.Equal(4, w1Grant.GrantedCount);
 
-        // Sweep after TTL expiry: slots MUST move to FrozenInFlight, NOT back to Available!
-        int swept = await authority.SweepExpiredGrantsAsync(DateTimeOffset.UtcNow.AddMilliseconds(300), ct);
+        // Sweep after TTL expiry (anchored to authoritative PG ExpiresAtUtc so host/Docker clock skew never flakes):
+        // slots MUST move to FrozenInFlight, NOT back to Available!
+        int swept = await authority.SweepExpiredGrantsAsync(w1Grant.ExpiresAtUtc.AddMilliseconds(50), ct);
         Assert.Equal(1, swept);
 
         QuotaScopeOccupancy? frozenOcc = await authority.GetScopeOccupancyAsync(globalScope, ct);

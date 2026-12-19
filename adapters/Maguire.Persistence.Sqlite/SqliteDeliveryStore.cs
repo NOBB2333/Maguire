@@ -23,8 +23,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
     /// </summary>
     public SqliteDeliveryStore(string connectionString)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        _connectionString = connectionString;
+        _connectionString = SqliteDatabaseMigrator.NormalizeWalConnectionString(connectionString);
     }
 
     /// <inheritdoc />
@@ -66,7 +65,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(IsolationLevel.Serializable, ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             string? runTenantId = null;
             await using (SqliteCommand runCmd = conn.CreateCommand())
@@ -156,7 +155,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(IsolationLevel.Serializable, ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             List<OutboxEventRecord> claimed = [];
             await using (SqliteCommand cmd = conn.CreateCommand())
@@ -349,7 +348,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(IsolationLevel.Serializable, ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             await using (SqliteCommand checkCmd = conn.CreateCommand())
             {
@@ -492,7 +491,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(IsolationLevel.Serializable, ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             int rows;
             if (targetState == OutboxDeliveryState.Succeeded)
@@ -618,7 +617,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             int rows;
             await using (SqliteCommand upd = conn.CreateCommand())
@@ -682,7 +681,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             int rows;
             await using (SqliteCommand upd = conn.CreateCommand())
@@ -744,7 +743,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             int rows;
             await using (SqliteCommand upd = conn.CreateCommand())
@@ -896,7 +895,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             int inserted;
             await using (SqliteCommand cmd = conn.CreateCommand())
@@ -956,7 +955,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(IsolationLevel.Serializable, ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             int rows;
             await using (SqliteCommand cmd = conn.CreateCommand())
@@ -1111,7 +1110,8 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         {
             _disposed = true;
             _writeGate.Dispose();
-            SqliteConnection.ClearAllPools();
+            using SqliteConnection poolConn = new(_connectionString);
+            SqliteConnection.ClearPool(poolConn);
         }
 
         return ValueTask.CompletedTask;

@@ -5,8 +5,9 @@ using Maguire.Abstractions.Ports;
 namespace Maguire.Frontier;
 
 /// <summary>
-/// Sharded exact key index and bounded hot key cache keyed by 128-bit <see cref="DedupKey.Fingerprint"/>
+/// Sharded exact key index and bounded O(1) LRU hot key cache keyed by 128-bit <see cref="DedupKey.Fingerprint"/>
 /// with collision chains comparing full <see cref="DedupScope"/> and <see cref="DedupKey.CanonicalKeyBytes"/> (<c>R10</c>).
+/// Supports zero-allocation (<c>0 B/op</c>) lookups and O(1) clean removal with zero stale eviction entries.
 /// </summary>
 public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
 {
@@ -19,7 +20,7 @@ public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
     /// Initializes a new <see cref="ShardedExactKeyIndex"/>.
     /// </summary>
     /// <param name="shardCount">Number of partition shards (rounded up to power of two; default 64).</param>
-    /// <param name="maxCapacity">Optional hard upper capacity for bounded hot-cache eviction (<see cref="int.MaxValue"/> if unbounded).</param>
+    /// <param name="maxCapacity">Optional hard upper capacity for bounded LRU hot-cache eviction (<see cref="int.MaxValue"/> if unbounded).</param>
     public ShardedExactKeyIndex(int shardCount = 64, int maxCapacity = int.MaxValue)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(shardCount);
@@ -118,25 +119,31 @@ public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
     private sealed class Shard(int shardCapacity)
     {
         private readonly Lock _gate = new();
-        private readonly Dictionary<UInt128, List<BucketEntry>> _buckets = new();
-        private readonly Queue<(UInt128 Fingerprint, DedupScope Scope, byte[] Bytes)>? _evictionOrder =
-            shardCapacity == int.MaxValue ? null : new Queue<(UInt128, DedupScope, byte[])>();
+        private readonly Dictionary<UInt128, List<LruNode>> _buckets = new();
         private readonly int _shardCapacity = shardCapacity;
+        private readonly bool _isBounded = shardCapacity != int.MaxValue;
+        private LruNode? _lruHead; // Most recently used
+        private LruNode? _lruTail; // Least recently used
         private int _shardCount;
 
         public bool TryGet(in DedupKey key, out GlobalTaskId taskId)
         {
             using (_gate.EnterScope())
             {
-                if (_buckets.TryGetValue(key.Fingerprint, out List<BucketEntry>? chain))
+                if (_buckets.TryGetValue(key.Fingerprint, out List<LruNode>? chain))
                 {
                     ReadOnlySpan<byte> targetSpan = key.CanonicalKeyBytes.Span;
                     for (int i = 0; i < chain.Count; i++)
                     {
-                        BucketEntry entry = chain[i];
-                        if (entry.Scope.Equals(key.Scope) && entry.CanonicalBytes.AsSpan().SequenceEqual(targetSpan))
+                        LruNode node = chain[i];
+                        if (node.Scope.Equals(key.Scope) && node.CanonicalBytes.AsSpan().SequenceEqual(targetSpan))
                         {
-                            taskId = entry.TaskId;
+                            if (_isBounded)
+                            {
+                                MoveToHeadLocked(node);
+                            }
+
+                            taskId = node.TaskId;
                             return true;
                         }
                     }
@@ -151,14 +158,19 @@ public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
         {
             using (_gate.EnterScope())
             {
-                if (_buckets.TryGetValue(key.Fingerprint, out List<BucketEntry>? chain))
+                if (_buckets.TryGetValue(key.Fingerprint, out List<LruNode>? chain))
                 {
                     ReadOnlySpan<byte> targetSpan = key.CanonicalKeyBytes.Span;
                     for (int i = 0; i < chain.Count; i++)
                     {
-                        BucketEntry entry = chain[i];
-                        if (entry.Scope.Equals(key.Scope) && entry.CanonicalBytes.AsSpan().SequenceEqual(targetSpan))
+                        LruNode node = chain[i];
+                        if (node.Scope.Equals(key.Scope) && node.CanonicalBytes.AsSpan().SequenceEqual(targetSpan))
                         {
+                            if (_isBounded)
+                            {
+                                MoveToHeadLocked(node);
+                            }
+
                             added = false;
                             return 0;
                         }
@@ -166,11 +178,11 @@ public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
                 }
                 else
                 {
-                    chain = new List<BucketEntry>(1);
+                    chain = new List<LruNode>(1);
                     _buckets[key.Fingerprint] = chain;
                 }
 
-                int delta = InsertNewEntryLocked(chain, in key, taskId);
+                int delta = InsertNewNodeLocked(chain, in key, taskId);
                 added = true;
                 return delta;
             }
@@ -180,26 +192,31 @@ public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
         {
             using (_gate.EnterScope())
             {
-                if (_buckets.TryGetValue(key.Fingerprint, out List<BucketEntry>? chain))
+                if (_buckets.TryGetValue(key.Fingerprint, out List<LruNode>? chain))
                 {
                     ReadOnlySpan<byte> targetSpan = key.CanonicalKeyBytes.Span;
                     for (int i = 0; i < chain.Count; i++)
                     {
-                        BucketEntry entry = chain[i];
-                        if (entry.Scope.Equals(key.Scope) && entry.CanonicalBytes.AsSpan().SequenceEqual(targetSpan))
+                        LruNode node = chain[i];
+                        if (node.Scope.Equals(key.Scope) && node.CanonicalBytes.AsSpan().SequenceEqual(targetSpan))
                         {
-                            chain[i] = new BucketEntry(entry.Scope, entry.CanonicalBytes, taskId);
+                            node.TaskId = taskId;
+                            if (_isBounded)
+                            {
+                                MoveToHeadLocked(node);
+                            }
+
                             return 0;
                         }
                     }
                 }
                 else
                 {
-                    chain = new List<BucketEntry>(1);
+                    chain = new List<LruNode>(1);
                     _buckets[key.Fingerprint] = chain;
                 }
 
-                return InsertNewEntryLocked(chain, in key, taskId);
+                return InsertNewNodeLocked(chain, in key, taskId);
             }
         }
 
@@ -207,7 +224,7 @@ public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
         {
             using (_gate.EnterScope())
             {
-                if (!_buckets.TryGetValue(key.Fingerprint, out List<BucketEntry>? chain))
+                if (!_buckets.TryGetValue(key.Fingerprint, out List<LruNode>? chain))
                 {
                     return false;
                 }
@@ -215,13 +232,18 @@ public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
                 ReadOnlySpan<byte> targetSpan = key.CanonicalKeyBytes.Span;
                 for (int i = 0; i < chain.Count; i++)
                 {
-                    BucketEntry entry = chain[i];
-                    if (entry.Scope.Equals(key.Scope) && entry.CanonicalBytes.AsSpan().SequenceEqual(targetSpan))
+                    LruNode node = chain[i];
+                    if (node.Scope.Equals(key.Scope) && node.CanonicalBytes.AsSpan().SequenceEqual(targetSpan))
                     {
                         chain.RemoveAt(i);
                         if (chain.Count == 0)
                         {
                             _buckets.Remove(key.Fingerprint);
+                        }
+
+                        if (_isBounded)
+                        {
+                            UnlinkLocked(node);
                         }
 
                         _shardCount--;
@@ -233,53 +255,124 @@ public sealed class ShardedExactKeyIndex : IExactKeyIndex, IMutableKeyCache
             }
         }
 
-        private int InsertNewEntryLocked(List<BucketEntry> chain, in DedupKey key, GlobalTaskId taskId)
+        private int InsertNewNodeLocked(List<LruNode> chain, in DedupKey key, GlobalTaskId taskId)
         {
             int delta = 1;
-            if (_evictionOrder is not null)
+            if (_isBounded)
             {
-                while (_shardCount >= _shardCapacity && _evictionOrder.TryDequeue(out var oldest))
+                while (_shardCount >= _shardCapacity && _lruTail is not null)
                 {
-                    if (RemoveExactLocked(oldest.Fingerprint, oldest.Scope, oldest.Bytes))
-                    {
-                        delta--;
-                    }
+                    LruNode victim = _lruTail;
+                    UnlinkLocked(victim);
+                    RemoveNodeFromBucketLocked(victim);
+                    _shardCount--;
+                    delta--;
                 }
             }
 
+            // Re-fetch or re-insert bucket chain in case eviction removed the same fingerprint bucket.
+            if (!_buckets.TryGetValue(key.Fingerprint, out List<LruNode>? activeChain))
+            {
+                activeChain = chain;
+                _buckets[key.Fingerprint] = activeChain;
+            }
+
             byte[] copiedBytes = key.CanonicalKeyBytes.ToArray();
-            chain.Add(new BucketEntry(key.Scope, copiedBytes, taskId));
+            LruNode created = new(key.Fingerprint, key.Scope, copiedBytes, taskId);
+            activeChain.Add(created);
+            if (_isBounded)
+            {
+                AttachAtHeadLocked(created);
+            }
+
             _shardCount++;
-            _evictionOrder?.Enqueue((key.Fingerprint, key.Scope, copiedBytes));
             return delta;
         }
 
-        private bool RemoveExactLocked(UInt128 fingerprint, DedupScope scope, byte[] bytes)
+        private void RemoveNodeFromBucketLocked(LruNode node)
         {
-            if (!_buckets.TryGetValue(fingerprint, out List<BucketEntry>? chain))
+            if (!_buckets.TryGetValue(node.Fingerprint, out List<LruNode>? chain))
             {
-                return false;
+                return;
             }
 
             for (int i = 0; i < chain.Count; i++)
             {
-                BucketEntry entry = chain[i];
-                if (entry.Scope.Equals(scope) && ReferenceEquals(entry.CanonicalBytes, bytes))
+                if (ReferenceEquals(chain[i], node))
                 {
                     chain.RemoveAt(i);
                     if (chain.Count == 0)
                     {
-                        _buckets.Remove(fingerprint);
+                        _buckets.Remove(node.Fingerprint);
                     }
 
-                    _shardCount--;
-                    return true;
+                    return;
                 }
             }
-
-            return false;
         }
 
-        private readonly record struct BucketEntry(DedupScope Scope, byte[] CanonicalBytes, GlobalTaskId TaskId);
+        private void AttachAtHeadLocked(LruNode node)
+        {
+            node.Prev = null;
+            node.Next = _lruHead;
+            if (_lruHead is not null)
+            {
+                _lruHead.Prev = node;
+            }
+            else
+            {
+                _lruTail = node;
+            }
+
+            _lruHead = node;
+        }
+
+        private void UnlinkLocked(LruNode node)
+        {
+            LruNode? prev = node.Prev;
+            LruNode? next = node.Next;
+
+            if (prev is not null)
+            {
+                prev.Next = next;
+            }
+            else
+            {
+                _lruHead = next;
+            }
+
+            if (next is not null)
+            {
+                next.Prev = prev;
+            }
+            else
+            {
+                _lruTail = prev;
+            }
+
+            node.Prev = null;
+            node.Next = null;
+        }
+
+        private void MoveToHeadLocked(LruNode node)
+        {
+            if (ReferenceEquals(_lruHead, node))
+            {
+                return;
+            }
+
+            UnlinkLocked(node);
+            AttachAtHeadLocked(node);
+        }
+
+        private sealed class LruNode(UInt128 fingerprint, DedupScope scope, byte[] canonicalBytes, GlobalTaskId taskId)
+        {
+            public readonly UInt128 Fingerprint = fingerprint;
+            public readonly DedupScope Scope = scope;
+            public readonly byte[] CanonicalBytes = canonicalBytes;
+            public GlobalTaskId TaskId = taskId;
+            public LruNode? Prev;
+            public LruNode? Next;
+        }
     }
 }

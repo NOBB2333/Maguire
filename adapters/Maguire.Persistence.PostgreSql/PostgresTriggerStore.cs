@@ -19,12 +19,14 @@ namespace Maguire.Persistence.PostgreSql;
 /// </summary>
 public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
 {
+    private const int HiLoBlockSize = 64;
     private readonly NpgsqlDataSource _dataSource;
     private readonly bool _ownsDataSource;
     private readonly TimeProvider _timeProvider;
     private readonly int _partitionCount;
     private readonly ISpiderPackageExecutor? _embeddedExecutor;
     private readonly ConcurrentDictionary<InMemoryOpKey, (bool IsOpenApi, bool IsRetryable)> _inMemoryOps = new();
+    private readonly ConcurrentDictionary<string, LocalIdBucket> _idBuckets = new(StringComparer.Ordinal);
     private int _disposed;
 
     /// <summary>
@@ -285,6 +287,14 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
         DateTimeOffset firedAtUtc = request.FiredAtUtc.ToUniversalTime();
         DateTimeOffset? nextFireUtc = request.NextFireAtUtc?.ToUniversalTime();
 
+        // Pre-allocate run and seed task IDs BEFORE opening the write transaction to avoid in-TX id_allocator serialization.
+        long? preallocatedRunId = request.RunRequest is not null && request.RunRequest.RunId is null
+            ? await PreallocateIdAsync("run", ct).ConfigureAwait(false)
+            : null;
+        long? preallocatedSeedTaskId = request.RunRequest is not null
+            ? await PreallocateIdAsync("task", ct).ConfigureAwait(false)
+            : null;
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -532,6 +542,8 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                         await cancelRun.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                     }
 
+                    // O(active) cancel: immediately fence Leased/Running tasks; queued/retry tasks are fenced by
+                    // runtime.run.state = Cancelled and lazily swept without locking millions of queued rows.
                     await using (NpgsqlCommand cancelTasks = new("""
                         UPDATE runtime.task
                         SET state = @cancelled_task_state,
@@ -542,17 +554,14 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                             lease_until = NULL,
                             updated_at = @now
                         WHERE run_id = @run_id
-                          AND state IN (@blocked, @ready, @leased, @running, @retry_wait);
+                          AND state IN (@leased, @running);
                         """, conn, tx))
                     {
                         cancelTasks.Parameters.AddWithValue("@cancelled_task_state", (int)TaskState.Cancelled);
                         cancelTasks.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
                         cancelTasks.Parameters.AddWithValue("@run_id", activeRunId.Value);
-                        cancelTasks.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
-                        cancelTasks.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
                         cancelTasks.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
                         cancelTasks.Parameters.AddWithValue("@running", (int)TaskState.Running);
-                        cancelTasks.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
                         await cancelTasks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                     }
 
@@ -571,7 +580,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                     status = "Fired";
                 }
 
-                RunId allocatedRunId = request.RunRequest.RunId ?? new RunId(await AllocateIdInTxAsync(conn, tx, "run", ct).ConfigureAwait(false));
+                RunId allocatedRunId = request.RunRequest.RunId ?? new RunId(preallocatedRunId!.Value);
                 string? idem = string.IsNullOrWhiteSpace(request.RunRequest.IdempotencyKey)
                     ? null
                     : request.RunRequest.IdempotencyKey.Trim();
@@ -622,6 +631,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                         conn,
                         tx,
                         allocatedRunId,
+                        preallocatedSeedTaskId!.Value,
                         request.PlanId,
                         scheduledUtc,
                         firedAtUtc,
@@ -1007,22 +1017,76 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
         }
     }
 
-    private static async ValueTask<long> AllocateIdInTxAsync(
-        NpgsqlConnection conn,
-        NpgsqlTransaction tx,
-        string idNamespace,
-        CancellationToken ct)
+    private async ValueTask<long> PreallocateIdAsync(string idNamespace, CancellationToken ct)
     {
-        await using NpgsqlCommand cmd = new("""
-            INSERT INTO runtime.id_allocator (namespace, next_id)
-            VALUES (@ns, 2)
-            ON CONFLICT (namespace) DO UPDATE
-                SET next_id = runtime.id_allocator.next_id + 1
-            RETURNING next_id - 1;
-            """, conn, tx);
-        cmd.Parameters.AddWithValue("@ns", idNamespace);
-        object? result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-        return Convert.ToInt64(result, CultureInfo.InvariantCulture);
+        LocalIdBucket bucket = _idBuckets.GetOrAdd(idNamespace, static ns => new LocalIdBucket(ns));
+        if (bucket.TryTakeOneFast(out long fastId))
+        {
+            return fastId;
+        }
+
+        return await bucket.RefillAndTakeOneAsync(_dataSource, HiLoBlockSize, ct).ConfigureAwait(false);
+    }
+
+    private sealed class LocalIdBucket(string idNamespace)
+    {
+        private readonly string _ns = idNamespace;
+        private readonly SemaphoreSlim _gate = new(1, 1);
+        private long _next;
+        private long _endExclusive;
+
+        public bool TryTakeOneFast(out long id)
+        {
+            while (true)
+            {
+                long current = Volatile.Read(ref _next);
+                long limit = Volatile.Read(ref _endExclusive);
+                if (current <= 0 || current >= limit)
+                {
+                    id = 0;
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _next, current + 1, current) == current)
+                {
+                    id = current;
+                    return true;
+                }
+            }
+        }
+
+        public async ValueTask<long> RefillAndTakeOneAsync(NpgsqlDataSource dataSource, int blockSize, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (TryTakeOneFast(out long fast))
+                {
+                    return fast;
+                }
+
+                await using NpgsqlConnection conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+                await using NpgsqlCommand cmd = new("""
+                    INSERT INTO runtime.id_allocator (namespace, next_id)
+                    VALUES (@ns, 1 + @block_size)
+                    ON CONFLICT (namespace) DO UPDATE
+                        SET next_id = runtime.id_allocator.next_id + @block_size
+                    RETURNING next_id - @block_size;
+                    """, conn);
+                cmd.Parameters.AddWithValue("@ns", _ns);
+                cmd.Parameters.AddWithValue("@block_size", (long)blockSize);
+                object? result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                long start = Convert.ToInt64(result, CultureInfo.InvariantCulture);
+
+                Volatile.Write(ref _next, start + 1);
+                Volatile.Write(ref _endExclusive, start + blockSize);
+                return start;
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
     }
 
     private static async ValueTask<(bool IsActive, bool FoundRow, string? ManifestJson, string? OpsMetadataJson)> CheckPinnedVersionActiveInTxAsync(
@@ -1360,6 +1424,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         RunId runId,
+        long taskId,
         string planId,
         DateTimeOffset scheduledUtc,
         DateTimeOffset firedAtUtc,
@@ -1373,7 +1438,6 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
         int configuredPartitionCount,
         CancellationToken ct)
     {
-        long taskId = await AllocateIdInTxAsync(conn, tx, "task", ct).ConfigureAwait(false);
         int partitionCount = Math.Max(1, configuredPartitionCount);
         await using (NpgsqlCommand partCmd = new(
             "SELECT COALESCE(MAX(partition_id) + 1, 1) FROM cluster.partition;",
@@ -1416,10 +1480,9 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             retryPolicy: seedRetryPolicy);
 
         byte[] specBytes = TaskSpecJsonCodec.Serialize(seedSpec);
-        byte[] hash = SHA256.HashData(specBytes);
-        UInt128 fp = BinaryPrimitives.ReadUInt128BigEndian(hash.AsSpan(0, 16));
-        (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(fp);
-        int partitionId = partitionCount == 1 ? 0 : (int)((ulong)fp % (uint)partitionCount);
+        DedupKey seedDedupKey = DedupKeyFingerprint.CreateForTask(runId, seedSpec);
+        (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(seedDedupKey.Fingerprint);
+        int partitionId = partitionCount == 1 ? 0 : (int)((ulong)seedDedupKey.Fingerprint % (uint)partitionCount);
 
         await using (NpgsqlCommand taskCmd = new("""
             INSERT INTO runtime.task (
@@ -1430,7 +1493,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                 spec_json, block_id, block_ordinal, last_error_category, last_error_message, created_at, updated_at)
             VALUES (
                 @task_id, @partition_id, @run_id, NULL, @task_kind, @ready, 0,
-                @now, NULL, NULL, NULL,
+                LEAST(@now, clock_timestamp()), NULL, NULL, NULL,
                 0, NULL, 0, @max_attempts, @business_key,
                 @source_id, @auth_scope, NULL, @target_name, 'plan.trigger',
                 @spec_json, NULL, NULL, NULL, NULL, @now, @now);
@@ -1451,14 +1514,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             await taskCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        DedupScope rootScope = new(
-            runRequest.TenantId,
-            DedupScopeKind.Run,
-            runId.Value.ToString(CultureInfo.InvariantCulture),
-            seedSpec.SourceId,
-            seedSpec.AuthorizationScope,
-            seedSpec.TargetName);
-        string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(rootScope);
+        string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(seedDedupKey.Scope);
 
         await using (NpgsqlCommand keyCmd = new("""
             INSERT INTO frontier.key_index (
@@ -1470,7 +1526,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             keyCmd.Parameters.AddWithValue("@scope", scopeKey);
             keyCmd.Parameters.AddWithValue("@hi", fpHi);
             keyCmd.Parameters.AddWithValue("@lo", fpLo);
-            keyCmd.Parameters.AddWithValue("@key", specBytes);
+            keyCmd.Parameters.AddWithValue("@key", seedDedupKey.CanonicalKeyBytes.ToArray());
             keyCmd.Parameters.AddWithValue("@task_id", taskId);
             keyCmd.Parameters.AddWithValue("@now", firedAtUtc);
             await keyCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);

@@ -204,6 +204,24 @@ public sealed class CronTriggerEngine : ITriggerEngine
         List<DateTimeOffset> dueOccurrences = CollectDueOccurrences(plan, firstDueUtc, nowUtc, tz, excluded);
         if (dueOccurrences.Count == 0)
         {
+            // All due occurrences in [firstDueUtc, nowUtc] were excluded by ExcludedDates:
+            // advance next_fire_at_utc past nowUtc (and complete excluded one-shots) so due polling never loops!
+            DateTimeOffset? nextAfterExcluded = isOneShot
+                ? null
+                : ComputeNextNonExcludedOccurrence(plan, nowUtc, tz, excluded);
+
+            await _store.TryFireOccurrenceAsync(new TriggerFireRequest(
+                plan.PlanId,
+                plan.ScheduleRevision,
+                firstDueUtc,
+                nextAfterExcluded,
+                nowUtc,
+                RunRequest: null,
+                plan.OverlapPolicy,
+                MarkPlanCompleted: isOneShot,
+                SkipStatus: "Skipped",
+                Reason: "ExcludedDate",
+                AdvancePlanCursor: true), ct).ConfigureAwait(false);
             return 0;
         }
 
@@ -447,65 +465,288 @@ public sealed class CronTriggerEngine : ITriggerEngine
         HashSet<DateOnly>? excluded)
     {
         List<DateTimeOffset> results = [];
+        DateTimeOffset startUtc = firstDueUtc.ToUniversalTime();
+        DateTimeOffset endUtc = nowUtc.ToUniversalTime();
 
         if (plan.OneShotAtUtc.HasValue &&
             string.IsNullOrWhiteSpace(plan.CronExpression) &&
             !plan.Interval.HasValue)
         {
-            if (firstDueUtc <= nowUtc && !IsExcluded(firstDueUtc, tz, excluded))
+            if (startUtc <= endUtc && !IsExcluded(startUtc, tz, excluded))
             {
-                results.Add(firstDueUtc);
+                results.Add(startUtc);
             }
 
             return results;
         }
+
+        int safetyCap = Math.Max(64, plan.MaxCatchUpCount * 4);
+        bool needLatestCoalesced = plan.MisfirePolicy == MisfirePolicy.FireOnceCoalesced;
 
         if (!string.IsNullOrWhiteSpace(plan.CronExpression))
         {
             CronExpression cron = ParseCron(plan.CronExpression);
-            int safetyCap = Math.Max(64, plan.MaxCatchUpCount * 4);
-            foreach (DateTimeOffset occ in cron.GetOccurrences(
-                firstDueUtc.ToUniversalTime(),
-                nowUtc.ToUniversalTime(),
-                tz,
-                fromInclusive: true,
-                toInclusive: true))
+            if (needLatestCoalesced)
             {
-                DateTimeOffset utcOcc = occ.ToUniversalTime();
-                if (!IsExcluded(utcOcc, tz, excluded))
+                // Ensure long downtime fires the TRUE LATEST due occurrence <= nowUtc (never truncated by safetyCap!),
+                // using exponentially expanding backward lookback windows and O(1) excluded-day jumping.
+                DateTimeOffset? latest = FindLatestDueCronOccurrence(cron, startUtc, endUtc, tz, excluded);
+                if (latest.HasValue)
                 {
-                    results.Add(utcOcc);
-                    if (results.Count >= safetyCap)
+                    CollectBoundedCronWindow(cron, startUtc, latest.Value, tz, excluded, safetyCap - 1, results);
+                    if (results.Count == 0 || results[^1] != latest.Value)
                     {
-                        break;
+                        results.Add(latest.Value);
                     }
                 }
             }
-
-            if (results.Count == 0 && firstDueUtc <= nowUtc && !IsExcluded(firstDueUtc, tz, excluded))
+            else
             {
-                results.Add(firstDueUtc);
+                CollectBoundedCronWindow(cron, startUtc, endUtc, tz, excluded, safetyCap, results);
+            }
+
+            if (results.Count == 0 && startUtc <= endUtc && !IsExcluded(startUtc, tz, excluded))
+            {
+                results.Add(startUtc);
             }
 
             return results;
         }
 
-        if (plan.Interval is TimeSpan interval)
+        if (plan.Interval is TimeSpan interval && interval > TimeSpan.Zero)
         {
-            int safetyCap = Math.Max(64, plan.MaxCatchUpCount * 4);
-            DateTimeOffset cursor = firstDueUtc.ToUniversalTime();
-            while (cursor <= nowUtc && results.Count < safetyCap)
+            if (needLatestCoalesced && startUtc <= endUtc)
             {
-                if (!IsExcluded(cursor, tz, excluded))
+                // Compute the EXACT latest due interval occurrence in O(1) arithmetic regardless of downtime duration.
+                long totalSteps = (endUtc - startUtc).Ticks / interval.Ticks;
+                DateTimeOffset latestCandidate = startUtc.AddTicks(totalSteps * interval.Ticks);
+                DateTimeOffset? latestNonExcluded = FindLatestNonExcludedIntervalOccurrence(
+                    startUtc,
+                    latestCandidate,
+                    interval,
+                    tz,
+                    excluded);
+
+                if (latestNonExcluded.HasValue)
                 {
-                    results.Add(cursor);
+                    long latestSteps = (latestNonExcluded.Value - startUtc).Ticks / interval.Ticks;
+                    long tailStartStep = Math.Max(0, latestSteps - (safetyCap - 1));
+                    DateTimeOffset cursor = startUtc.AddTicks(tailStartStep * interval.Ticks);
+                    while (cursor < latestNonExcluded.Value && results.Count < safetyCap - 1)
+                    {
+                        if (!IsExcluded(cursor, tz, excluded))
+                        {
+                            results.Add(cursor);
+                        }
+
+                        cursor = cursor.Add(interval);
+                    }
+
+                    results.Add(latestNonExcluded.Value);
                 }
 
-                cursor = cursor.Add(interval);
+                return results;
+            }
+
+            DateTimeOffset cur = startUtc;
+            while (cur <= endUtc && results.Count < safetyCap)
+            {
+                if (!IsExcluded(cur, tz, excluded))
+                {
+                    results.Add(cur);
+                }
+
+                cur = cur.Add(interval);
             }
         }
 
         return results;
+    }
+
+    private static void CollectBoundedCronWindow(
+        CronExpression cron,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        TimeZoneInfo tz,
+        HashSet<DateOnly>? excluded,
+        int maxCount,
+        List<DateTimeOffset> destination)
+    {
+        if (maxCount <= 0 || fromUtc > toUtc)
+        {
+            return;
+        }
+
+        DateTimeOffset cursor = fromUtc;
+        bool inclusive = true;
+        int guard = 0;
+        while (destination.Count < maxCount && guard++ < MaxExclusionSkipIterations + maxCount)
+        {
+            DateTimeOffset? next = cron.GetNextOccurrence(cursor, tz, inclusive);
+            if (!next.HasValue)
+            {
+                break;
+            }
+
+            DateTimeOffset utcNext = next.Value.ToUniversalTime();
+            if (utcNext > toUtc)
+            {
+                break;
+            }
+
+            if (IsExcluded(utcNext, tz, excluded))
+            {
+                cursor = GetEndOfExcludedLocalDayUtc(utcNext, tz);
+                inclusive = false;
+                continue;
+            }
+
+            destination.Add(utcNext);
+            cursor = utcNext;
+            inclusive = false;
+        }
+    }
+
+    private static DateTimeOffset? FindLatestDueCronOccurrence(
+        CronExpression cron,
+        DateTimeOffset firstDueUtc,
+        DateTimeOffset nowUtc,
+        TimeZoneInfo tz,
+        HashSet<DateOnly>? excluded)
+    {
+        if (firstDueUtc > nowUtc)
+        {
+            return null;
+        }
+
+        // Walk BACKWARDS in bounded local-day slices from nowUtc down to firstDueUtc:
+        // - Excluded local days are skipped in O(1) without calling Cronos.
+        // - On a non-excluded day, probe backwards in sub-day windows (1h -> full day) so even 6-field
+        //   second-granularity crons (* * * * * *) find the exact latest due occurrence in microseconds
+        //   instead of scanning millions of forward ticks!
+        const int maxBackwardDaySlices = 1500; // > 4 years (covers leap-year Feb 29)
+        DateTimeOffset sliceEnd = nowUtc;
+
+        for (int daySlice = 0; daySlice < maxBackwardDaySlices && sliceEnd >= firstDueUtc; daySlice++)
+        {
+            DateTimeOffset dayStartUtc = GetStartOfLocalDayUtc(sliceEnd, tz);
+            if (IsExcluded(sliceEnd, tz, excluded))
+            {
+                sliceEnd = dayStartUtc.AddTicks(-1);
+                continue;
+            }
+
+            DateTimeOffset boundedDayStart = dayStartUtc > firstDueUtc ? dayStartUtc : firstDueUtc;
+
+            // Fast trailing 1-hour probe first (caps 6-field second crons to <= 3,600 iterations on hit).
+            DateTimeOffset oneHourBack = sliceEnd.AddHours(-1);
+            DateTimeOffset fastStart = oneHourBack > boundedDayStart ? oneHourBack : boundedDayStart;
+            DateTimeOffset? latestInFast = ScanLastNonExcludedCronInRange(cron, fastStart, sliceEnd, tz, excluded);
+            if (latestInFast.HasValue)
+            {
+                return latestInFast.Value;
+            }
+
+            if (fastStart > boundedDayStart)
+            {
+                DateTimeOffset? latestInRestOfDay = ScanLastNonExcludedCronInRange(
+                    cron,
+                    boundedDayStart,
+                    fastStart.AddTicks(-1),
+                    tz,
+                    excluded);
+                if (latestInRestOfDay.HasValue)
+                {
+                    return latestInRestOfDay.Value;
+                }
+            }
+
+            if (boundedDayStart <= firstDueUtc)
+            {
+                return null;
+            }
+
+            sliceEnd = dayStartUtc.AddTicks(-1);
+        }
+
+        // Fallback only for ultra-sparse crons with > 4 years between occurrences: scan forward with O(1) excluded-day skips.
+        if (sliceEnd >= firstDueUtc)
+        {
+            return ScanLastNonExcludedCronInRange(cron, firstDueUtc, sliceEnd, tz, excluded);
+        }
+
+        return null;
+    }
+
+    private static DateTimeOffset? ScanLastNonExcludedCronInRange(
+        CronExpression cron,
+        DateTimeOffset rangeStartUtc,
+        DateTimeOffset rangeEndUtc,
+        TimeZoneInfo tz,
+        HashSet<DateOnly>? excluded)
+    {
+        DateTimeOffset? latest = null;
+        DateTimeOffset cursor = rangeStartUtc;
+        bool inclusive = true;
+
+        while (cursor <= rangeEndUtc)
+        {
+            DateTimeOffset? next = cron.GetNextOccurrence(cursor, tz, inclusive);
+            if (!next.HasValue)
+            {
+                break;
+            }
+
+            DateTimeOffset utcNext = next.Value.ToUniversalTime();
+            if (utcNext > rangeEndUtc)
+            {
+                break;
+            }
+
+            if (IsExcluded(utcNext, tz, excluded))
+            {
+                cursor = GetEndOfExcludedLocalDayUtc(utcNext, tz);
+                inclusive = false;
+                continue;
+            }
+
+            latest = utcNext;
+            cursor = utcNext;
+            inclusive = false;
+        }
+
+        return latest;
+    }
+
+    private static DateTimeOffset? FindLatestNonExcludedIntervalOccurrence(
+        DateTimeOffset firstDueUtc,
+        DateTimeOffset latestCandidateUtc,
+        TimeSpan interval,
+        TimeZoneInfo tz,
+        HashSet<DateOnly>? excluded)
+    {
+        DateTimeOffset cursor = latestCandidateUtc;
+        for (int i = 0; i < MaxExclusionSkipIterations && cursor >= firstDueUtc; i++)
+        {
+            if (!IsExcluded(cursor, tz, excluded))
+            {
+                return cursor;
+            }
+
+            // Jump back past the excluded local day in O(1) using DST-safe earliest UTC start of local day.
+            DateTimeOffset dayStartUtc = GetStartOfLocalDayUtc(cursor, tz);
+            DateTimeOffset targetBeforeDay = dayStartUtc.AddTicks(-1);
+            if (targetBeforeDay < firstDueUtc)
+            {
+                return null;
+            }
+
+            long alignedStep = (targetBeforeDay - firstDueUtc).Ticks / interval.Ticks;
+            DateTimeOffset nextCursor = firstDueUtc.AddTicks(alignedStep * interval.Ticks);
+            cursor = nextCursor < cursor ? nextCursor : cursor - interval;
+        }
+
+        return null;
     }
 
     private static DateTimeOffset? ComputeInitialNextFire(TriggerPlanSpec plan, DateTimeOffset nowUtc)
@@ -558,28 +799,76 @@ public sealed class CronTriggerEngine : ITriggerEngine
             return null;
         }
 
-        if (plan.Interval is TimeSpan interval)
+        if (plan.Interval is TimeSpan interval && interval > TimeSpan.Zero)
         {
+            DateTimeOffset anchorUtc = cursor;
+            DateTimeOffset candidate = anchorUtc.Add(interval);
             for (int i = 0; i < MaxExclusionSkipIterations; i++)
             {
-                cursor = cursor.Add(interval);
-                if (!IsExcluded(cursor, tz, excluded))
+                if (!IsExcluded(candidate, tz, excluded))
                 {
-                    return cursor;
+                    return candidate;
                 }
+
+                // Jump directly past the excluded local day in O(1) arithmetic while staying aligned to anchorUtc + k * interval
+                // so high-frequency (< 86.4s) intervals never exhaust MaxExclusionSkipIterations!
+                DateTimeOffset endOfExcludedDayUtc = GetEndOfExcludedLocalDayUtc(candidate, tz);
+                long deltaTicks = (endOfExcludedDayUtc - anchorUtc).Ticks;
+                long steps = deltaTicks >= 0 ? (deltaTicks / interval.Ticks) + 1 : 1;
+                DateTimeOffset jumped = anchorUtc.AddTicks(checked(steps * interval.Ticks));
+                candidate = jumped > candidate ? jumped : candidate.Add(interval);
             }
         }
 
         return null;
     }
 
+    private static DateTimeOffset GetStartOfLocalDayUtc(DateTimeOffset utcTimestamp, TimeZoneInfo tz)
+    {
+        DateTimeOffset local = TimeZoneInfo.ConvertTime(utcTimestamp, tz);
+        return ResolveEarliestUtcForLocalMidnight(local.Date, tz);
+    }
+
     private static DateTimeOffset GetEndOfExcludedLocalDayUtc(DateTimeOffset utcTimestamp, TimeZoneInfo tz)
     {
         DateTimeOffset local = TimeZoneInfo.ConvertTime(utcTimestamp, tz);
         DateTime nextLocalMidnight = local.Date.AddDays(1);
-        TimeSpan offset = tz.GetUtcOffset(nextLocalMidnight);
-        DateTimeOffset nextDayUtc = new DateTimeOffset(nextLocalMidnight, offset).ToUniversalTime();
-        return nextDayUtc.AddTicks(-1);
+        DateTimeOffset earliestNextDayUtc = ResolveEarliestUtcForLocalMidnight(nextLocalMidnight, tz);
+        return earliestNextDayUtc.AddTicks(-1);
+    }
+
+    private static DateTimeOffset ResolveEarliestUtcForLocalMidnight(DateTime localMidnight, TimeZoneInfo tz)
+    {
+        DateTime unspecified = DateTime.SpecifyKind(localMidnight, DateTimeKind.Unspecified);
+
+        // Handle spring-forward DST gap at 00:00 (e.g., America/Havana, America/Santiago) by advancing to first valid instant.
+        DateTime validLocal = unspecified;
+        while (tz.IsInvalidTime(validLocal))
+        {
+            validLocal = validLocal.AddMinutes(1);
+        }
+
+        // On DST fall-back where local 00:00 occurs twice, the MAXIMUM UTC offset corresponds to the EARLIEST UTC instant
+        // (utc = local - offset), ensuring ambiguous midnight hours on the following day are never skipped!
+        TimeSpan offset;
+        if (tz.IsAmbiguousTime(validLocal))
+        {
+            TimeSpan[] offsets = tz.GetAmbiguousTimeOffsets(validLocal);
+            offset = offsets[0];
+            for (int i = 1; i < offsets.Length; i++)
+            {
+                if (offsets[i] > offset)
+                {
+                    offset = offsets[i];
+                }
+            }
+        }
+        else
+        {
+            offset = tz.GetUtcOffset(validLocal);
+        }
+
+        return new DateTimeOffset(validLocal, offset).ToUniversalTime();
     }
 
     private static CreateRunRequest BuildRunRequest(TriggerPlanSpec plan, DateTimeOffset scheduledUtc)
@@ -617,7 +906,25 @@ public sealed class CronTriggerEngine : ITriggerEngine
             return TimeZoneInfo.Utc;
         }
 
-        return TimeZoneInfo.FindSystemTimeZoneById(timeZoneId.Trim());
+        string trimmed = timeZoneId.Trim();
+        if (TimeZoneInfo.TryFindSystemTimeZoneById(trimmed, out TimeZoneInfo? direct))
+        {
+            return direct;
+        }
+
+        if (TimeZoneInfo.TryConvertIanaIdToWindowsId(trimmed, out string? windowsId) &&
+            TimeZoneInfo.TryFindSystemTimeZoneById(windowsId, out TimeZoneInfo? winTz))
+        {
+            return winTz;
+        }
+
+        if (TimeZoneInfo.TryConvertWindowsIdToIanaId(trimmed, out string? ianaId) &&
+            TimeZoneInfo.TryFindSystemTimeZoneById(ianaId, out TimeZoneInfo? ianaTz))
+        {
+            return ianaTz;
+        }
+
+        throw new TimeZoneNotFoundException($"The time zone ID '{trimmed}' was not found on the local computer.");
     }
 
     private static bool IsExcluded(DateTimeOffset utcTimestamp, TimeZoneInfo tz, HashSet<DateOnly>? excluded)

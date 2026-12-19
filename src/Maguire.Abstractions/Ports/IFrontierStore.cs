@@ -85,11 +85,13 @@ public sealed record LeaseRenewResult(
 /// <param name="AttemptEpoch">Worker attempt epoch fence.</param>
 /// <param name="ExpectedRunGeneration">Expected run generation fence.</param>
 /// <param name="Outcome">Attempt outcome and accumulated effects.</param>
+/// <param name="IdempotencyKey">Optional caller-supplied idempotency key allowing safe retry replay after post-commit network drops.</param>
 public sealed record CommitBatchItem(
     GlobalTaskId TaskId,
     AttemptEpoch AttemptEpoch,
     RunGeneration ExpectedRunGeneration,
-    AttemptOutcome Outcome);
+    AttemptOutcome Outcome,
+    string? IdempotencyKey = null);
 
 /// <summary>
 /// Per-item commit confirmation returned by <see cref="IFrontierStore.CommitBatchAsync"/>.

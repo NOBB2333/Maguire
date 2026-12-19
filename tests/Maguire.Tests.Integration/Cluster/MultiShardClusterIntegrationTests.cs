@@ -23,8 +23,7 @@ public sealed class MultiShardClusterIntegrationTests
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbShard0 = $"maguire_test_s0_{Guid.NewGuid():N}"[..27];
         string dbShard1 = $"maguire_test_s1_{Guid.NewGuid():N}"[..27];
 
@@ -317,8 +316,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task CommitBatchFencedAsync_With_Stale_Parent_Epoch_Or_Mixed_Batch_Preserves_CrossShard_Atomicity_R04_R15()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbShard0 = $"maguire_test_q04_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbShard0, ct);
 
@@ -450,8 +448,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task CommitBatchFencedAsync_Rejects_CrossPartition_Fence_EmptyItems_And_PermanentFailure_Transfers_Q04()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbShard0 = $"maguire_test_q04ce_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbShard0, ct);
 
@@ -577,8 +574,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task WorkerIncarnationTakeover_Fences_OldIncarnation_Heartbeat_PartitionRenew_TaskRenew_Commit_And_Transfers()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbShard0 = $"maguire_inc_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbShard0, ct);
 
@@ -727,8 +723,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task SupersededWorkerIncarnation_Rejected_With_ZeroSideEffects_On_Both_ClaimAsync_And_ClaimFencedAsync_P0_1A()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbShard0 = $"maguire_p01a_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbShard0, ct);
 
@@ -873,8 +868,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task Concurrent_IncarnationRegistration_And_ClaimFenced_Never_Deadlocks_Or_Grants_Superseded_Attempt_P0_1A()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbShard0 = $"maguire_p01a_race_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbShard0, ct);
 
@@ -1081,8 +1075,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task ClusterAuthority_Enforces_WorkerRegistration_And_PartitionOwnership_Across_Plain_And_Fenced_Ports()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_auth_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -1283,8 +1276,7 @@ public sealed class MultiShardClusterIntegrationTests
         string mode)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_test_aba_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -1525,8 +1517,7 @@ public sealed class MultiShardClusterIntegrationTests
         bool fenced)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_test_exp_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -1657,8 +1648,7 @@ public sealed class MultiShardClusterIntegrationTests
         string mode)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_test_jnl_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -1806,8 +1796,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task Write_BlockedPastPartitionLeaseExpiry_By_ConcurrentRowLock_Rejects_With_Zero_Writes(string mode)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_test_wexp_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -2078,8 +2067,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task CommitBatch_MixedPartitions_BlockedPastOnePartitionExpiry_CommitsOnlyUnexpiredPartition()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_test_mixp_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -2221,8 +2209,7 @@ public sealed class MultiShardClusterIntegrationTests
     public async Task AdvanceRebalance_Rejects_CommittedOwner_And_NewEpoch_On_PreCutover_Transitions_And_CutsOver_Strictly_Once()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_test_precut_{Guid.NewGuid():N}"[..27];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 

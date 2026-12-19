@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Ports;
 
@@ -57,7 +58,7 @@ public enum SchedulingPriorityBucket
 }
 
 /// <summary>
-/// Options configuring <see cref="HierarchicalDrrScheduler{TItem}"/> quanta, ageing, and realtime share.
+/// Options configuring <see cref="HierarchicalDrrScheduler{TItem}"/> quanta, ageing, realtime share, and bounded memory limits (<c>P18</c>).
 /// </summary>
 public sealed class HierarchicalDrrOptions
 {
@@ -81,6 +82,16 @@ public sealed class HierarchicalDrrOptions
     /// so realtime traffic cannot starve batch runs (defaults to 4).
     /// </summary>
     public int RealtimeMaxConsecutiveTurns { get; init; } = 4;
+
+    /// <summary>
+    /// Gets or sets the hard upper bound on total queued items across all levels (defaults to 1,000,000; P18).
+    /// </summary>
+    public int MaxTotalQueued { get; init; } = 1_000_000;
+
+    /// <summary>
+    /// Gets or sets the hard upper bound on live registered leaf source queues across batch and realtime trees (defaults to 65,536; P18).
+    /// </summary>
+    public int MaxRegisteredQueues { get; init; } = 65_536;
 }
 
 /// <summary>
@@ -98,9 +109,10 @@ public readonly record struct DrrScheduleEntry<TItem>(
     TItem Item);
 
 /// <summary>
-/// Multi-level Deficit Round Robin scheduler across <c>Tenant -&gt; Solution -&gt; Spider -&gt; Run -&gt; TaskClass</c>
+/// Multi-level Deficit Round Robin scheduler across <c>Tenant -&gt; Solution -&gt; Spider -&gt; Run -&gt; TaskClass -&gt; SourceBucket</c>
 /// with cross-cutting source eligibility filtering (zero head-of-line blocking), cost-normalized quanta,
-/// bounded realtime reservation, and O(1) priority-bucket ageing (<c>TECHNICAL-SPEC.md</c> §8.2, §8.4, <c>P02</c>, <c>P14</c>).
+/// bounded realtime reservation with O(sources) eligibility skipping, O(1) priority-bucket ageing,
+/// and automatic empty-node pruning (<c>TECHNICAL-SPEC.md</c> §8.2, §8.4, <c>P02</c>, <c>P14</c>, <c>P18</c>).
 /// </summary>
 public sealed class HierarchicalDrrScheduler<TItem>
 {
@@ -110,12 +122,15 @@ public sealed class HierarchicalDrrScheduler<TItem>
     private readonly Dictionary<TenantId, TenantNode> _tenants = new();
     private readonly List<TenantNode> _activeTenants = [];
     private readonly Dictionary<ResourceScopeKey, int> _scopeWeights = new();
-    private readonly Dictionary<TenantId, Queue<RealtimeLeafItem>> _realtimeByTenant = new();
-    private readonly List<TenantId> _activeRealtimeTenants = [];
+    private readonly Dictionary<long, int> _runWeights = new();
+    private readonly Dictionary<TenantId, RealtimeTenantNode> _realtimeByTenant = new();
+    private readonly List<RealtimeTenantNode> _activeRealtimeTenants = [];
     private int _tenantCursor;
     private int _realtimeTenantCursor;
     private int _consecutiveRealtimeTurns;
     private int _count;
+    private int _registeredQueues;
+    private int _trackedRunNodes;
 
     /// <summary>
     /// Initializes a new <see cref="HierarchicalDrrScheduler{TItem}"/>.
@@ -126,6 +141,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.BaseQuantum);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxDeficitMultiplier);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.RealtimeMaxConsecutiveTurns);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxTotalQueued);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxRegisteredQueues);
         if (_options.AgeingInterval <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "AgeingInterval must be positive.");
@@ -149,6 +166,48 @@ public sealed class HierarchicalDrrScheduler<TItem>
     }
 
     /// <summary>
+    /// Gets the current number of live registered leaf source queues across batch and realtime trees (P18 diagnostic).
+    /// </summary>
+    public int RegisteredQueueCount
+    {
+        get
+        {
+            using (_gate.EnterScope())
+            {
+                return _registeredQueues;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the current number of live tracked <c>RunNode</c> instances in memory (P18 diagnostic; drops to 0 when drained).
+    /// </summary>
+    public int TrackedRunNodeCount
+    {
+        get
+        {
+            using (_gate.EnterScope())
+            {
+                return _trackedRunNodes;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the current number of live tracked tenant nodes across batch and realtime trees (P18 diagnostic).
+    /// </summary>
+    public int TrackedTenantNodeCount
+    {
+        get
+        {
+            using (_gate.EnterScope())
+            {
+                return _tenants.Count + _realtimeByTenant.Count;
+            }
+        }
+    }
+
+    /// <summary>
     /// Configures a relative DRR weight (<c>&gt;= 1</c>) for a hierarchical scope.
     /// </summary>
     public void SetScopeWeight(ResourceScopeKey scope, int weight)
@@ -157,13 +216,30 @@ public sealed class HierarchicalDrrScheduler<TItem>
         using (_gate.EnterScope())
         {
             _scopeWeights[scope] = weight;
+            if (scope.Kind == ResourceScopeKind.Run &&
+                long.TryParse(scope.ScopeId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long numericRunId))
+            {
+                _runWeights[numericRunId] = weight;
+            }
         }
     }
 
     /// <summary>
-    /// Enqueues an item into the hierarchical DRR structure.
+    /// Enqueues an item into the hierarchical DRR structure, enforcing bounded <c>MaxTotalQueued</c> and <c>MaxRegisteredQueues</c> caps.
     /// </summary>
     public void Enqueue(in DrrScheduleEntry<TItem> entry, long? monotonicTimestamp = null)
+    {
+        if (!TryEnqueue(in entry, monotonicTimestamp))
+        {
+            throw new InvalidOperationException(
+                $"HierarchicalDrrScheduler capacity exceeded (Count={Count}/{_options.MaxTotalQueued}, Queues={RegisteredQueueCount}/{_options.MaxRegisteredQueues}).");
+        }
+    }
+
+    /// <summary>
+    /// Attempts to enqueue an item into the hierarchical DRR structure without throwing when bounded caps are reached.
+    /// </summary>
+    public bool TryEnqueue(in DrrScheduleEntry<TItem> entry, long? monotonicTimestamp = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(entry.SourceId);
         int cost = Math.Max(1, entry.EstimatedCost);
@@ -172,21 +248,33 @@ public sealed class HierarchicalDrrScheduler<TItem>
 
         using (_gate.EnterScope())
         {
-            _count++;
+            if (_count >= _options.MaxTotalQueued)
+            {
+                return false;
+            }
+
             if (entry.TaskClass == DrrTaskClass.Realtime)
             {
-                if (!_realtimeByTenant.TryGetValue(entry.TenantId, out Queue<RealtimeLeafItem>? rtQueue))
+                bool needsNewSourceBucket = !_realtimeByTenant.TryGetValue(entry.TenantId, out RealtimeTenantNode? rtNode) ||
+                                            !rtNode.ContainsSource(entry.SourceId);
+                if (needsNewSourceBucket && _registeredQueues >= _options.MaxRegisteredQueues)
                 {
-                    rtQueue = new Queue<RealtimeLeafItem>();
-                    _realtimeByTenant[entry.TenantId] = rtQueue;
+                    return false;
                 }
 
-                if (rtQueue.Count == 0)
+                if (rtNode is null)
                 {
-                    _activeRealtimeTenants.Add(entry.TenantId);
+                    rtNode = new RealtimeTenantNode(entry.TenantId);
+                    _realtimeByTenant[entry.TenantId] = rtNode;
                 }
 
-                rtQueue.Enqueue(new RealtimeLeafItem(
+                if (!rtNode.IsActive)
+                {
+                    rtNode.IsActive = true;
+                    _activeRealtimeTenants.Add(rtNode);
+                }
+
+                if (rtNode.Enqueue(new RealtimeLeafItem(
                     entry.TenantId,
                     entry.SolutionId,
                     entry.SpiderId,
@@ -195,11 +283,23 @@ public sealed class HierarchicalDrrScheduler<TItem>
                     cost,
                     entry.Priority,
                     nowTicks,
-                    entry.Item));
-                return;
+                    entry.Item)))
+                {
+                    _registeredQueues++;
+                }
+
+                _count++;
+                return true;
             }
 
-            if (!_tenants.TryGetValue(entry.TenantId, out TenantNode? tenant))
+            bool needsNewBatchSource = !_tenants.TryGetValue(entry.TenantId, out TenantNode? tenant) ||
+                                       !tenant.ContainsLeafSource(entry.SolutionId, entry.SpiderId, entry.RunId, entry.TaskClass, entry.SourceId);
+            if (needsNewBatchSource && _registeredQueues >= _options.MaxRegisteredQueues)
+            {
+                return false;
+            }
+
+            if (tenant is null)
             {
                 tenant = new TenantNode(entry.TenantId);
                 _tenants[entry.TenantId] = tenant;
@@ -211,12 +311,22 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 _activeTenants.Add(tenant);
             }
 
-            tenant.Enqueue(entry.SolutionId, entry.SpiderId, entry.RunId, entry.TaskClass, leafItem);
+            tenant.Enqueue(
+                entry.SolutionId,
+                entry.SpiderId,
+                entry.RunId,
+                entry.TaskClass,
+                leafItem,
+                ref _trackedRunNodes,
+                ref _registeredQueues);
+            _count++;
+            return true;
         }
     }
 
     /// <summary>
     /// Attempts to dequeue the next fair, cost-eligible, and source-eligible item without blocking on saturated sources.
+    /// Automatically prunes emptied tree nodes so memory returns to zero when drained.
     /// </summary>
     public bool TryDequeue(
         Func<string, bool>? isSourceEligible,
@@ -257,7 +367,6 @@ public sealed class HierarchicalDrrScheduler<TItem>
 
             if (_activeTenants.Count == 0)
             {
-                // Fallback to realtime queue if batch queues are empty even after max consecutive turns.
                 if (TryDequeueEligibleFromRealtime(isSourceEligible, out RealtimeLeafItem rtItem))
                 {
                     _count--;
@@ -279,7 +388,6 @@ public sealed class HierarchicalDrrScheduler<TItem>
             }
 
             int tenantCount = _activeTenants.Count;
-            // Allow enough sweeps so every tenant can accumulate up to MaxDeficitMultiplier rounds without starvation.
             int maxVisits = Math.Max(tenantCount * (_options.MaxDeficitMultiplier + 1), tenantCount + 4);
 
             for (int visit = 0; visit < maxVisits && _activeTenants.Count > 0; visit++)
@@ -292,7 +400,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 TenantNode tenant = _activeTenants[_tenantCursor];
                 if (!tenant.TurnActive)
                 {
-                    int tenantWeight = GetWeight(new ResourceScopeKey(ResourceScopeKind.Tenant, tenant.TenantId.Value));
+                    int tenantWeight = GetWeight(tenant.ScopeKey);
                     int quantum = _options.BaseQuantum * tenantWeight;
                     int maxDeficit = quantum * _options.MaxDeficitMultiplier;
                     tenant.Deficit = Math.Min(maxDeficit, tenant.Deficit + quantum);
@@ -306,6 +414,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
                     _ageingIntervalTicks,
                     isSourceEligible,
                     allowOversized,
+                    ref _trackedRunNodes,
+                    ref _registeredQueues,
                     out SolutionId solId,
                     out SpiderId spiderId,
                     out RunId runId,
@@ -380,31 +490,29 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 _realtimeTenantCursor = 0;
             }
 
-            TenantId tenantId = _activeRealtimeTenants[_realtimeTenantCursor];
-            Queue<RealtimeLeafItem> queue = _realtimeByTenant[tenantId];
-            int n = queue.Count;
-            for (int i = 0; i < n; i++)
+            RealtimeTenantNode rtTenant = _activeRealtimeTenants[_realtimeTenantCursor];
+            if (rtTenant.TryDequeueEligible(isSourceEligible, ref _registeredQueues, out item))
             {
-                RealtimeLeafItem candidate = queue.Dequeue();
-                if (isSourceEligible is null || isSourceEligible(candidate.SourceId))
+                if (rtTenant.TotalItems == 0)
                 {
-                    item = candidate;
-                    if (queue.Count == 0)
-                    {
-                        RemoveActiveRealtimeTenantAt(_realtimeTenantCursor);
-                    }
-                    else
-                    {
-                        _realtimeTenantCursor = (_realtimeTenantCursor + 1) % _activeRealtimeTenants.Count;
-                    }
-
-                    return true;
+                    RemoveActiveRealtimeTenantAt(_realtimeTenantCursor);
+                }
+                else
+                {
+                    _realtimeTenantCursor = (_realtimeTenantCursor + 1) % _activeRealtimeTenants.Count;
                 }
 
-                queue.Enqueue(candidate);
+                return true;
             }
 
-            _realtimeTenantCursor = (_realtimeTenantCursor + 1) % _activeRealtimeTenants.Count;
+            if (rtTenant.TotalItems == 0)
+            {
+                RemoveActiveRealtimeTenantAt(_realtimeTenantCursor);
+            }
+            else
+            {
+                _realtimeTenantCursor = (_realtimeTenantCursor + 1) % _activeRealtimeTenants.Count;
+            }
         }
 
         item = default;
@@ -413,6 +521,10 @@ public sealed class HierarchicalDrrScheduler<TItem>
 
     private void RemoveActiveRealtimeTenantAt(int index)
     {
+        RealtimeTenantNode node = _activeRealtimeTenants[index];
+        node.IsActive = false;
+        _realtimeByTenant.Remove(node.TenantId);
+
         int last = _activeRealtimeTenants.Count - 1;
         if (index != last)
         {
@@ -429,11 +541,16 @@ public sealed class HierarchicalDrrScheduler<TItem>
     private int GetWeight(ResourceScopeKey scope) =>
         _scopeWeights.TryGetValue(scope, out int w) ? w : 1;
 
+    private int GetRunWeight(RunId runId) =>
+        _runWeights.TryGetValue(runId.Value, out int w) ? w : 1;
+
     private void RemoveActiveTenantAt(int index)
     {
         TenantNode node = _activeTenants[index];
         node.IsActive = false;
         node.TurnActive = false;
+        _tenants.Remove(node.TenantId);
+
         int last = _activeTenants.Count - 1;
         if (index != last)
         {
@@ -441,11 +558,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
         }
 
         _activeTenants.RemoveAt(last);
-        if (_activeTenants.Count == 0)
-        {
-            _tenantCursor = 0;
-        }
-        else if (_tenantCursor >= _activeTenants.Count)
+        if (_activeTenants.Count == 0 || _tenantCursor >= _activeTenants.Count)
         {
             _tenantCursor = 0;
         }
@@ -469,6 +582,83 @@ public sealed class HierarchicalDrrScheduler<TItem>
         long EnqueuedTicks,
         TItem Item);
 
+    private sealed class RealtimeTenantNode(TenantId tenantId)
+    {
+        private readonly Dictionary<string, Queue<RealtimeLeafItem>> _sources = new(StringComparer.Ordinal);
+        private readonly List<string> _activeSources = [];
+        private int _cursor;
+
+        public TenantId TenantId { get; } = tenantId;
+        public bool IsActive { get; set; }
+        public int TotalItems { get; private set; }
+
+        public bool ContainsSource(string sourceId) => _sources.ContainsKey(sourceId);
+
+        public bool Enqueue(in RealtimeLeafItem item)
+        {
+            bool createdBucket = false;
+            if (!_sources.TryGetValue(item.SourceId, out Queue<RealtimeLeafItem>? queue))
+            {
+                queue = new Queue<RealtimeLeafItem>();
+                _sources[item.SourceId] = queue;
+                _activeSources.Add(item.SourceId);
+                createdBucket = true;
+            }
+
+            queue.Enqueue(item);
+            TotalItems++;
+            return createdBucket;
+        }
+
+        public bool TryDequeueEligible(Func<string, bool>? isSourceEligible, ref int registeredQueues, out RealtimeLeafItem item)
+        {
+            int count = _activeSources.Count;
+            for (int i = 0; i < count && _activeSources.Count > 0; i++)
+            {
+                if (_cursor >= _activeSources.Count)
+                {
+                    _cursor = 0;
+                }
+
+                string sourceId = _activeSources[_cursor];
+                // O(1) source-level skip eliminates O(N) dequeue/re-enqueue loops when a source is saturated!
+                if (isSourceEligible is null || isSourceEligible(sourceId))
+                {
+                    Queue<RealtimeLeafItem> queue = _sources[sourceId];
+                    item = queue.Dequeue();
+                    TotalItems--;
+                    if (queue.Count == 0)
+                    {
+                        _sources.Remove(sourceId);
+                        registeredQueues--;
+                        int last = _activeSources.Count - 1;
+                        if (_cursor != last)
+                        {
+                            _activeSources[_cursor] = _activeSources[last];
+                        }
+
+                        _activeSources.RemoveAt(last);
+                        if (_cursor >= _activeSources.Count)
+                        {
+                            _cursor = 0;
+                        }
+                    }
+                    else
+                    {
+                        _cursor = (_cursor + 1) % _activeSources.Count;
+                    }
+
+                    return true;
+                }
+
+                _cursor = (_cursor + 1) % _activeSources.Count;
+            }
+
+            item = default;
+            return false;
+        }
+    }
+
     private sealed class TenantNode(TenantId tenantId)
     {
         private readonly Dictionary<SolutionId, SolutionNode> _solutions = new();
@@ -476,12 +666,24 @@ public sealed class HierarchicalDrrScheduler<TItem>
         private int _cursor;
 
         public TenantId TenantId { get; } = tenantId;
+        public ResourceScopeKey ScopeKey { get; } = new(ResourceScopeKind.Tenant, tenantId.Value);
         public int Deficit { get; set; }
         public bool TurnActive { get; set; }
         public bool IsActive { get; set; }
         public int TotalItems { get; private set; }
 
-        public void Enqueue(SolutionId solId, SpiderId spiderId, RunId runId, DrrTaskClass taskClass, in LeafItem item)
+        public bool ContainsLeafSource(SolutionId solId, SpiderId spiderId, RunId runId, DrrTaskClass taskClass, string sourceId) =>
+            _solutions.TryGetValue(solId, out SolutionNode? sol) &&
+            sol.ContainsLeafSource(spiderId, runId, taskClass, sourceId);
+
+        public void Enqueue(
+            SolutionId solId,
+            SpiderId spiderId,
+            RunId runId,
+            DrrTaskClass taskClass,
+            in LeafItem item,
+            ref int trackedRunNodes,
+            ref int registeredQueues)
         {
             TotalItems++;
             if (!_solutions.TryGetValue(solId, out SolutionNode? sol))
@@ -496,7 +698,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 _activeSolutions.Add(sol);
             }
 
-            sol.Enqueue(spiderId, runId, taskClass, item);
+            sol.Enqueue(spiderId, runId, taskClass, item, ref trackedRunNodes, ref registeredQueues);
         }
 
         public bool TryPopEligible(
@@ -505,6 +707,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
             long ageingTicks,
             Func<string, bool>? isSourceEligible,
             bool allowOversized,
+            ref int trackedRunNodes,
+            ref int registeredQueues,
             out SolutionId solId,
             out SpiderId spiderId,
             out RunId runId,
@@ -522,7 +726,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 SolutionNode sol = _activeSolutions[_cursor];
                 if (!sol.TurnActive)
                 {
-                    int weight = owner.GetWeight(new ResourceScopeKey(ResourceScopeKind.Solution, sol.SolutionId.Value));
+                    int weight = owner.GetWeight(sol.ScopeKey);
                     int quantum = owner._options.BaseQuantum * weight;
                     sol.Deficit = Math.Min(quantum * owner._options.MaxDeficitMultiplier, sol.Deficit + quantum);
                     sol.TurnActive = true;
@@ -535,12 +739,15 @@ public sealed class HierarchicalDrrScheduler<TItem>
                     ageingTicks,
                     isSourceEligible,
                     allowOversized,
+                    ref trackedRunNodes,
+                    ref registeredQueues,
                     out spiderId,
                     out runId,
                     out taskClass,
                     out item))
                 {
-                    Deficit -= item.EstimatedCost;
+                    int tenantFloor = -(owner._options.BaseQuantum * owner.GetWeight(ScopeKey) * (owner._options.MaxDeficitMultiplier - 1));
+                    Deficit = Math.Max(tenantFloor, Deficit - item.EstimatedCost);
                     TotalItems--;
                     solId = sol.SolutionId;
 
@@ -581,6 +788,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
             SolutionNode node = _activeSolutions[index];
             node.IsActive = false;
             node.TurnActive = false;
+            _solutions.Remove(node.SolutionId);
+
             int last = _activeSolutions.Count - 1;
             if (index != last)
             {
@@ -602,12 +811,23 @@ public sealed class HierarchicalDrrScheduler<TItem>
         private int _cursor;
 
         public SolutionId SolutionId { get; } = solutionId;
+        public ResourceScopeKey ScopeKey { get; } = new(ResourceScopeKind.Solution, solutionId.Value);
         public int Deficit { get; set; }
         public bool TurnActive { get; set; }
         public bool IsActive { get; set; }
         public int TotalItems { get; private set; }
 
-        public void Enqueue(SpiderId spiderId, RunId runId, DrrTaskClass taskClass, in LeafItem item)
+        public bool ContainsLeafSource(SpiderId spiderId, RunId runId, DrrTaskClass taskClass, string sourceId) =>
+            _spiders.TryGetValue(spiderId, out SpiderNode? spider) &&
+            spider.ContainsLeafSource(runId, taskClass, sourceId);
+
+        public void Enqueue(
+            SpiderId spiderId,
+            RunId runId,
+            DrrTaskClass taskClass,
+            in LeafItem item,
+            ref int trackedRunNodes,
+            ref int registeredQueues)
         {
             TotalItems++;
             if (!_spiders.TryGetValue(spiderId, out SpiderNode? spider))
@@ -622,7 +842,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 _activeSpiders.Add(spider);
             }
 
-            spider.Enqueue(runId, taskClass, item);
+            spider.Enqueue(runId, taskClass, item, ref trackedRunNodes, ref registeredQueues);
         }
 
         public bool TryPopEligible(
@@ -632,6 +852,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
             long ageingTicks,
             Func<string, bool>? isSourceEligible,
             bool allowOversized,
+            ref int trackedRunNodes,
+            ref int registeredQueues,
             out SpiderId spiderId,
             out RunId runId,
             out DrrTaskClass taskClass,
@@ -657,7 +879,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 SpiderNode spider = _activeSpiders[_cursor];
                 if (!spider.TurnActive)
                 {
-                    int weight = owner.GetWeight(new ResourceScopeKey(ResourceScopeKind.Spider, spider.SpiderId.Value));
+                    int weight = owner.GetWeight(spider.ScopeKey);
                     int quantum = owner._options.BaseQuantum * weight;
                     spider.Deficit = Math.Min(quantum * owner._options.MaxDeficitMultiplier, spider.Deficit + quantum);
                     spider.TurnActive = true;
@@ -670,11 +892,14 @@ public sealed class HierarchicalDrrScheduler<TItem>
                     ageingTicks,
                     isSourceEligible,
                     allowOversized,
+                    ref trackedRunNodes,
+                    ref registeredQueues,
                     out runId,
                     out taskClass,
                     out item))
                 {
-                    Deficit -= item.EstimatedCost;
+                    int solFloor = -(owner._options.BaseQuantum * owner.GetWeight(ScopeKey) * (owner._options.MaxDeficitMultiplier - 1));
+                    Deficit = Math.Max(solFloor, Deficit - item.EstimatedCost);
                     TotalItems--;
                     spiderId = spider.SpiderId;
 
@@ -714,6 +939,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
             SpiderNode node = _activeSpiders[index];
             node.IsActive = false;
             node.TurnActive = false;
+            _spiders.Remove(node.SpiderId);
+
             int last = _activeSpiders.Count - 1;
             if (index != last)
             {
@@ -735,18 +962,29 @@ public sealed class HierarchicalDrrScheduler<TItem>
         private int _cursor;
 
         public SpiderId SpiderId { get; } = spiderId;
+        public ResourceScopeKey ScopeKey { get; } = new(ResourceScopeKind.Spider, spiderId.Value);
         public int Deficit { get; set; }
         public bool TurnActive { get; set; }
         public bool IsActive { get; set; }
         public int TotalItems { get; private set; }
 
-        public void Enqueue(RunId runId, DrrTaskClass taskClass, in LeafItem item)
+        public bool ContainsLeafSource(RunId runId, DrrTaskClass taskClass, string sourceId) =>
+            _runs.TryGetValue(runId, out RunNode? run) &&
+            run.ContainsLeafSource(taskClass, sourceId);
+
+        public void Enqueue(
+            RunId runId,
+            DrrTaskClass taskClass,
+            in LeafItem item,
+            ref int trackedRunNodes,
+            ref int registeredQueues)
         {
             TotalItems++;
             if (!_runs.TryGetValue(runId, out RunNode? run))
             {
                 run = new RunNode(runId);
                 _runs[runId] = run;
+                trackedRunNodes++;
             }
 
             if (!run.IsActive)
@@ -755,7 +993,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 _activeRuns.Add(run);
             }
 
-            run.Enqueue(taskClass, item);
+            run.Enqueue(taskClass, item, ref registeredQueues);
         }
 
         public bool TryPopEligible(
@@ -765,6 +1003,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
             long ageingTicks,
             Func<string, bool>? isSourceEligible,
             bool allowOversized,
+            ref int trackedRunNodes,
+            ref int registeredQueues,
             out RunId runId,
             out DrrTaskClass taskClass,
             out LeafItem item)
@@ -788,7 +1028,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 RunNode run = _activeRuns[_cursor];
                 if (!run.TurnActive)
                 {
-                    int weight = owner.GetWeight(new ResourceScopeKey(ResourceScopeKind.Run, run.RunId.ToString()));
+                    // Zero-allocation Run weight lookup by numeric RunId (no RunId.ToString() per turn!).
+                    int weight = owner.GetRunWeight(run.RunId);
                     int quantum = owner._options.BaseQuantum * weight;
                     run.Deficit = Math.Min(quantum * owner._options.MaxDeficitMultiplier, run.Deficit + quantum);
                     run.TurnActive = true;
@@ -801,16 +1042,18 @@ public sealed class HierarchicalDrrScheduler<TItem>
                     ageingTicks,
                     isSourceEligible,
                     allowOversized,
+                    ref registeredQueues,
                     out taskClass,
                     out item))
                 {
-                    Deficit -= item.EstimatedCost;
+                    int spiderFloor = -(owner._options.BaseQuantum * owner.GetWeight(ScopeKey) * (owner._options.MaxDeficitMultiplier - 1));
+                    Deficit = Math.Max(spiderFloor, Deficit - item.EstimatedCost);
                     TotalItems--;
                     runId = run.RunId;
 
                     if (run.TotalItems == 0)
                     {
-                        RemoveActiveAt(_cursor);
+                        RemoveActiveAt(_cursor, ref trackedRunNodes);
                     }
                     else if (run.Deficit <= 0)
                     {
@@ -824,7 +1067,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 run.TurnActive = false;
                 if (run.TotalItems == 0)
                 {
-                    RemoveActiveAt(_cursor);
+                    RemoveActiveAt(_cursor, ref trackedRunNodes);
                 }
                 else
                 {
@@ -838,11 +1081,16 @@ public sealed class HierarchicalDrrScheduler<TItem>
             return false;
         }
 
-        private void RemoveActiveAt(int index)
+        private void RemoveActiveAt(int index, ref int trackedRunNodes)
         {
             RunNode node = _activeRuns[index];
             node.IsActive = false;
             node.TurnActive = false;
+            if (_runs.Remove(node.RunId))
+            {
+                trackedRunNodes--;
+            }
+
             int last = _activeRuns.Count - 1;
             if (index != last)
             {
@@ -869,7 +1117,11 @@ public sealed class HierarchicalDrrScheduler<TItem>
         public bool IsActive { get; set; }
         public int TotalItems { get; private set; }
 
-        public void Enqueue(DrrTaskClass taskClass, in LeafItem item)
+        public bool ContainsLeafSource(DrrTaskClass taskClass, string sourceId) =>
+            _classes.TryGetValue(taskClass, out TaskClassNode? cls) &&
+            cls.ContainsSource(sourceId);
+
+        public void Enqueue(DrrTaskClass taskClass, in LeafItem item, ref int registeredQueues)
         {
             TotalItems++;
             if (!_classes.TryGetValue(taskClass, out TaskClassNode? node))
@@ -884,7 +1136,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 _activeClasses.Add(node);
             }
 
-            node.Enqueue(item);
+            node.Enqueue(item, ref registeredQueues);
         }
 
         public bool TryPopEligible(
@@ -894,6 +1146,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
             long ageingTicks,
             Func<string, bool>? isSourceEligible,
             bool allowOversized,
+            ref int registeredQueues,
             out DrrTaskClass taskClass,
             out LeafItem item)
         {
@@ -923,10 +1176,12 @@ public sealed class HierarchicalDrrScheduler<TItem>
                 int budget = allowOversized && Deficit > 0 && cls.Deficit > 0
                     ? int.MaxValue
                     : Math.Min(parentDeficit, Math.Min(Deficit, cls.Deficit));
-                if (cls.TryPopEligible(budget, nowTicks, ageingTicks, isSourceEligible, out item))
+                if (cls.TryPopEligible(budget, nowTicks, ageingTicks, isSourceEligible, ref registeredQueues, out item))
                 {
-                    cls.Deficit -= item.EstimatedCost;
-                    Deficit -= item.EstimatedCost;
+                    int clsFloor = -(owner._options.BaseQuantum * (owner._options.MaxDeficitMultiplier - 1));
+                    int runFloor = -(owner._options.BaseQuantum * owner.GetRunWeight(RunId) * (owner._options.MaxDeficitMultiplier - 1));
+                    cls.Deficit = Math.Max(clsFloor, cls.Deficit - item.EstimatedCost);
+                    Deficit = Math.Max(runFloor, Deficit - item.EstimatedCost);
                     TotalItems--;
                     taskClass = cls.TaskClass;
 
@@ -964,6 +1219,8 @@ public sealed class HierarchicalDrrScheduler<TItem>
             TaskClassNode node = _activeClasses[index];
             node.IsActive = false;
             node.TurnActive = false;
+            _classes.Remove(node.TaskClass);
+
             int last = _activeClasses.Count - 1;
             if (index != last)
             {
@@ -990,13 +1247,16 @@ public sealed class HierarchicalDrrScheduler<TItem>
         public bool IsActive { get; set; }
         public int TotalItems { get; private set; }
 
-        public void Enqueue(in LeafItem item)
+        public bool ContainsSource(string sourceId) => _sources.ContainsKey(sourceId);
+
+        public void Enqueue(in LeafItem item, ref int registeredQueues)
         {
             TotalItems++;
             if (!_sources.TryGetValue(item.SourceId, out SourceBucket? bucket))
             {
                 bucket = new SourceBucket(item.SourceId);
                 _sources[item.SourceId] = bucket;
+                registeredQueues++;
             }
 
             if (!bucket.IsActive)
@@ -1013,6 +1273,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
             long nowTicks,
             long ageingTicks,
             Func<string, bool>? isSourceEligible,
+            ref int registeredQueues,
             out LeafItem item)
         {
             if (budget <= 0)
@@ -1038,7 +1299,7 @@ public sealed class HierarchicalDrrScheduler<TItem>
                         TotalItems--;
                         if (bucket.TotalItems == 0)
                         {
-                            RemoveActiveAt(_cursor);
+                            RemoveActiveAt(_cursor, ref registeredQueues);
                         }
                         else
                         {
@@ -1056,10 +1317,15 @@ public sealed class HierarchicalDrrScheduler<TItem>
             return false;
         }
 
-        private void RemoveActiveAt(int index)
+        private void RemoveActiveAt(int index, ref int registeredQueues)
         {
             SourceBucket node = _activeSources[index];
             node.IsActive = false;
+            if (_sources.Remove(node.SourceId))
+            {
+                registeredQueues--;
+            }
+
             int last = _activeSources.Count - 1;
             if (index != last)
             {

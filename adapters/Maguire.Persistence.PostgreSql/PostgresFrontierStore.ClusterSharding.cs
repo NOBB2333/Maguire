@@ -137,6 +137,8 @@ public sealed partial class PostgresFrontierStore
     {
         ArgumentNullException.ThrowIfNull(transfer);
 
+        PreallocatedIdPool taskIdPool = await PreallocateIdsAsync("task", 1, ct).ConfigureAwait(false);
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -162,12 +164,12 @@ public sealed partial class PostgresFrontierStore
             await ensureRunCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        // Canonical lock order: runtime.run -> frontier.shard_transfer_inbox / runtime.task -> frontier.key_index.
+        // Canonical lock order: runtime.run (FOR SHARE) -> frontier.shard_transfer_inbox / runtime.task -> frontier.key_index.
         await using (NpgsqlCommand lockRunCmd = new("""
             SELECT 1
             FROM runtime.run
             WHERE run_id = @run_id
-            FOR UPDATE;
+            FOR SHARE;
             """, conn, tx))
         {
             lockRunCmd.Parameters.AddWithValue("@run_id", transfer.RunId.Value);
@@ -220,9 +222,11 @@ public sealed partial class PostgresFrontierStore
             tx,
             transfer.RunId,
             [new TaskSubmissionItem(transfer.Task, transfer.DedupKey)],
+            taskIdPool,
             ct).ConfigureAwait(false);
 
-        await IncrementRunCountersAsync(conn, tx, transfer.RunId, 1, dupCount, ct).ConfigureAwait(false);
+        int counterBucket = ComputeCounterShard(transfer.TargetPartitionId.Value, receipts[0].TaskId.Value);
+        await IncrementRunCountersAsync(conn, tx, transfer.RunId, counterBucket, 1, dupCount, ct).ConfigureAwait(false);
 
         TaskSubmissionReceipt receipt = receipts[0];
         await using (NpgsqlCommand inboxUpdateCmd = new("""
@@ -309,6 +313,11 @@ public sealed partial class PostgresFrontierStore
             return Array.Empty<CommitItemResult>();
         }
 
+        int potentialChildCount = CountPotentialChildTasks(items);
+        PreallocatedIdPool childIdPool = potentialChildCount > 0
+            ? await PreallocateIdsAsync("task", potentialChildCount, ct).ConfigureAwait(false)
+            : PreallocatedIdPool.Empty;
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -336,6 +345,7 @@ public sealed partial class PostgresFrontierStore
             conn,
             tx,
             items,
+            childIdPool,
             ct,
             expectedPartitionId: partitionId,
             expectedLeaseOwner: expectedOwner,

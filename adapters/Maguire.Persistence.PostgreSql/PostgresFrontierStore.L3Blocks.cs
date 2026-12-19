@@ -312,8 +312,19 @@ public sealed partial class PostgresFrontierStore
             .ReadRangeAsync(runId, manifest, snapshotBlock.CursorOrdinal, requestedCount, ct)
             .ConfigureAwait(false);
 
+        PreallocatedIdPool taskIdPool = await PreallocateIdsAsync("task", batchSize, ct).ConfigureAwait(false);
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        // Canonical lock order: runtime.run FOR SHARE -> frontier.block FOR UPDATE -> runtime.task.
+        // Abort cleanly without materializing tasks if the Run is already Cancelled, Cancelling, or terminal!
+        RunRecord run = await RequireRunForShareAsync(conn, tx, runId, ct).ConfigureAwait(false);
+        if (RunStateMachine.IsTerminal(run.State) || run.State == RunState.Cancelling)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return new BlockExpansionBatchResult(blockId, snapshotBlock.CursorOrdinal, snapshotBlock.CursorOrdinal, 0, 0, 0, []);
+        }
 
         FrontierBlockRecord authBlock = await ReadBlockInternalAsync(conn, tx, blockId, forUpdate: true, ct).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Frontier block '{blockId}' does not exist.");
@@ -388,6 +399,7 @@ public sealed partial class PostgresFrontierStore
                 tx,
                 runId,
                 toInsert,
+                taskIdPool,
                 blockIds,
                 blockOrdinals,
                 ct).ConfigureAwait(false);
@@ -402,7 +414,8 @@ public sealed partial class PostgresFrontierStore
                 }
             }
 
-            await IncrementRunCountersAsync(conn, tx, runId, toInsert.Count, dedupCount, ct).ConfigureAwait(false);
+            int counterBucket = ComputeCounterShard(0, blockId.Value);
+            await IncrementRunCountersAsync(conn, tx, runId, counterBucket, toInsert.Count, dedupCount, ct).ConfigureAwait(false);
         }
 
         if (_options.BeforeCommitHook is not null)
@@ -779,30 +792,6 @@ public sealed partial class PostgresFrontierStore
             spec.RetryPolicy,
             spec.ParentTaskId);
 
-    private static DedupKey BuildFallbackTaskDedupKey(RunId runId, TaskSpec spec)
-    {
-        string scopeId = spec.DedupPolicy.ScopeKind switch
-        {
-            DedupScopeKind.Run => runId.Value.ToString(CultureInfo.InvariantCulture),
-            DedupScopeKind.Spider => spec.SpiderId.Value,
-            DedupScopeKind.CrossRun => string.IsNullOrWhiteSpace(spec.DedupPolicy.CustomScopeId)
-                ? spec.SpiderId.Value
-                : spec.DedupPolicy.CustomScopeId.Trim(),
-            _ => runId.Value.ToString(CultureInfo.InvariantCulture),
-        };
-
-        DedupScope scope = new(
-            spec.TenantId,
-            spec.DedupPolicy.ScopeKind,
-            scopeId,
-            spec.SourceId,
-            spec.AuthorizationScope,
-            spec.TargetName);
-
-        string raw = $"{spec.Kind}|{spec.TargetName}|{spec.SchemaId}|{spec.BusinessKey}|{spec.DeclarativeRequest?.Method}|{spec.DeclarativeRequest?.RequestUri.OriginalString}";
-        byte[] bytes = Encoding.UTF8.GetBytes(raw);
-        byte[] sha = SHA256.HashData(bytes);
-        UInt128 fp = ((UInt128)BitConverter.ToUInt64(sha, 0) << 64) | BitConverter.ToUInt64(sha, 8);
-        return new DedupKey(scope, bytes, fp);
-    }
+    private static DedupKey BuildFallbackTaskDedupKey(RunId runId, TaskSpec spec) =>
+        DedupKeyFingerprint.CreateForTask(runId, spec);
 }

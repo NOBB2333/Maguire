@@ -143,7 +143,7 @@ public sealed class ResourceGovernanceUnitTests
             RequestTarget.ForSource("src-1", "http://127.0.0.1/ok"),
             worker,
             EstimatedResponseBytes: 512,
-            ConsumeRateToken: false);
+            ConsumeRateToken: true);
 
         IResourcePermit p1 = await governor.AcquireHttpPermitAsync(req, ct);
         // Batch size 6 acquired, 1 used => 5 cached unused locally.
@@ -270,7 +270,7 @@ public sealed class ResourceGovernanceUnitTests
             RequestTarget.ForSource("src-evict", "http://127.0.0.1/item"),
             worker,
             EstimatedResponseBytes: 0,
-            ConsumeRateToken: false);
+            ConsumeRateToken: true);
 
         IResourcePermit p1 = await governor.AcquireHttpPermitAsync(req, ct);
         IResourcePermit p2 = await governor.AcquireHttpPermitAsync(req, ct);
@@ -541,7 +541,7 @@ public sealed class ResourceGovernanceUnitTests
         HttpAdmissionRequest reqA = new(
             new TenantId("t1"), new SolutionId("s1"), new SpiderId("sp1"), new RunId(1),
             RequestTarget.ForSource("src-a", "http://127.0.0.1/a"),
-            worker, EstimatedResponseBytes: 0, ConsumeRateToken: false);
+            worker, EstimatedResponseBytes: 0, ConsumeRateToken: true);
 
         // First acquire grants 4 credits for src-a and consumes 1 (leaving 3 local unused credits).
         IResourcePermit p1 = await governor.AcquireHttpPermitAsync(reqA, ct);
@@ -551,7 +551,7 @@ public sealed class ResourceGovernanceUnitTests
         HttpAdmissionRequest reqB = new(
             new TenantId("t1"), new SolutionId("s1"), new SpiderId("sp1"), new RunId(2),
             RequestTarget.ForSource("src-b", "http://127.0.0.1/b"),
-            worker, EstimatedResponseBytes: 0, ConsumeRateToken: false);
+            worker, EstimatedResponseBytes: 0, ConsumeRateToken: true);
         IResourcePermit pB = await governor.AcquireHttpPermitAsync(reqB, ct);
         pB.Dispose();
 

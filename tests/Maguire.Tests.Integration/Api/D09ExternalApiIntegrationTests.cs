@@ -35,9 +35,16 @@ namespace Maguire.Tests.Integration.Api;
 
 public sealed class D09ExternalApiIntegrationTests
 {
-    private static string GetPgConnectionBase() =>
-        Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG")
-        ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+    private static async ValueTask<string> GetPgConnectionBaseAsync(CancellationToken ct = default)
+    {
+        string? legacyOverride = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG");
+        if (!string.IsNullOrWhiteSpace(legacyOverride))
+        {
+            return legacyOverride.Trim();
+        }
+
+        return await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct).ConfigureAwait(false);
+    }
 
     [Fact]
     public async Task D09_OutOfProcess_Python_Client_Verifies_Full_OpenControl_Api_Against_Pg16_Host()
@@ -2338,7 +2345,7 @@ public sealed class D09ExternalApiIntegrationTests
 
     private static async Task<string> CreateEphemeralPgDatabaseAsync(string dbName)
     {
-        string adminConn = GetPgConnectionBase();
+        string adminConn = await GetPgConnectionBaseAsync().ConfigureAwait(false);
         await using NpgsqlConnection conn = new(adminConn);
         await conn.OpenAsync();
         await using NpgsqlCommand cmd = new($"CREATE DATABASE \"{dbName}\";", conn);
@@ -2353,7 +2360,8 @@ public sealed class D09ExternalApiIntegrationTests
     {
         try
         {
-            await using NpgsqlConnection conn = new(GetPgConnectionBase());
+            NpgsqlConnection.ClearAllPools();
+            await using NpgsqlConnection conn = new(await GetPgConnectionBaseAsync().ConfigureAwait(false));
             await conn.OpenAsync();
             await using NpgsqlCommand cmd = new($"DROP DATABASE IF EXISTS \"{dbName}\" WITH (FORCE);", conn);
             await cmd.ExecuteNonQueryAsync();

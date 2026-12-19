@@ -580,8 +580,7 @@ public sealed class L3BlockFaultAndConcurrencyTests
             }
             else
             {
-                string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-                    ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+                string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct).ConfigureAwait(false);
                 string dbName = $"maguire_test_{Guid.NewGuid():N}"[..25];
 
                 await using (NpgsqlConnection admin = new(adminConn))

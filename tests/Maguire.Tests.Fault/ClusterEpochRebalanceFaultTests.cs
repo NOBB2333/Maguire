@@ -47,8 +47,7 @@ public sealed class ClusterEpochRebalanceFaultTests
     private static async Task VerifyStepCrashAndRecoveryAsync(bool isGraceful, RebalancePhase crashBeforePhase)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_r15_{Guid.NewGuid():N}"[..25];
 
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
@@ -227,8 +226,7 @@ public sealed class ClusterEpochRebalanceFaultTests
         RebalancePhase injectTakeoverBeforePhase)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_p01b_{Guid.NewGuid():N}"[..25];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -346,8 +344,7 @@ public sealed class ClusterEpochRebalanceFaultTests
     public async Task P0_1B_JournalReplayRecovery_Aborts_Superseded_Rebalance_Without_Touching_New_Partition()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_p01b_rec_{Guid.NewGuid():N}"[..25];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -438,8 +435,7 @@ public sealed class ClusterEpochRebalanceFaultTests
         RebalancePhase crashBeforePhase)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_r5_pre_{Guid.NewGuid():N}"[..25];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -510,8 +506,7 @@ public sealed class ClusterEpochRebalanceFaultTests
         RebalancePhase crashBeforePhase)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_r5_post_{Guid.NewGuid():N}"[..25];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 
@@ -599,8 +594,7 @@ public sealed class ClusterEpochRebalanceFaultTests
     public async Task Round5_Rebalance_Targeting_Unregistered_Worker_Rejected_Without_ZeroIncarnationWrites(bool isGraceful)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct);
         string dbName = $"maguire_r5_unreg_{Guid.NewGuid():N}"[..25];
         await CreatePgDatabaseAsync(adminConn, dbName, ct);
 

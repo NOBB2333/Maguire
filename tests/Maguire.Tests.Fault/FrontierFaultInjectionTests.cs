@@ -904,8 +904,7 @@ public sealed class FrontierFaultInjectionTests
             }
             else
             {
-                string adminConn = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-                    ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+                string adminConn = await TestPostgresServer.GetAdminConnectionStringAsync(ct).ConfigureAwait(false);
                 string dbName = $"maguire_fault_{Guid.NewGuid():N}"[..26];
 
                 await using (NpgsqlConnection admin = new(adminConn))
@@ -993,6 +992,11 @@ public sealed class FrontierFaultInjectionTests
 
             if (_sqliteTempDir is not null && Directory.Exists(_sqliteTempDir))
             {
+                using (SqliteConnection poolConn = new(_connectionString))
+                {
+                    SqliteConnection.ClearPool(poolConn);
+                }
+
                 SqliteConnection.ClearAllPools();
                 try
                 {

@@ -27,10 +27,11 @@ public readonly record struct FiredTimer(
     DateTimeOffset DueAtUtc);
 
 /// <summary>
-/// 4-level hierarchical timing wheel with L0 (<c>10ms × 256</c>), L1 (<c>2560ms × 64</c>),
+/// Thread-safe 4-level hierarchical timing wheel with L0 (<c>10ms × 256</c>), L1 (<c>2560ms × 64</c>),
 /// L2 (<c>163840ms × 64</c>), and L3 exact <see cref="PriorityQueue{TElement, TPriority}"/> overflow
 /// (<c>TECHNICAL-SPEC.md</c> §8.3–8.4, <c>P17</c>).
-/// Stores compact value-type slot entries with zero per-task <see cref="System.Threading.Timer"/> or <c>Task.Delay</c> allocations.
+/// Stores compact value-type <c>TimerSlot[]</c> entries with zero per-task <see cref="System.Threading.Timer"/>
+/// or <c>Task.Delay</c> allocations, dead-ratio heap compaction on cancelled L3/sub-tick timers, and bounded slot recycling.
 /// </summary>
 public sealed class HierarchicalTimingWheel
 {
@@ -45,11 +46,13 @@ public sealed class HierarchicalTimingWheel
     private const int L1Mask = L1Size - 1;
     private const int L2Size = 64;
     private const int L2Mask = L2Size - 1;
+    private const int MinHeapCompactionThreshold = 64;
 
     private const long L0SpanTicks = L0Size; // 256 ticks = 2.56s
     private const long L1SpanTicks = L0SpanTicks * L1Size; // 16,384 ticks = 163.84s
     private const long L2SpanTicks = L1SpanTicks * L2Size; // 1,048,576 ticks ≈ 2.91h
 
+    private readonly Lock _gate = new();
     private readonly long _tickDurationTicks;
     private readonly int[] _l0Heads = new int[L0Size];
     private readonly int[] _l1Heads = new int[L1Size];
@@ -63,6 +66,8 @@ public sealed class HierarchicalTimingWheel
     private long _currentTick;
     private long _currentMonotonicTicks;
     private int _activeCount;
+    private int _l3DeadCount;
+    private int _subTickDeadCount;
 
     /// <summary>
     /// Initializes a new <see cref="HierarchicalTimingWheel"/> starting at <paramref name="initialMonotonicTicks"/>.
@@ -88,7 +93,58 @@ public sealed class HierarchicalTimingWheel
     /// <summary>
     /// Gets the number of currently active (non-cancelled, un-fired) timers.
     /// </summary>
-    public int ActiveCount => _activeCount;
+    public int ActiveCount
+    {
+        get
+        {
+            using (_gate.EnterScope())
+            {
+                return _activeCount;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the current raw entry count inside the L3 overflow heap (bounded via dead-ratio compaction).
+    /// </summary>
+    public int OverflowHeapCount
+    {
+        get
+        {
+            using (_gate.EnterScope())
+            {
+                return _l3Overflow.Count;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the current raw entry count inside the sub-tick heap (bounded via dead-ratio compaction).
+    /// </summary>
+    public int SubTickHeapCount
+    {
+        get
+        {
+            using (_gate.EnterScope())
+            {
+                return _subTickHeap.Count;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the current allocated length of the flat <c>TimerSlot[]</c> pool (diagnostic for bounded slot recycling).
+    /// </summary>
+    public int AllocatedSlotCapacity
+    {
+        get
+        {
+            using (_gate.EnterScope())
+            {
+                return _slots.Length;
+            }
+        }
+    }
 
     /// <summary>
     /// Schedules a timer at <paramref name="deadlineTicks"/> and <paramref name="dueAtUtc"/>, returning an O(1) cancellation handle.
@@ -99,52 +155,75 @@ public sealed class HierarchicalTimingWheel
         long deadlineTicks,
         DateTimeOffset dueAtUtc)
     {
-        int slotIdx = AllocateSlot();
-        ref TimerSlot slot = ref _slots[slotIdx];
-        uint gen = slot.Generation == 0 ? 1u : slot.Generation;
+        using (_gate.EnterScope())
+        {
+            int slotIdx = AllocateSlotLocked();
+            ref TimerSlot slot = ref _slots[slotIdx];
+            uint gen = slot.Generation == 0 ? 1u : slot.Generation;
 
-        slot.TimerId = timerId;
-        slot.TaskId = taskId;
-        slot.DeadlineTicks = deadlineTicks;
-        slot.DueAtUtc = dueAtUtc;
-        slot.Generation = gen;
-        slot.InUse = true;
-        slot.Cancelled = false;
-        slot.Prev = -1;
-        slot.Next = -1;
-        slot.BucketIndex = -1;
+            slot.TimerId = timerId;
+            slot.TaskId = taskId;
+            slot.DeadlineTicks = deadlineTicks;
+            slot.DueAtUtc = dueAtUtc;
+            slot.Generation = gen;
+            slot.InUse = true;
+            slot.Cancelled = false;
+            slot.Prev = -1;
+            slot.Next = -1;
+            slot.BucketIndex = -1;
 
-        _activeCount++;
-        InsertSlot(slotIdx, ref slot);
-        return new TimerHandle(slotIdx, gen);
+            _activeCount++;
+            InsertSlotLocked(slotIdx, ref slot);
+            return new TimerHandle(slotIdx, gen);
+        }
     }
 
     /// <summary>
-    /// Cancels a scheduled timer in O(1) time. Cancelled timers are never fired.
+    /// Cancels a scheduled timer in O(1) amortized time. Cancelled timers are never fired, and L3/sub-tick heaps
+    /// are compacted automatically whenever cancelled entries reach &gt;= 50% of heap occupancy.
     /// </summary>
     public bool Cancel(TimerHandle handle)
     {
-        if (!handle.IsValid || (uint)handle.SlotIndex >= (uint)_slotHighWaterMark)
+        using (_gate.EnterScope())
         {
-            return false;
+            if (!handle.IsValid || (uint)handle.SlotIndex >= (uint)_slotHighWaterMark)
+            {
+                return false;
+            }
+
+            ref TimerSlot slot = ref _slots[handle.SlotIndex];
+            if (!slot.InUse || slot.Cancelled || slot.Generation != handle.Generation)
+            {
+                return false;
+            }
+
+            slot.Cancelled = true;
+            _activeCount--;
+
+            if (slot.Level <= 2)
+            {
+                UnlinkFromWheelBucketLocked(handle.SlotIndex, ref slot);
+                FreeSlotLocked(handle.SlotIndex);
+            }
+            else if (slot.Level == 3)
+            {
+                _l3DeadCount++;
+                if (_l3Overflow.Count >= MinHeapCompactionThreshold && _l3DeadCount * 2 >= _l3Overflow.Count)
+                {
+                    CompactL3OverflowLocked();
+                }
+            }
+            else if (slot.Level == 4)
+            {
+                _subTickDeadCount++;
+                if (_subTickHeap.Count >= MinHeapCompactionThreshold && _subTickDeadCount * 2 >= _subTickHeap.Count)
+                {
+                    CompactSubTickHeapLocked();
+                }
+            }
+
+            return true;
         }
-
-        ref TimerSlot slot = ref _slots[handle.SlotIndex];
-        if (!slot.InUse || slot.Cancelled || slot.Generation != handle.Generation)
-        {
-            return false;
-        }
-
-        slot.Cancelled = true;
-        _activeCount--;
-
-        if (slot.Level <= 2)
-        {
-            UnlinkFromWheelBucket(handle.SlotIndex, ref slot);
-            FreeSlot(handle.SlotIndex);
-        }
-
-        return true;
     }
 
     /// <summary>
@@ -162,108 +241,196 @@ public sealed class HierarchicalTimingWheel
         ArgumentNullException.ThrowIfNull(output);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxItemsToFire);
 
-        if (monotonicTicks < _currentMonotonicTicks)
+        using (_gate.EnterScope())
         {
-            monotonicTicks = _currentMonotonicTicks;
-        }
-
-        long targetTick = FloorDiv(monotonicTicks, _tickDurationTicks);
-        long tickDelta = targetTick - _currentTick;
-
-        if (tickDelta > L0Size)
-        {
-            // Clock-jump fast path: collect all due buckets without iterating empty ticks.
-            CollectClockJumpBuckets(targetTick);
-        }
-        else
-        {
-            while (_currentTick <= targetTick)
+            if (monotonicTicks < _currentMonotonicTicks)
             {
-                DrainL0Bucket(_currentTick);
+                monotonicTicks = _currentMonotonicTicks;
+            }
 
-                if (_currentTick == targetTick)
+            long targetTick = FloorDiv(monotonicTicks, _tickDurationTicks);
+            long tickDelta = targetTick - _currentTick;
+
+            if (tickDelta > L0Size)
+            {
+                CollectClockJumpBucketsLocked(targetTick);
+            }
+            else
+            {
+                while (_currentTick <= targetTick)
+                {
+                    DrainL0BucketLocked(_currentTick);
+
+                    if (_currentTick == targetTick)
+                    {
+                        break;
+                    }
+
+                    _currentTick++;
+                    if ((_currentTick & L0Mask) == 0)
+                    {
+                        CascadeL1Locked((int)((_currentTick >> 8) & L1Mask));
+                        if ((_currentTick & (L1SpanTicks - 1)) == 0)
+                        {
+                            CascadeL2Locked((int)((_currentTick >> 14) & L2Mask));
+                        }
+                    }
+                }
+            }
+
+            // Promote any L3 overflow entries whose target tick is now <= targetTick.
+            while (_l3Overflow.TryPeek(out OverflowKey key, out long overflowDeadline) &&
+                   FloorDiv(overflowDeadline, _tickDurationTicks) <= targetTick)
+            {
+                _l3Overflow.Dequeue();
+                if ((uint)key.SlotIndex >= (uint)_slotHighWaterMark)
+                {
+                    if (_l3DeadCount > 0)
+                    {
+                        _l3DeadCount--;
+                    }
+
+                    continue;
+                }
+
+                ref TimerSlot slot = ref _slots[key.SlotIndex];
+                if (!slot.InUse || slot.Cancelled || slot.Generation != key.Generation)
+                {
+                    if (_l3DeadCount > 0)
+                    {
+                        _l3DeadCount--;
+                    }
+
+                    if (slot.InUse && slot.Generation == key.Generation)
+                    {
+                        FreeSlotLocked(key.SlotIndex);
+                    }
+
+                    continue;
+                }
+
+                slot.Level = 4; // sub-tick heap
+                _subTickHeap.Enqueue(new OverflowKey(key.SlotIndex, key.Generation), (slot.DeadlineTicks, slot.TimerId));
+            }
+
+            _currentMonotonicTicks = monotonicTicks;
+
+            int firedCount = 0;
+            while (firedCount < maxItemsToFire &&
+                   _subTickHeap.TryPeek(out OverflowKey readyKey, out (long DeadlineTicks, long TimerId) priority))
+            {
+                if (priority.DeadlineTicks > monotonicTicks)
                 {
                     break;
                 }
 
-                _currentTick++;
-                if ((_currentTick & L0Mask) == 0)
+                _subTickHeap.Dequeue();
+                ref TimerSlot slot = ref _slots[readyKey.SlotIndex];
+                if (!slot.InUse || slot.Cancelled || slot.Generation != readyKey.Generation)
                 {
-                    CascadeL1((int)((_currentTick >> 8) & L1Mask));
-                    if ((_currentTick & (L1SpanTicks - 1)) == 0)
+                    if (_subTickDeadCount > 0)
                     {
-                        CascadeL2((int)((_currentTick >> 14) & L2Mask));
+                        _subTickDeadCount--;
                     }
-                }
-            }
-        }
 
-        // Promote any L3 overflow entries whose target tick is now <= targetTick.
-        while (_l3Overflow.TryPeek(out OverflowKey key, out long overflowDeadline) &&
-               FloorDiv(overflowDeadline, _tickDurationTicks) <= targetTick)
+                    if (slot.InUse && slot.Generation == readyKey.Generation)
+                    {
+                        FreeSlotLocked(readyKey.SlotIndex);
+                    }
+
+                    continue;
+                }
+
+                _activeCount--;
+                output.Add(new FiredTimer(slot.TimerId, slot.TaskId, slot.DeadlineTicks, slot.DueAtUtc));
+                FreeSlotLocked(readyKey.SlotIndex);
+                firedCount++;
+            }
+
+            if (_l3Overflow.Count >= MinHeapCompactionThreshold && _l3DeadCount * 2 >= _l3Overflow.Count)
+            {
+                CompactL3OverflowLocked();
+            }
+
+            if (_subTickHeap.Count >= MinHeapCompactionThreshold && _subTickDeadCount * 2 >= _subTickHeap.Count)
+            {
+                CompactSubTickHeapLocked();
+            }
+
+            if (firedCount >= maxItemsToFire &&
+                _subTickHeap.TryPeek(out _, out (long DeadlineTicks, long TimerId) nextPriority) &&
+                nextPriority.DeadlineTicks <= monotonicTicks)
+            {
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    private void CompactL3OverflowLocked()
+    {
+        List<(OverflowKey Key, long Priority)> live = new(Math.Max(0, _l3Overflow.Count - _l3DeadCount));
+        while (_l3Overflow.TryDequeue(out OverflowKey key, out long deadline))
         {
-            _l3Overflow.Dequeue();
             if ((uint)key.SlotIndex >= (uint)_slotHighWaterMark)
             {
                 continue;
             }
 
             ref TimerSlot slot = ref _slots[key.SlotIndex];
-            if (!slot.InUse || slot.Cancelled || slot.Generation != key.Generation)
+            if (slot.InUse && !slot.Cancelled && slot.Generation == key.Generation && slot.Level == 3)
             {
-                if (slot.InUse && slot.Generation == key.Generation)
-                {
-                    FreeSlot(key.SlotIndex);
-                }
-
-                continue;
+                live.Add((key, deadline));
             }
-
-            slot.Level = 4; // sub-tick heap
-            _subTickHeap.Enqueue(new OverflowKey(key.SlotIndex, key.Generation), (slot.DeadlineTicks, slot.TimerId));
+            else if (slot.InUse && slot.Generation == key.Generation)
+            {
+                FreeSlotLocked(key.SlotIndex);
+            }
         }
 
-        _currentMonotonicTicks = monotonicTicks;
-
-        int firedCount = 0;
-        while (firedCount < maxItemsToFire &&
-               _subTickHeap.TryPeek(out OverflowKey readyKey, out (long DeadlineTicks, long TimerId) priority))
+        _l3Overflow.Clear();
+        _l3Overflow.EnsureCapacity(live.Count);
+        foreach ((OverflowKey key, long deadline) in live)
         {
-            if (priority.DeadlineTicks > monotonicTicks)
-            {
-                break;
-            }
-
-            _subTickHeap.Dequeue();
-            ref TimerSlot slot = ref _slots[readyKey.SlotIndex];
-            if (!slot.InUse || slot.Cancelled || slot.Generation != readyKey.Generation)
-            {
-                if (slot.InUse && slot.Generation == readyKey.Generation)
-                {
-                    FreeSlot(readyKey.SlotIndex);
-                }
-
-                continue;
-            }
-
-            _activeCount--;
-            output.Add(new FiredTimer(slot.TimerId, slot.TaskId, slot.DeadlineTicks, slot.DueAtUtc));
-            FreeSlot(readyKey.SlotIndex);
-            firedCount++;
+            _l3Overflow.Enqueue(key, deadline);
         }
 
-        // Check if any remaining sub-tick item is already due.
-        if (firedCount >= maxItemsToFire &&
-            _subTickHeap.TryPeek(out _, out (long DeadlineTicks, long TimerId) nextPriority) &&
-            nextPriority.DeadlineTicks <= monotonicTicks)
-        {
-            return false;
-        }
-
-        return true;
+        _l3DeadCount = 0;
     }
 
-    private void InsertSlot(int slotIdx, ref TimerSlot slot)
+    private void CompactSubTickHeapLocked()
+    {
+        List<(OverflowKey Key, (long DeadlineTicks, long TimerId) Priority)> live = new(Math.Max(0, _subTickHeap.Count - _subTickDeadCount));
+        while (_subTickHeap.TryDequeue(out OverflowKey key, out (long DeadlineTicks, long TimerId) priority))
+        {
+            if ((uint)key.SlotIndex >= (uint)_slotHighWaterMark)
+            {
+                continue;
+            }
+
+            ref TimerSlot slot = ref _slots[key.SlotIndex];
+            if (slot.InUse && !slot.Cancelled && slot.Generation == key.Generation && slot.Level == 4)
+            {
+                live.Add((key, priority));
+            }
+            else if (slot.InUse && slot.Generation == key.Generation)
+            {
+                FreeSlotLocked(key.SlotIndex);
+            }
+        }
+
+        _subTickHeap.Clear();
+        _subTickHeap.EnsureCapacity(live.Count);
+        foreach ((OverflowKey key, (long DeadlineTicks, long TimerId) priority) in live)
+        {
+            _subTickHeap.Enqueue(key, priority);
+        }
+
+        _subTickDeadCount = 0;
+    }
+
+    private void InsertSlotLocked(int slotIdx, ref TimerSlot slot)
     {
         long targetTick = FloorDiv(slot.DeadlineTicks, _tickDurationTicks);
         long delta = targetTick - _currentTick;
@@ -284,17 +451,17 @@ public sealed class HierarchicalTimingWheel
         if (delta < L0SpanTicks)
         {
             int bucket = (int)(targetTick & L0Mask);
-            LinkIntoWheelBucket(slotIdx, ref slot, level: 0, bucket, _l0Heads);
+            LinkIntoWheelBucketLocked(slotIdx, ref slot, level: 0, bucket, _l0Heads);
         }
         else if (delta < L1SpanTicks)
         {
             int bucket = (int)((targetTick >> 8) & L1Mask);
-            LinkIntoWheelBucket(slotIdx, ref slot, level: 1, bucket, _l1Heads);
+            LinkIntoWheelBucketLocked(slotIdx, ref slot, level: 1, bucket, _l1Heads);
         }
         else if (delta < L2SpanTicks)
         {
             int bucket = (int)((targetTick >> 14) & L2Mask);
-            LinkIntoWheelBucket(slotIdx, ref slot, level: 2, bucket, _l2Heads);
+            LinkIntoWheelBucketLocked(slotIdx, ref slot, level: 2, bucket, _l2Heads);
         }
         else
         {
@@ -303,7 +470,7 @@ public sealed class HierarchicalTimingWheel
         }
     }
 
-    private void DrainL0Bucket(long tick)
+    private void DrainL0BucketLocked(long tick)
     {
         int bucket = (int)(tick & L0Mask);
         int head = _l0Heads[bucket];
@@ -319,7 +486,7 @@ public sealed class HierarchicalTimingWheel
 
             if (!slot.InUse || slot.Cancelled)
             {
-                FreeSlot(head);
+                FreeSlotLocked(head);
             }
             else
             {
@@ -331,7 +498,7 @@ public sealed class HierarchicalTimingWheel
         }
     }
 
-    private void CascadeL1(int l1Bucket)
+    private void CascadeL1Locked(int l1Bucket)
     {
         int head = _l1Heads[l1Bucket];
         _l1Heads[l1Bucket] = -1;
@@ -346,18 +513,18 @@ public sealed class HierarchicalTimingWheel
 
             if (!slot.InUse || slot.Cancelled)
             {
-                FreeSlot(head);
+                FreeSlotLocked(head);
             }
             else
             {
-                InsertSlot(head, ref slot);
+                InsertSlotLocked(head, ref slot);
             }
 
             head = next;
         }
     }
 
-    private void CascadeL2(int l2Bucket)
+    private void CascadeL2Locked(int l2Bucket)
     {
         int head = _l2Heads[l2Bucket];
         _l2Heads[l2Bucket] = -1;
@@ -372,32 +539,27 @@ public sealed class HierarchicalTimingWheel
 
             if (!slot.InUse || slot.Cancelled)
             {
-                FreeSlot(head);
+                FreeSlotLocked(head);
             }
             else
             {
-                InsertSlot(head, ref slot);
+                InsertSlotLocked(head, ref slot);
             }
 
             head = next;
         }
     }
 
-    private void CollectClockJumpBuckets(long targetTick)
+    private void CollectClockJumpBucketsLocked(long targetTick)
     {
-        long prevTick = _currentTick;
         _currentTick = targetTick;
 
-        // Re-evaluate all occupied L0/L1/L2 buckets against the new _currentTick.
-        ReevaluateWheelArray(_l0Heads, targetTick);
-        ReevaluateWheelArray(_l1Heads, targetTick);
-        ReevaluateWheelArray(_l2Heads, targetTick);
-
-        // Ensure tick value updates cleanly; L3 overflow will be checked in AdvanceTo.
-        _ = prevTick;
+        ReevaluateWheelArrayLocked(_l0Heads, targetTick);
+        ReevaluateWheelArrayLocked(_l1Heads, targetTick);
+        ReevaluateWheelArrayLocked(_l2Heads, targetTick);
     }
 
-    private void ReevaluateWheelArray(int[] heads, long targetTick)
+    private void ReevaluateWheelArrayLocked(int[] heads, long targetTick)
     {
         for (int b = 0; b < heads.Length; b++)
         {
@@ -418,7 +580,7 @@ public sealed class HierarchicalTimingWheel
 
                 if (!slot.InUse || slot.Cancelled)
                 {
-                    FreeSlot(head);
+                    FreeSlotLocked(head);
                 }
                 else if (FloorDiv(slot.DeadlineTicks, _tickDurationTicks) <= targetTick)
                 {
@@ -427,7 +589,7 @@ public sealed class HierarchicalTimingWheel
                 }
                 else
                 {
-                    InsertSlot(head, ref slot);
+                    InsertSlotLocked(head, ref slot);
                 }
 
                 head = next;
@@ -435,7 +597,7 @@ public sealed class HierarchicalTimingWheel
         }
     }
 
-    private void LinkIntoWheelBucket(int slotIdx, ref TimerSlot slot, byte level, int bucket, int[] heads)
+    private void LinkIntoWheelBucketLocked(int slotIdx, ref TimerSlot slot, byte level, int bucket, int[] heads)
     {
         int oldHead = heads[bucket];
         slot.Level = level;
@@ -451,7 +613,7 @@ public sealed class HierarchicalTimingWheel
         heads[bucket] = slotIdx;
     }
 
-    private void UnlinkFromWheelBucket(int slotIdx, ref TimerSlot slot)
+    private void UnlinkFromWheelBucketLocked(int slotIdx, ref TimerSlot slot)
     {
         if (slot.BucketIndex < 0)
         {
@@ -488,7 +650,7 @@ public sealed class HierarchicalTimingWheel
         slot.BucketIndex = -1;
     }
 
-    private int AllocateSlot()
+    private int AllocateSlotLocked()
     {
         if (_freeSlots.Count > 0)
         {
@@ -503,7 +665,7 @@ public sealed class HierarchicalTimingWheel
         return _slotHighWaterMark++;
     }
 
-    private void FreeSlot(int slotIdx)
+    private void FreeSlotLocked(int slotIdx)
     {
         ref TimerSlot slot = ref _slots[slotIdx];
         if (!slot.InUse)

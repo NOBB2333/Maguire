@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,8 +17,10 @@ namespace Maguire.Persistence.PostgreSql;
 /// </summary>
 public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretStore, IAsyncDisposable
 {
+    private const int HiLoBlockSize = 64;
     private readonly NpgsqlDataSource _dataSource;
     private readonly bool _ownsDataSource;
+    private readonly ConcurrentDictionary<string, LocalIdBucket> _idBuckets = new(StringComparer.Ordinal);
     private bool _disposed;
 
     /// <summary>
@@ -67,6 +70,11 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         string idemKey = request.IdempotencyKey.Trim();
         string operationId = request.OperationId.Trim();
 
+        // Pre-allocate IDs BEFORE opening the write transaction to avoid serializing on runtime.id_allocator inside the TX.
+        long preallocatedInvId = await PreallocateIdAsync("invocation", ct).ConfigureAwait(false);
+        long preallocatedRunId = await PreallocateIdAsync("run", ct).ConfigureAwait(false);
+        long preallocatedTaskId = await PreallocateIdAsync("task", ct).ConfigureAwait(false);
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -102,13 +110,9 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         await EnsurePluginVersionActiveIfRegisteredInTxAsync(conn, tx, request.SpiderVersion, ct).ConfigureAwait(false);
 
         int maxAttempts = Math.Max(1, request.MaxAttempts);
-        long invIdVal = await AllocateSingleIdInTxAsync(conn, tx, "invocation", ct).ConfigureAwait(false);
-        long runIdVal = await AllocateSingleIdInTxAsync(conn, tx, "run", ct).ConfigureAwait(false);
-        long taskIdVal = await AllocateSingleIdInTxAsync(conn, tx, "task", ct).ConfigureAwait(false);
-
-        InvocationId invocationId = new(invIdVal);
-        RunId runId = new(runIdVal);
-        GlobalTaskId rootTaskId = new(taskIdVal);
+        InvocationId invocationId = new(preallocatedInvId);
+        RunId runId = new(preallocatedRunId);
+        GlobalTaskId rootTaskId = new(preallocatedTaskId);
 
         RetryPolicy retryPolicy = new(
             maxAttempts,
@@ -136,10 +140,10 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             retryPolicy: retryPolicy);
 
         byte[] specBytes = TaskSpecJsonCodec.Serialize(rootSpec);
-        UInt128 fp = ComputeFingerprint128(specBytes);
-        (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(fp);
+        DedupKey rootDedupKey = DedupKeyFingerprint.CreateForTask(runId, rootSpec);
+        (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(rootDedupKey.Fingerprint);
         int partitionCount = Math.Max(1, request.PartitionCount);
-        int partitionId = partitionCount == 1 ? 0 : (int)((ulong)fp % (uint)partitionCount);
+        int partitionId = partitionCount == 1 ? 0 : (int)((ulong)rootDedupKey.Fingerprint % (uint)partitionCount);
 
         await using (NpgsqlCommand runCmd = new("""
             WITH ts AS (SELECT clock_timestamp() AS now)
@@ -196,26 +200,19 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             await taskCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        DedupScope rootScope = new(
-            request.TenantId,
-            DedupScopeKind.Run,
-            runId.Value.ToString(CultureInfo.InvariantCulture),
-            rootSpec.SourceId,
-            rootSpec.AuthorizationScope,
-            rootSpec.TargetName);
-        string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(rootScope);
-
-        await using (NpgsqlCommand keyCmd = new("""
-            INSERT INTO frontier.key_index (
-                scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal, canonical_key, task_id, created_at)
-            VALUES (@scope, @hi, @lo, 0, @key, @task_id, clock_timestamp())
-            ON CONFLICT (scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal) DO NOTHING;
-            """, conn, tx))
+        if (rootSpec.DedupPolicy.Enabled)
         {
+            string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(rootDedupKey.Scope);
+            await using NpgsqlCommand keyCmd = new("""
+                INSERT INTO frontier.key_index (
+                    scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal, canonical_key, task_id, created_at)
+                VALUES (@scope, @hi, @lo, 0, @key, @task_id, clock_timestamp())
+                ON CONFLICT (scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal) DO NOTHING;
+                """, conn, tx);
             keyCmd.Parameters.AddWithValue("@scope", scopeKey);
             keyCmd.Parameters.AddWithValue("@hi", fpHi);
             keyCmd.Parameters.AddWithValue("@lo", fpLo);
-            keyCmd.Parameters.AddWithValue("@key", specBytes);
+            keyCmd.Parameters.AddWithValue("@key", rootDedupKey.CanonicalKeyBytes.ToArray());
             keyCmd.Parameters.AddWithValue("@task_id", rootTaskId.Value);
             await keyCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
@@ -357,6 +354,13 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
 
         string? idemKey = string.IsNullOrWhiteSpace(request.IdempotencyKey) ? null : request.IdempotencyKey.Trim();
 
+        // Pre-allocate run and initial task IDs BEFORE opening the write transaction.
+        long preallocatedRunId = await PreallocateIdAsync("run", ct).ConfigureAwait(false);
+        int initialTaskCount = request.InitialTasks?.Count ?? 0;
+        long preallocatedTaskIdStart = initialTaskCount > 0
+            ? await PreallocateIdRangeAsync("task", initialTaskCount, ct).ConfigureAwait(false)
+            : 0;
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -420,7 +424,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
 
         await EnsurePluginVersionActiveIfRegisteredInTxAsync(conn, tx, request.SpiderVersion, ct).ConfigureAwait(false);
 
-        RunId runId = new(await AllocateSingleIdInTxAsync(conn, tx, "run", ct).ConfigureAwait(false));
+        RunId runId = new(preallocatedRunId);
         bool initialSealed = request.SealInput && (request.InitialTasks is null || request.InitialTasks.Count == 0);
         string? runIdemColumn = idemKey is null ? null : $"{request.TenantId.Value}:{idemKey}";
         string? sourceKind = string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim();
@@ -492,6 +496,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                 runId,
                 request.InitialTasks,
                 Math.Max(1, request.PartitionCount),
+                preallocatedTaskIdStart,
                 ct).ConfigureAwait(false);
 
             finalSealed = request.SealInput;
@@ -857,16 +862,39 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
 
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
-            SELECT task_id, run_id, state, lease_epoch, spec_json, created_at, updated_at
-            FROM runtime.task
-            WHERE run_id = @run_id
-              AND (@state IS NULL OR state = @state)
-              AND (@bk IS NULL OR business_key = @bk)
-              AND (@cursor IS NULL OR task_id > @cursor)
-            ORDER BY task_id ASC
+            SELECT t.task_id,
+                   t.run_id,
+                   CASE
+                       WHEN r.state = @run_cancelled AND t.state IN (@blocked, @ready, @retry_wait)
+                           THEN @task_cancelled
+                       ELSE t.state
+                   END AS effective_state,
+                   t.lease_epoch,
+                   t.spec_json,
+                   t.created_at,
+                   t.updated_at
+            FROM runtime.task t
+            INNER JOIN runtime.run r ON r.run_id = t.run_id
+            WHERE t.run_id = @run_id
+              AND (
+                    @state IS NULL
+                    OR (CASE
+                            WHEN r.state = @run_cancelled AND t.state IN (@blocked, @ready, @retry_wait)
+                                THEN @task_cancelled
+                            ELSE t.state
+                        END) = @state
+                  )
+              AND (@bk IS NULL OR t.business_key = @bk)
+              AND (@cursor IS NULL OR t.task_id > @cursor)
+            ORDER BY t.task_id ASC
             LIMIT @limit_plus_one;
             """, conn);
         cmd.Parameters.AddWithValue("@run_id", runId.Value);
+        cmd.Parameters.AddWithValue("@run_cancelled", (int)RunState.Cancelled);
+        cmd.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
+        cmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+        cmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
+        cmd.Parameters.AddWithValue("@task_cancelled", (int)TaskState.Cancelled);
         cmd.Parameters.Add(new NpgsqlParameter("@state", NpgsqlDbType.Integer) { Value = state.HasValue ? (int)state.Value : DBNull.Value });
         cmd.Parameters.Add(new NpgsqlParameter("@bk", NpgsqlDbType.Text) { Value = string.IsNullOrWhiteSpace(businessKey) ? DBNull.Value : businessKey.Trim() });
         cmd.Parameters.Add(new NpgsqlParameter("@cursor", NpgsqlDbType.Bigint) { Value = cursorTaskId.HasValue ? cursorTaskId.Value : DBNull.Value });
@@ -997,7 +1025,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             runState = (RunState)reader.GetInt32(1);
         }
 
-        TaskState previousState;
+        TaskState rawPreviousState;
         long leaseEpoch;
         await using (NpgsqlCommand lockTask = new("""
             SELECT state, lease_epoch
@@ -1013,8 +1041,19 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                 throw new KeyNotFoundException($"Task {taskId} does not exist.");
             }
 
-            previousState = (TaskState)reader.GetInt32(0);
+            rawPreviousState = (TaskState)reader.GetInt32(0);
             leaseEpoch = reader.GetInt64(1);
+        }
+
+        TaskState previousState = runState == RunState.Cancelled &&
+                                  rawPreviousState is TaskState.Blocked or TaskState.Ready or TaskState.RetryWait
+            ? TaskState.Cancelled
+            : rawPreviousState;
+
+        if (runState == RunState.Cancelled)
+        {
+            throw new InvalidStateTransitionException(
+                $"Run {runIdVal} is in terminal state 'Cancelled'; tasks belonging to a cancelled run cannot be replayed.");
         }
 
         if (previousState is not (TaskState.Dead or TaskState.Cancelled))
@@ -1194,18 +1233,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        await using (NpgsqlCommand relCmd = new("""
-            UPDATE cluster.partition
-            SET owner_id = NULL,
-                lease_until = NULL,
-                status = 'available'
-            WHERE owner_id = @worker_id;
-            """, conn, tx))
-        {
-            relCmd.Parameters.AddWithValue("@worker_id", workerId.Value);
-            await relCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
-
+        // Canonical global lock order: cluster.worker -> cluster.partition -> runtime.run -> runtime.task.
         WorkerNodeRecord? updated = null;
         await using (NpgsqlCommand cmd = new("""
             UPDATE cluster.worker
@@ -1239,6 +1267,18 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             }
         }
 
+        await using (NpgsqlCommand relCmd = new("""
+            UPDATE cluster.partition
+            SET owner_id = NULL,
+                lease_until = NULL,
+                status = 'available'
+            WHERE owner_id = @worker_id;
+            """, conn, tx))
+        {
+            relCmd.Parameters.AddWithValue("@worker_id", workerId.Value);
+            await relCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return updated;
     }
@@ -1248,13 +1288,15 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
     {
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
-            SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
-                   state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at,
-                   started_at, terminal_at, source_kind, plan_id
-            FROM runtime.run
-            WHERE state IN (@pausing, @cancelling)
-            ORDER BY run_id ASC;
+            SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
+                   r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
+                   (r.discovered_count + COALESCE((SELECT SUM(c.discovered_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS discovered_count,
+                   (r.duplicate_count + COALESCE((SELECT SUM(c.duplicate_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS duplicate_count,
+                   r.created_at, r.updated_at,
+                   r.started_at, r.terminal_at, r.source_kind, r.plan_id
+            FROM runtime.run r
+            WHERE r.state IN (@pausing, @cancelling)
+            ORDER BY r.run_id ASC;
             """, conn);
         cmd.Parameters.AddWithValue("@pausing", (int)RunState.Pausing);
         cmd.Parameters.AddWithValue("@cancelling", (int)RunState.Cancelling);
@@ -1278,14 +1320,16 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         int clamped = Math.Clamp(limit, 1, 1000);
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
-            SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
-                   state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at,
-                   started_at, terminal_at, source_kind, plan_id
-            FROM runtime.run
-            WHERE state IN (0, 1, 2, 3, 4)
-              AND run_id > @after_run_id
-            ORDER BY run_id ASC
+            SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
+                   r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
+                   (r.discovered_count + COALESCE((SELECT SUM(c.discovered_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS discovered_count,
+                   (r.duplicate_count + COALESCE((SELECT SUM(c.duplicate_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS duplicate_count,
+                   r.created_at, r.updated_at,
+                   r.started_at, r.terminal_at, r.source_kind, r.plan_id
+            FROM runtime.run r
+            WHERE r.state IN (0, 1, 2, 3, 4)
+              AND r.run_id > @after_run_id
+            ORDER BY r.run_id ASC
             LIMIT @limit;
             """, conn);
         cmd.Parameters.AddWithValue("@after_run_id", afterRunId);
@@ -1499,22 +1543,24 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
 
         List<RunRecord> runs = [];
         await using (NpgsqlCommand cmd = new("""
-            SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
-                   state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at,
-                   started_at, terminal_at, source_kind, plan_id
-            FROM runtime.run
-            WHERE (@wildcard OR tenant_id = ANY(@allowed_tenants))
-              AND (@tenant_id IS NULL OR tenant_id = @tenant_id)
-              AND (@spider_id IS NULL OR spider_id = @spider_id)
-              AND (@spider_version IS NULL OR spider_version = @spider_version)
-              AND (@has_states = FALSE OR state = ANY(@states))
-              AND (@source_kind IS NULL OR source_kind = @source_kind)
-              AND (@plan_id IS NULL OR plan_id = @plan_id)
-              AND (@from_utc IS NULL OR created_at >= @from_utc)
-              AND (@to_utc IS NULL OR created_at < @to_utc)
-              AND (@cursor_utc IS NULL OR (created_at < @cursor_utc OR (created_at = @cursor_utc AND run_id < @cursor_id)))
-            ORDER BY created_at DESC, run_id DESC
+            SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
+                   r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
+                   (r.discovered_count + COALESCE((SELECT SUM(c.discovered_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS discovered_count,
+                   (r.duplicate_count + COALESCE((SELECT SUM(c.duplicate_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS duplicate_count,
+                   r.created_at, r.updated_at,
+                   r.started_at, r.terminal_at, r.source_kind, r.plan_id
+            FROM runtime.run r
+            WHERE (@wildcard OR r.tenant_id = ANY(@allowed_tenants))
+              AND (@tenant_id IS NULL OR r.tenant_id = @tenant_id)
+              AND (@spider_id IS NULL OR r.spider_id = @spider_id)
+              AND (@spider_version IS NULL OR r.spider_version = @spider_version)
+              AND (@has_states = FALSE OR r.state = ANY(@states))
+              AND (@source_kind IS NULL OR r.source_kind = @source_kind)
+              AND (@plan_id IS NULL OR r.plan_id = @plan_id)
+              AND (@from_utc IS NULL OR r.created_at >= @from_utc)
+              AND (@to_utc IS NULL OR r.created_at < @to_utc)
+              AND (@cursor_utc IS NULL OR (r.created_at < @cursor_utc OR (r.created_at = @cursor_utc AND r.run_id < @cursor_id)))
+            ORDER BY r.created_at DESC, r.run_id DESC
             LIMIT @limit_plus_one;
             """, conn))
         {
@@ -1549,6 +1595,12 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         Dictionary<long, (long Succeeded, long Dead, long Active, long Total)> countsByRun = new(runs.Count);
         if (runs.Count > 0)
         {
+            Dictionary<long, RunState> runStateById = new(runs.Count);
+            foreach (RunRecord r in runs)
+            {
+                runStateById[r.RunId.Value] = r.State;
+            }
+
             long[] pageRunIds = runs.Select(static r => r.RunId.Value).ToArray();
             await using NpgsqlCommand cntCmd = new("""
                 SELECT run_id, state, COUNT(*)
@@ -1564,6 +1616,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                 long rid = cntReader.GetInt64(0);
                 TaskState st = (TaskState)cntReader.GetInt32(1);
                 long cnt = cntReader.GetInt64(2);
+                bool runCancelled = runStateById.TryGetValue(rid, out RunState rs) && rs == RunState.Cancelled;
                 countsByRun.TryGetValue(rid, out var acc);
                 acc.Total += cnt;
                 if (st == TaskState.Succeeded)
@@ -1574,7 +1627,8 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                 {
                     acc.Dead += cnt;
                 }
-                else if (st is TaskState.Blocked or TaskState.Ready or TaskState.Leased or TaskState.Running or TaskState.RetryWait)
+                else if (st is TaskState.Leased or TaskState.Running ||
+                         (!runCancelled && st is TaskState.Blocked or TaskState.Ready or TaskState.RetryWait))
                 {
                     acc.Active += cnt;
                 }
@@ -2239,22 +2293,85 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         }
     }
 
-    private static async ValueTask<long> AllocateSingleIdInTxAsync(
-        NpgsqlConnection conn,
-        NpgsqlTransaction tx,
-        string idNamespace,
-        CancellationToken ct)
+    private ValueTask<long> PreallocateIdAsync(string idNamespace, CancellationToken ct) =>
+        PreallocateIdRangeAsync(idNamespace, 1, ct);
+
+    private async ValueTask<long> PreallocateIdRangeAsync(string idNamespace, int count, CancellationToken ct)
     {
-        await using NpgsqlCommand cmd = new("""
-            INSERT INTO runtime.id_allocator (namespace, next_id)
-            VALUES (@ns, 2)
-            ON CONFLICT (namespace) DO UPDATE
-                SET next_id = runtime.id_allocator.next_id + 1
-            RETURNING next_id - 1;
-            """, conn, tx);
-        cmd.Parameters.AddWithValue("@ns", idNamespace);
-        object? scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-        return Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        LocalIdBucket bucket = _idBuckets.GetOrAdd(idNamespace, static ns => new LocalIdBucket(ns));
+        if (bucket.TryTakeRangeFast(count, out long fastStart))
+        {
+            return fastStart;
+        }
+
+        return await bucket.RefillAndTakeRangeAsync(_dataSource, count, HiLoBlockSize, ct).ConfigureAwait(false);
+    }
+
+    private sealed class LocalIdBucket(string idNamespace)
+    {
+        private readonly string _ns = idNamespace;
+        private readonly SemaphoreSlim _gate = new(1, 1);
+        private long _next;
+        private long _endExclusive;
+
+        public bool TryTakeRangeFast(int count, out long startInclusive)
+        {
+            while (true)
+            {
+                long current = Volatile.Read(ref _next);
+                long limit = Volatile.Read(ref _endExclusive);
+                if (current <= 0 || current + count > limit)
+                {
+                    startInclusive = 0;
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _next, current + count, current) == current)
+                {
+                    startInclusive = current;
+                    return true;
+                }
+            }
+        }
+
+        public async ValueTask<long> RefillAndTakeRangeAsync(NpgsqlDataSource dataSource, int count, int blockSize, CancellationToken ct)
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (TryTakeRangeFast(count, out long fast))
+                {
+                    return fast;
+                }
+
+                int allocSize = Math.Max(blockSize, count);
+                await using NpgsqlConnection conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+                await using NpgsqlCommand cmd = new("""
+                    INSERT INTO runtime.id_allocator (namespace, next_id)
+                    VALUES (@ns, 1 + @block_size)
+                    ON CONFLICT (namespace) DO UPDATE
+                        SET next_id = runtime.id_allocator.next_id + @block_size
+                    RETURNING next_id - @block_size;
+                    """, conn);
+                cmd.Parameters.AddWithValue("@ns", _ns);
+                cmd.Parameters.AddWithValue("@block_size", (long)allocSize);
+                object? scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                long start = Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+
+                if (count >= allocSize)
+                {
+                    return start;
+                }
+
+                Volatile.Write(ref _next, start + count);
+                Volatile.Write(ref _endExclusive, start + allocSize);
+                return start;
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
     }
 
     private static async ValueTask InsertRunEventInTxAsync(
@@ -2284,12 +2401,14 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         CancellationToken ct)
     {
         await using NpgsqlCommand cmd = new("""
-            SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
-                   state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at,
-                   started_at, terminal_at, source_kind, plan_id
-            FROM runtime.run
-            WHERE run_id = @run_id;
+            SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
+                   r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
+                   (r.discovered_count + COALESCE((SELECT SUM(c.discovered_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS discovered_count,
+                   (r.duplicate_count + COALESCE((SELECT SUM(c.duplicate_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS duplicate_count,
+                   r.created_at, r.updated_at,
+                   r.started_at, r.terminal_at, r.source_kind, r.plan_id
+            FROM runtime.run r
+            WHERE r.run_id = @run_id;
             """, conn, tx);
         cmd.Parameters.AddWithValue("@run_id", runId.Value);
 
@@ -2308,10 +2427,57 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         RunId runId,
         IReadOnlyList<TaskSubmissionItem> items,
         int partitionCount,
+        long preallocatedTaskIdStart,
         CancellationToken ct)
     {
         long dupCount = 0;
+        long nextTaskId = preallocatedTaskIdStart;
         Dictionary<(string ScopeKey, long FpHi, long FpLo), List<(byte[] Bytes, int Ordinal)>> seenBuckets = new();
+
+        HashSet<string> initialLockKeySet = new(StringComparer.Ordinal);
+        foreach (TaskSubmissionItem item in items)
+        {
+            if (!item.Task.DedupPolicy.Enabled)
+            {
+                continue;
+            }
+
+            bool isRunScoped = item.Task.DedupPolicy.ScopeKind == DedupScopeKind.Run ||
+                               item.DedupKey.Scope.Kind == DedupScopeKind.Run;
+            DedupScope effectiveScope = isRunScoped
+                ? new DedupScope(
+                    item.DedupKey.Scope.TenantId,
+                    DedupScopeKind.Run,
+                    runId.Value.ToString(CultureInfo.InvariantCulture),
+                    item.DedupKey.Scope.SourceId,
+                    item.DedupKey.Scope.AuthorizationScope,
+                    item.Task.TargetName)
+                : item.DedupKey.Scope;
+            UInt128 effectiveFingerprint = isRunScoped
+                ? DedupKeyFingerprint.ComputeFingerprint(effectiveScope, item.DedupKey.CanonicalKeyBytes.Span)
+                : item.DedupKey.Fingerprint;
+            string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(effectiveScope);
+            (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(effectiveFingerprint);
+            initialLockKeySet.Add($"{scopeKey}|{fpHi.ToString(CultureInfo.InvariantCulture)}|{fpLo.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        if (initialLockKeySet.Count > 0)
+        {
+            await using NpgsqlCommand lockCmd = new("""
+                WITH ordered AS MATERIALIZED (
+                    SELECT DISTINCT hashtextextended(k, 0) AS lk
+                    FROM unnest(@lock_keys) AS u(k)
+                    ORDER BY lk ASC
+                )
+                SELECT pg_advisory_xact_lock(lk)
+                FROM ordered;
+                """, conn, tx);
+            lockCmd.Parameters.Add(new NpgsqlParameter("@lock_keys", NpgsqlDbType.Array | NpgsqlDbType.Text)
+            {
+                Value = initialLockKeySet.ToArray(),
+            });
+            await lockCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
 
         foreach (TaskSubmissionItem item in items)
         {
@@ -2337,16 +2503,6 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
 
                 if (!seenBuckets.TryGetValue(bKey, out List<(byte[] Bytes, int Ordinal)>? entries))
                 {
-                    await using (NpgsqlCommand lockCmd = new(
-                        "SELECT pg_advisory_xact_lock(hashtext(@scope), @fp_lo_int);",
-                        conn,
-                        tx))
-                    {
-                        lockCmd.Parameters.AddWithValue("@scope", scopeKey);
-                        lockCmd.Parameters.AddWithValue("@fp_lo_int", unchecked((int)fpLo));
-                        await lockCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                    }
-
                     entries = [];
                     await using (NpgsqlCommand qCmd = new("""
                         SELECT canonical_key, collision_ordinal
@@ -2391,7 +2547,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                     continue;
                 }
 
-                long taskId = await AllocateSingleIdInTxAsync(conn, tx, "task", ct).ConfigureAwait(false);
+                long taskId = nextTaskId++;
                 int nextOrd = maxOrd + 1;
                 byte[] copy = item.DedupKey.CanonicalKeyBytes.ToArray();
                 entries.Add((copy, nextOrd));
@@ -2416,7 +2572,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             }
             else
             {
-                long taskId = await AllocateSingleIdInTxAsync(conn, tx, "task", ct).ConfigureAwait(false);
+                long taskId = nextTaskId++;
                 await InsertSingleTaskRowInTxAsync(conn, tx, runId, new GlobalTaskId(taskId), item.Task, item.DedupKey.Fingerprint, partitionCount, ct)
                     .ConfigureAwait(false);
             }
@@ -2436,7 +2592,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         CancellationToken ct)
     {
         int partitionId = partitionCount <= 1 ? 0 : (int)((ulong)fingerprint % (uint)partitionCount);
-        DateTimeOffset availableAt = (spec.DueAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
+        DateTimeOffset? availableAt = spec.DueAtUtc?.ToUniversalTime();
         DateTimeOffset? deadlineAt = spec.DeadlineUtc?.ToUniversalTime();
         byte[] specBytes = TaskSpecJsonCodec.Serialize(spec);
 
@@ -2449,7 +2605,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
                 spec_json, block_id, block_ordinal, last_error_category, last_error_message, created_at, updated_at)
             VALUES (
                 @task_id, @partition_id, @run_id, @parent_task_id, @task_kind, @ready, @priority_bucket,
-                @available_at, @deadline_at, NULL, NULL,
+                COALESCE(@available_at, clock_timestamp()), @deadline_at, NULL, NULL,
                 0, NULL, 0, @max_attempts, @business_key,
                 @source_id, @auth_scope, @session_key, @target_name, @schema_id,
                 @spec_json, NULL, NULL, NULL, NULL, clock_timestamp(), clock_timestamp());
@@ -2461,7 +2617,7 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
         cmd.Parameters.AddWithValue("@task_kind", (int)spec.Kind);
         cmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
         cmd.Parameters.AddWithValue("@priority_bucket", spec.Priority);
-        cmd.Parameters.Add(new NpgsqlParameter("@available_at", NpgsqlDbType.TimestampTz) { Value = availableAt });
+        cmd.Parameters.Add(new NpgsqlParameter("@available_at", NpgsqlDbType.TimestampTz) { Value = (object?)availableAt ?? DBNull.Value });
         cmd.Parameters.Add(new NpgsqlParameter("@deadline_at", NpgsqlDbType.TimestampTz) { Value = (object?)deadlineAt ?? DBNull.Value });
         cmd.Parameters.AddWithValue("@max_attempts", Math.Max(1, spec.RetryPolicy.MaxAttempts));
         cmd.Parameters.Add(new NpgsqlParameter("@business_key", NpgsqlDbType.Text) { Value = (object?)spec.BusinessKey ?? DBNull.Value });
@@ -2540,12 +2696,4 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             reader.GetFieldValue<DateTimeOffset>(6));
     }
 
-    private static UInt128 ComputeFingerprint128(ReadOnlySpan<byte> canonicalBytes)
-    {
-        Span<byte> sha = stackalloc byte[32];
-        SHA256.HashData(canonicalBytes, sha);
-        return new UInt128(
-            BitConverter.ToUInt64(sha[..8]),
-            BitConverter.ToUInt64(sha[8..16]));
-    }
 }

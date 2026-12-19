@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
+using System.Data;
 using System.Globalization;
-using System.Security.Cryptography;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
 using Maguire.Abstractions.Models;
@@ -468,6 +468,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             RunState.Cancelled,
             cancelling.CommandRevision.Next());
 
+        // O(active) cancel: immediately fence and cancel Leased/Running tasks; queued/retry rows
+        // are fenced out by runtime.run.state = Cancelled and lazily swept via SweepCancelledTasksAsync.
         await using (NpgsqlCommand cancelTasks = new("""
             UPDATE runtime.task
             SET state = @cancelled,
@@ -477,16 +479,13 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 lease_epoch = lease_epoch + 1,
                 lease_until = NULL,
                 updated_at = clock_timestamp()
-            WHERE run_id = @run_id AND state IN (@blocked, @ready, @leased, @running, @retry_wait);
+            WHERE run_id = @run_id AND state IN (@leased, @running);
             """, conn, tx))
         {
             cancelTasks.Parameters.AddWithValue("@cancelled", (int)TaskState.Cancelled);
             cancelTasks.Parameters.AddWithValue("@run_id", runId.Value);
-            cancelTasks.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
-            cancelTasks.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
             cancelTasks.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
             cancelTasks.Parameters.AddWithValue("@running", (int)TaskState.Running);
-            cancelTasks.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
             await cancelTasks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
@@ -517,6 +516,52 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             StartedAtUtc = startedAt,
             TerminalAtUtc = terminalAt,
         };
+    }
+
+    /// <summary>
+    /// Lazily sweeps up to <paramref name="maxBatch"/> unswept queued/blocked/retry tasks belonging to a
+    /// <see cref="RunState.Cancelled"/> run into <see cref="TaskState.Cancelled"/> in bounded O(batch) chunks.
+    /// </summary>
+    public async ValueTask<int> SweepCancelledTasksAsync(RunId runId, int maxBatch = 1000, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatch);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        await using NpgsqlCommand cmd = new("""
+            WITH batch AS (
+                SELECT t.task_id
+                FROM runtime.task t
+                INNER JOIN runtime.run r ON r.run_id = t.run_id
+                WHERE t.run_id = @run_id
+                  AND r.state = @run_cancelled
+                  AND t.state IN (@blocked, @ready, @retry_wait)
+                ORDER BY t.task_id ASC
+                LIMIT @max_batch
+                FOR UPDATE OF t SKIP LOCKED
+            )
+            UPDATE runtime.task t
+            SET state = @task_cancelled,
+                lease_owner = NULL,
+                lease_owner_incarnation = NULL,
+                lease_partition_epoch = 0,
+                lease_until = NULL,
+                updated_at = clock_timestamp()
+            FROM batch
+            WHERE t.task_id = batch.task_id;
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("@run_id", runId.Value);
+        cmd.Parameters.AddWithValue("@run_cancelled", (int)RunState.Cancelled);
+        cmd.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
+        cmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+        cmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
+        cmd.Parameters.AddWithValue("@max_batch", maxBatch);
+        cmd.Parameters.AddWithValue("@task_cancelled", (int)TaskState.Cancelled);
+
+        int swept = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return swept;
     }
 
     /// <inheritdoc />
@@ -746,10 +791,15 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             return Array.Empty<TaskSubmissionReceipt>();
         }
 
+        // Pre-allocate needed Hi/Lo IDs BEFORE opening the write transaction to prevent connection-pool exhaustion deadlocks.
+        PreallocatedIdPool taskIdPool = await PreallocateIdsAsync("task", items.Count, ct).ConfigureAwait(false);
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        RunRecord run = await RequireRunForUpdateAsync(conn, tx, runId, ct).ConfigureAwait(false);
+        // Lock runtime.run FOR SHARE (not FOR UPDATE) so concurrent submits/commits proceed in parallel
+        // while still cleanly serializing against exclusive lifecycle mutations (Pause/Cancel/Seal/Finalize).
+        RunRecord run = await RequireRunForShareAsync(conn, tx, runId, ct).ConfigureAwait(false);
         if (RunStateMachine.IsTerminal(run.State) || run.State == RunState.Cancelling)
         {
             throw new InvalidStateTransitionException(
@@ -765,9 +815,13 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await EnsurePinnedPluginAllowsExternalSubmitAsync(conn, tx, run.SpiderVersion, ct).ConfigureAwait(false);
 
         (List<TaskSubmissionReceipt> receipts, int dupCount) =
-            await InsertTasksWithDedupAsync(conn, tx, runId, items, ct).ConfigureAwait(false);
+            await InsertTasksWithDedupAsync(conn, tx, runId, items, taskIdPool, ct).ConfigureAwait(false);
 
-        await IncrementRunCountersAsync(conn, tx, runId, items.Count, dupCount, ct).ConfigureAwait(false);
+        int primaryPartition = _options.PartitionCount == 1
+            ? 0
+            : (int)((ulong)items[0].DedupKey.Fingerprint % (uint)_options.PartitionCount);
+        int counterBucket = ComputeCounterShard(primaryPartition, receipts[0].TaskId.Value);
+        await IncrementRunCountersAsync(conn, tx, runId, counterBucket, items.Count, dupCount, ct).ConfigureAwait(false);
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return receipts;
     }
@@ -908,8 +962,9 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         // Lock active Running runs FOR SHARE first to serialize with RequestPauseAsync (runtime.run -> runtime.task order).
         // Respect authoritative plugin_version lifecycle: Active (5) and Draining (7) may claim; Frozen (6) / Unloading+ stop new claims.
         Dictionary<long, long> activeRunningGenerations = new();
+        Dictionary<long, string> activeRunningTenants = new();
         await using (NpgsqlCommand lockRunsCmd = new("""
-            SELECT r.run_id, r.generation
+            SELECT r.run_id, r.generation, r.tenant_id
             FROM runtime.run r
             LEFT JOIN runtime.plugin_version pv
               ON pv.package_id = r.package_id
@@ -946,7 +1001,9 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             await using NpgsqlDataReader runReader = await lockRunsCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await runReader.ReadAsync(ct).ConfigureAwait(false))
             {
-                activeRunningGenerations[runReader.GetInt64(0)] = runReader.GetInt64(1);
+                long rid = runReader.GetInt64(0);
+                activeRunningGenerations[rid] = runReader.GetInt64(1);
+                activeRunningTenants[rid] = runReader.GetString(2);
             }
         }
 
@@ -956,30 +1013,44 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         }
 
         long[] activeRunningRunIds = activeRunningGenerations.Keys.ToArray();
+        int distinctActiveTenants = activeRunningTenants.Values.Distinct(StringComparer.Ordinal).Count();
 
-        // Promote any due RetryWait tasks in this partition before claiming.
+        // Promote a bounded batch of due RetryWait tasks in this partition belonging to active Running runs
+        // using ORDER BY task_id ASC FOR UPDATE SKIP LOCKED (preventing unbounded full-backlog lock storms).
+        int promoteLimit = Math.Max(request.MaxBatch * 4, 256);
         await using (NpgsqlCommand promoteCmd = new("""
-            UPDATE runtime.task
+            WITH due AS (
+                SELECT t.task_id
+                FROM runtime.task t
+                WHERE t.partition_id = @partition_id
+                  AND (@owned_pids IS NULL OR t.partition_id = ANY(@owned_pids))
+                  AND t.run_id = ANY(@run_ids)
+                  AND t.state = @retry_wait
+                  AND t.available_at <= clock_timestamp()
+                  AND (
+                      @cluster_authority = FALSE
+                      OR EXISTS (
+                          SELECT 1
+                          FROM cluster.partition cp
+                          WHERE cp.partition_id = t.partition_id
+                            AND cp.owner_id = @worker_id
+                            AND cp.owner_incarnation = @worker_incarnation
+                            AND cp.status = 'active'
+                            AND cp.lease_until IS NOT NULL
+                            AND cp.lease_until > clock_timestamp()
+                            AND (@fenced_owner_epoch IS NULL OR cp.owner_epoch = @fenced_owner_epoch)
+                      )
+                  )
+                ORDER BY t.task_id ASC
+                LIMIT @promote_limit
+                FOR UPDATE OF t SKIP LOCKED
+            )
+            UPDATE runtime.task t
             SET state = @ready,
                 updated_at = clock_timestamp()
-            WHERE partition_id = @partition_id
-              AND (@owned_pids IS NULL OR partition_id = ANY(@owned_pids))
-              AND state = @retry_wait
-              AND available_at <= clock_timestamp()
-              AND (
-                  @cluster_authority = FALSE
-                  OR EXISTS (
-                      SELECT 1
-                      FROM cluster.partition cp
-                      WHERE cp.partition_id = runtime.task.partition_id
-                        AND cp.owner_id = @worker_id
-                        AND cp.owner_incarnation = @worker_incarnation
-                        AND cp.status = 'active'
-                        AND cp.lease_until IS NOT NULL
-                        AND cp.lease_until > clock_timestamp()
-                        AND (@fenced_owner_epoch IS NULL OR cp.owner_epoch = @fenced_owner_epoch)
-                  )
-              );
+            FROM due
+            WHERE t.task_id = due.task_id
+              AND t.state = @retry_wait;
             """, conn, tx))
         {
             promoteCmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
@@ -987,6 +1058,10 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             promoteCmd.Parameters.Add(new NpgsqlParameter("@owned_pids", NpgsqlDbType.Array | NpgsqlDbType.Integer)
             {
                 Value = (object?)ownedPartitionIds ?? DBNull.Value,
+            });
+            promoteCmd.Parameters.Add(new NpgsqlParameter("@run_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
+            {
+                Value = activeRunningRunIds,
             });
             promoteCmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
             promoteCmd.Parameters.AddWithValue("@cluster_authority", clusterAuthority);
@@ -996,6 +1071,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             {
                 Value = fencedOwnerEpoch.HasValue ? fencedOwnerEpoch.Value.Value : DBNull.Value,
             });
+            promoteCmd.Parameters.AddWithValue("@promote_limit", promoteLimit);
             await promoteCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
@@ -1003,80 +1079,67 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             ? request.AllowedKinds.Select(static k => (int)k).ToArray()
             : null;
 
+        // Bounded indexed FOR UPDATE SKIP LOCKED selection:
+        // - Single-tenant fast path uses ix_runtime_task_ready directly in O(max_batch).
+        // - Multi-tenant path selects unlocked bounded per-run LATERAL candidates first, ranks & picks strictly LIMIT @remaining,
+        //   and locks ONLY the chosen task_ids via FOR UPDATE SKIP LOCKED (with bounded retry on contention)
+        //   so concurrent workers never over-lock unchosen rows or starve across tenants!
         List<(long TaskId, long RunId, long Epoch, DateTimeOffset LeaseUntil, byte[] SpecJson, string TenantId)> claimed = [];
-        await using (NpgsqlCommand claimCmd = new("""
-            WITH ranked AS (
-                SELECT t.task_id,
-                       t.available_at,
-                       t.priority_bucket,
-                       r.tenant_id,
-                       COALESCE(tf.last_claim_seq, 0) AS last_claim_seq,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY r.tenant_id
-                           ORDER BY t.priority_bucket DESC, t.available_at ASC, t.task_id ASC
-                       ) AS tenant_rank
-                FROM runtime.task t
-                INNER JOIN runtime.run r ON r.run_id = t.run_id
-                LEFT JOIN runtime.tenant_fairness tf ON tf.tenant_id = r.tenant_id
-                WHERE t.partition_id = @partition_id
-                  AND (@owned_pids IS NULL OR t.partition_id = ANY(@owned_pids))
-                  AND t.run_id = ANY(@run_ids)
-                  AND t.state = @ready
-                  AND t.available_at <= clock_timestamp()
-                  AND (@allowed_kinds IS NULL OR t.task_kind = ANY(@allowed_kinds))
-            ),
-            picked AS (
-                SELECT t.task_id,
-                       rk.tenant_id
-                FROM runtime.task t
-                INNER JOIN ranked rk ON rk.task_id = t.task_id
-                WHERE t.state = @ready
-                  AND t.available_at <= clock_timestamp()
-                ORDER BY rk.tenant_rank ASC,
-                         rk.last_claim_seq ASC,
-                         rk.tenant_id ASC,
-                         rk.priority_bucket DESC,
-                         rk.available_at ASC,
-                         t.task_id ASC
-                LIMIT @max_batch
-                FOR UPDATE OF t SKIP LOCKED
-            )
-            UPDATE runtime.task t
-            SET state = @leased,
-                lease_owner = @worker_id,
-                lease_owner_incarnation = @worker_incarnation,
-                lease_partition_epoch = CASE
-                    WHEN @cluster_authority THEN COALESCE((
-                        SELECT cp.owner_epoch
-                        FROM cluster.partition cp
-                        WHERE cp.partition_id = t.partition_id
-                    ), 0)
-                    ELSE 0
-                END,
-                lease_epoch = t.lease_epoch + 1,
-                lease_until = clock_timestamp() + @lease_duration,
-                attempt_count = t.attempt_count + 1,
-                updated_at = clock_timestamp()
-            FROM picked
-            WHERE t.task_id = picked.task_id
-              AND t.state = @ready
-              AND (
-                  @cluster_authority = FALSE
-                  OR EXISTS (
-                      SELECT 1
-                      FROM cluster.partition cp
-                      WHERE cp.partition_id = t.partition_id
-                        AND cp.owner_id = @worker_id
-                        AND cp.owner_incarnation = @worker_incarnation
-                        AND cp.status = 'active'
-                        AND cp.lease_until IS NOT NULL
-                        AND cp.lease_until > clock_timestamp()
-                        AND (@fenced_owner_epoch IS NULL OR cp.owner_epoch = @fenced_owner_epoch)
-                  )
-              )
-            RETURNING t.task_id, t.run_id, t.lease_epoch, t.lease_until, t.spec_json, picked.tenant_id;
-            """, conn, tx))
+        if (distinctActiveTenants <= 1)
         {
+            const string singleTenantClaimSql = """
+                WITH picked AS (
+                    SELECT t.task_id,
+                           r.tenant_id
+                    FROM runtime.task t
+                    INNER JOIN runtime.run r ON r.run_id = t.run_id
+                    WHERE t.partition_id = @partition_id
+                      AND (@owned_pids IS NULL OR t.partition_id = ANY(@owned_pids))
+                      AND t.run_id = ANY(@run_ids)
+                      AND t.state = @ready
+                      AND t.available_at <= clock_timestamp()
+                      AND (@allowed_kinds IS NULL OR t.task_kind = ANY(@allowed_kinds))
+                    ORDER BY t.priority_bucket DESC, t.available_at ASC, t.task_id ASC
+                    LIMIT @max_batch
+                    FOR UPDATE OF t SKIP LOCKED
+                )
+                UPDATE runtime.task t
+                SET state = @leased,
+                    lease_owner = @worker_id,
+                    lease_owner_incarnation = @worker_incarnation,
+                    lease_partition_epoch = CASE
+                        WHEN @cluster_authority THEN COALESCE((
+                            SELECT cp.owner_epoch
+                            FROM cluster.partition cp
+                            WHERE cp.partition_id = t.partition_id
+                        ), 0)
+                        ELSE 0
+                    END,
+                    lease_epoch = t.lease_epoch + 1,
+                    lease_until = clock_timestamp() + @lease_duration,
+                    attempt_count = t.attempt_count + 1,
+                    updated_at = clock_timestamp()
+                FROM picked
+                WHERE t.task_id = picked.task_id
+                  AND t.state = @ready
+                  AND (
+                      @cluster_authority = FALSE
+                      OR EXISTS (
+                          SELECT 1
+                          FROM cluster.partition cp
+                          WHERE cp.partition_id = t.partition_id
+                            AND cp.owner_id = @worker_id
+                            AND cp.owner_incarnation = @worker_incarnation
+                            AND cp.status = 'active'
+                            AND cp.lease_until IS NOT NULL
+                            AND cp.lease_until > clock_timestamp()
+                            AND (@fenced_owner_epoch IS NULL OR cp.owner_epoch = @fenced_owner_epoch)
+                      )
+                  )
+                RETURNING t.task_id, t.run_id, t.lease_epoch, t.lease_until, t.spec_json, picked.tenant_id;
+                """;
+
+            await using NpgsqlCommand claimCmd = new(singleTenantClaimSql, conn, tx);
             claimCmd.Parameters.AddWithValue("@partition_id", request.Partition.Value);
             claimCmd.Parameters.Add(new NpgsqlParameter("@owned_pids", NpgsqlDbType.Array | NpgsqlDbType.Integer)
             {
@@ -1115,6 +1178,196 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     reader.GetFieldValue<DateTimeOffset>(3),
                     reader.GetFieldValue<byte[]>(4),
                     reader.GetString(5)));
+            }
+        }
+        else
+        {
+            const int maxMultiTenantAttempts = 4;
+            List<long> excludedTaskIds = [];
+            for (int attempt = 0; attempt < maxMultiTenantAttempts && claimed.Count < request.MaxBatch; attempt++)
+            {
+                int remaining = request.MaxBatch - claimed.Count;
+                int perRunProbeLimit = Math.Min(Math.Max(remaining * 2, 4), 256);
+
+                List<long> pickedIds = [];
+                Dictionary<long, string> pickedTenants = new(remaining);
+                await using (NpgsqlCommand probeCmd = new("""
+                    WITH ordered_runs AS (
+                        SELECT r.run_id,
+                               r.tenant_id,
+                               COALESCE(tf.last_claim_seq, 0) AS last_claim_seq
+                        FROM runtime.run r
+                        LEFT JOIN runtime.tenant_fairness tf ON tf.tenant_id = r.tenant_id
+                        WHERE r.run_id = ANY(@run_ids)
+                        ORDER BY COALESCE(tf.last_claim_seq, 0) ASC, r.tenant_id ASC, r.run_id ASC
+                    ),
+                    per_run_pick AS (
+                        SELECT o.tenant_id,
+                               o.last_claim_seq,
+                               cand.task_id,
+                               cand.priority_bucket,
+                               cand.available_at
+                        FROM ordered_runs o
+                        CROSS JOIN LATERAL (
+                            SELECT t2.task_id,
+                                   t2.priority_bucket,
+                                   t2.available_at
+                            FROM runtime.task t2
+                            WHERE t2.partition_id = @partition_id
+                              AND (@owned_pids IS NULL OR t2.partition_id = ANY(@owned_pids))
+                              AND t2.run_id = o.run_id
+                              AND t2.state = @ready
+                              AND t2.available_at <= clock_timestamp()
+                              AND (@allowed_kinds IS NULL OR t2.task_kind = ANY(@allowed_kinds))
+                              AND (@exclude_ids IS NULL OR NOT (t2.task_id = ANY(@exclude_ids)))
+                            ORDER BY t2.priority_bucket DESC, t2.available_at ASC, t2.task_id ASC
+                            LIMIT @per_run_limit
+                        ) cand
+                    ),
+                    ranked_bounded AS (
+                        SELECT task_id,
+                               tenant_id,
+                               last_claim_seq,
+                               priority_bucket,
+                               available_at,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY tenant_id
+                                   ORDER BY priority_bucket DESC, available_at ASC, task_id ASC
+                               ) AS tenant_rank
+                        FROM per_run_pick
+                    )
+                    SELECT task_id, tenant_id
+                    FROM ranked_bounded
+                    ORDER BY tenant_rank ASC,
+                             last_claim_seq ASC,
+                             tenant_id ASC,
+                             priority_bucket DESC,
+                             available_at ASC,
+                             task_id ASC
+                    LIMIT @remaining;
+                    """, conn, tx))
+                {
+                    probeCmd.Parameters.AddWithValue("@partition_id", request.Partition.Value);
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@owned_pids", NpgsqlDbType.Array | NpgsqlDbType.Integer)
+                    {
+                        Value = (object?)ownedPartitionIds ?? DBNull.Value,
+                    });
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@run_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
+                    {
+                        Value = activeRunningRunIds,
+                    });
+                    probeCmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@allowed_kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer)
+                    {
+                        Value = (object?)allowedKinds ?? DBNull.Value,
+                    });
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@exclude_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
+                    {
+                        Value = excludedTaskIds.Count > 0 ? excludedTaskIds.ToArray() : DBNull.Value,
+                    });
+                    probeCmd.Parameters.AddWithValue("@per_run_limit", perRunProbeLimit);
+                    probeCmd.Parameters.AddWithValue("@remaining", remaining);
+
+                    await using NpgsqlDataReader probeReader = await probeCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                    while (await probeReader.ReadAsync(ct).ConfigureAwait(false))
+                    {
+                        long tid = probeReader.GetInt64(0);
+                        pickedIds.Add(tid);
+                        pickedTenants[tid] = probeReader.GetString(1);
+                    }
+                }
+
+                if (pickedIds.Count == 0)
+                {
+                    break;
+                }
+
+                int claimedInAttempt = 0;
+                await using (NpgsqlCommand lockUpdateCmd = new("""
+                    WITH locked AS (
+                        SELECT t.task_id
+                        FROM runtime.task t
+                        WHERE t.task_id = ANY(@picked_ids)
+                          AND t.state = @ready
+                          AND t.available_at <= clock_timestamp()
+                        ORDER BY t.task_id ASC
+                        FOR UPDATE OF t SKIP LOCKED
+                    )
+                    UPDATE runtime.task t
+                    SET state = @leased,
+                        lease_owner = @worker_id,
+                        lease_owner_incarnation = @worker_incarnation,
+                        lease_partition_epoch = CASE
+                            WHEN @cluster_authority THEN COALESCE((
+                                SELECT cp.owner_epoch
+                                FROM cluster.partition cp
+                                WHERE cp.partition_id = t.partition_id
+                            ), 0)
+                            ELSE 0
+                        END,
+                        lease_epoch = t.lease_epoch + 1,
+                        lease_until = clock_timestamp() + @lease_duration,
+                        attempt_count = t.attempt_count + 1,
+                        updated_at = clock_timestamp()
+                    FROM locked
+                    WHERE t.task_id = locked.task_id
+                      AND t.state = @ready
+                      AND (
+                          @cluster_authority = FALSE
+                          OR EXISTS (
+                              SELECT 1
+                              FROM cluster.partition cp
+                              WHERE cp.partition_id = t.partition_id
+                                AND cp.owner_id = @worker_id
+                                AND cp.owner_incarnation = @worker_incarnation
+                                AND cp.status = 'active'
+                                AND cp.lease_until IS NOT NULL
+                                AND cp.lease_until > clock_timestamp()
+                                AND (@fenced_owner_epoch IS NULL OR cp.owner_epoch = @fenced_owner_epoch)
+                          )
+                      )
+                    RETURNING t.task_id, t.run_id, t.lease_epoch, t.lease_until, t.spec_json;
+                    """, conn, tx))
+                {
+                    lockUpdateCmd.Parameters.Add(new NpgsqlParameter("@picked_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
+                    {
+                        Value = pickedIds.ToArray(),
+                    });
+                    lockUpdateCmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+                    lockUpdateCmd.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
+                    lockUpdateCmd.Parameters.AddWithValue("@worker_id", request.Worker.WorkerId.Value);
+                    lockUpdateCmd.Parameters.AddWithValue("@worker_incarnation", request.Worker.Incarnation);
+                    lockUpdateCmd.Parameters.AddWithValue("@cluster_authority", clusterAuthority);
+                    lockUpdateCmd.Parameters.Add(new NpgsqlParameter("@fenced_owner_epoch", NpgsqlDbType.Bigint)
+                    {
+                        Value = fencedOwnerEpoch.HasValue ? fencedOwnerEpoch.Value.Value : DBNull.Value,
+                    });
+                    lockUpdateCmd.Parameters.Add(new NpgsqlParameter("@lease_duration", NpgsqlDbType.Interval)
+                    {
+                        Value = leaseDuration,
+                    });
+
+                    await using NpgsqlDataReader updReader = await lockUpdateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                    while (await updReader.ReadAsync(ct).ConfigureAwait(false))
+                    {
+                        long tid = updReader.GetInt64(0);
+                        claimed.Add((
+                            tid,
+                            updReader.GetInt64(1),
+                            updReader.GetInt64(2),
+                            updReader.GetFieldValue<DateTimeOffset>(3),
+                            updReader.GetFieldValue<byte[]>(4),
+                            pickedTenants[tid]));
+                        claimedInAttempt++;
+                    }
+                }
+
+                // Exclude already attempted/contended candidates on retry so we immediately move to uncontended rows.
+                excludedTaskIds.AddRange(pickedIds);
+                if (claimedInAttempt == pickedIds.Count && pickedIds.Count < remaining)
+                {
+                    break;
+                }
             }
         }
 
@@ -1302,12 +1555,16 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         // Query PostgreSQL's authoritative live clock AFTER all row locks have been acquired.
         DateTimeOffset authoritativeNowAfterLocks = await ReadClockTimestampAsync(conn, tx, ct).ConfigureAwait(false);
 
-        List<LeaseRenewResult> results = new(items.Count);
-        foreach (LeaseRenewItem item in items)
+        List<long> eligibleTaskIds = [];
+        List<int> eligibleIndices = [];
+        LeaseRenewResult[] results = new LeaseRenewResult[items.Count];
+
+        for (int idx = 0; idx < items.Count; idx++)
         {
+            LeaseRenewItem item = items[idx];
             if (!lockedTasks.TryGetValue(item.TaskId.Value, out var task))
             {
-                results.Add(new LeaseRenewResult(item.TaskId, item.AttemptEpoch, false, "Task does not exist."));
+                results[idx] = new LeaseRenewResult(item.TaskId, item.AttemptEpoch, false, "Task does not exist.");
                 continue;
             }
 
@@ -1330,27 +1587,47 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
 
             if (!taskLeaseValid || !partitionValid)
             {
-                results.Add(new LeaseRenewResult(
+                results[idx] = new LeaseRenewResult(
                     item.TaskId,
                     item.AttemptEpoch,
                     false,
-                    "Lease expired, released, or fenced by newer AttemptEpoch or expired partition."));
+                    "Lease expired, released, or fenced by newer AttemptEpoch or expired partition.");
                 continue;
             }
 
-            await using NpgsqlCommand cmd = new("""
+            eligibleTaskIds.Add(item.TaskId.Value);
+            eligibleIndices.Add(idx);
+        }
+
+        if (eligibleTaskIds.Count > 0)
+        {
+            HashSet<long> renewedIds = [];
+            await using NpgsqlCommand renewBatchCmd = new("""
                 UPDATE runtime.task
                 SET lease_until = clock_timestamp() + @ext,
                     updated_at = clock_timestamp()
-                WHERE task_id = @task_id;
+                WHERE task_id = ANY(@task_ids)
+                RETURNING task_id;
                 """, conn, tx);
-            cmd.Parameters.Add(new NpgsqlParameter("@ext", NpgsqlDbType.Interval) { Value = leaseExtension });
-            cmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
+            renewBatchCmd.Parameters.Add(new NpgsqlParameter("@ext", NpgsqlDbType.Interval) { Value = leaseExtension });
+            renewBatchCmd.Parameters.Add(new NpgsqlParameter("@task_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
+            {
+                Value = eligibleTaskIds.Distinct().ToArray(),
+            });
 
-            int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            results.Add(rows == 1
-                ? new LeaseRenewResult(item.TaskId, item.AttemptEpoch, true)
-                : new LeaseRenewResult(item.TaskId, item.AttemptEpoch, false, "Lease expired, released, or fenced by newer AttemptEpoch."));
+            await using NpgsqlDataReader renewedReader = await renewBatchCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await renewedReader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                renewedIds.Add(renewedReader.GetInt64(0));
+            }
+
+            foreach (int idx in eligibleIndices)
+            {
+                LeaseRenewItem item = items[idx];
+                results[idx] = renewedIds.Contains(item.TaskId.Value)
+                    ? new LeaseRenewResult(item.TaskId, item.AttemptEpoch, true)
+                    : new LeaseRenewResult(item.TaskId, item.AttemptEpoch, false, "Lease expired, released, or fenced by newer AttemptEpoch.");
+            }
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -1368,10 +1645,16 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             return Array.Empty<CommitItemResult>();
         }
 
+        // Pre-allocate all potentially needed child task IDs BEFORE opening the write transaction.
+        int potentialChildCount = CountPotentialChildTasks(items);
+        PreallocatedIdPool childIdPool = potentialChildCount > 0
+            ? await PreallocateIdsAsync("task", potentialChildCount, ct).ConfigureAwait(false)
+            : PreallocatedIdPool.Empty;
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        IReadOnlyList<CommitItemResult> results = await CommitBatchCoreAsync(conn, tx, items, ct).ConfigureAwait(false);
+        IReadOnlyList<CommitItemResult> results = await CommitBatchCoreAsync(conn, tx, items, childIdPool, ct).ConfigureAwait(false);
 
         if (_options.BeforeCommitHook is not null)
         {
@@ -1382,10 +1665,26 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         return results;
     }
 
+    private static int CountPotentialChildTasks(IReadOnlyList<CommitBatchItem> items)
+    {
+        int total = 0;
+        for (int i = 0; i < items.Count; i++)
+        {
+            AttemptOutcome outcome = items[i].Outcome;
+            if (outcome.Kind == AttemptOutcomeKind.Succeeded)
+            {
+                total += outcome.Effects.ChildTasks.Count + outcome.Effects.RemoteAssets.Count;
+            }
+        }
+
+        return total;
+    }
+
     private async ValueTask<IReadOnlyList<CommitItemResult>> CommitBatchCoreAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         IReadOnlyList<CommitBatchItem> items,
+        PreallocatedIdPool childIdPool,
         CancellationToken ct,
         PartitionId? expectedPartitionId = null,
         WorkerId? expectedLeaseOwner = null,
@@ -1487,19 +1786,21 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             }
         }
 
+        // Lock runtime.run FOR SHARE (not FOR UPDATE) so concurrent commits across partitions execute in parallel
+        // while still cleanly serializing against Pause/Cancel/Seal/Finalize exclusive lifecycle locks.
         long[] distinctRunIds = distinctRunIdSet.OrderBy(static id => id).ToArray();
         Dictionary<long, RunRecord> runsById = new();
         if (distinctRunIds.Length > 0)
         {
             await using NpgsqlCommand lockRunsCmd = new("""
-                SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
-                       state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                       discovered_count, duplicate_count, created_at, updated_at,
-                       started_at, terminal_at, source_kind, plan_id
-                FROM runtime.run
-                WHERE run_id = ANY(@run_ids)
-                ORDER BY run_id ASC
-                FOR UPDATE;
+                SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
+                       r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
+                       r.discovered_count, r.duplicate_count, r.created_at, r.updated_at,
+                       r.started_at, r.terminal_at, r.source_kind, r.plan_id
+                FROM runtime.run r
+                WHERE r.run_id = ANY(@run_ids)
+                ORDER BY r.run_id ASC
+                FOR SHARE OF r;
                 """, conn, tx);
             lockRunsCmd.Parameters.Add(new NpgsqlParameter("@run_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
             {
@@ -1559,9 +1860,48 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         // Re-verify PostgreSQL's live clock AFTER ALL FOR SHARE and FOR UPDATE locks have been acquired.
         DateTimeOffset authoritativeNowAfterLocks = await ReadClockTimestampAsync(conn, tx, ct).ConfigureAwait(false);
 
+        // Batch-read existing attempt commit_idempotency_key rows for any items supplying an IdempotencyKey
+        // so retries after post-commit network drops return idempotent success without duplicating side effects.
+        Dictionary<(long TaskId, long LeaseEpoch), (string CommitIdempotencyKey, string WorkerId, long WorkerIncarnation, AttemptOutcomeKind OutcomeKind)> existingIdemAttempts = new();
+        List<long> idemTaskIds = [];
+        List<long> idemEpochs = [];
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (!string.IsNullOrWhiteSpace(items[i].IdempotencyKey))
+            {
+                idemTaskIds.Add(items[i].TaskId.Value);
+                idemEpochs.Add(items[i].AttemptEpoch.Value);
+            }
+        }
+
+        if (idemTaskIds.Count > 0)
+        {
+            await using NpgsqlCommand idemCmd = new("""
+                SELECT a.task_id, a.lease_epoch, a.commit_idempotency_key, a.worker_id, a.worker_incarnation, a.outcome
+                FROM runtime.attempt a
+                INNER JOIN unnest(@tids, @epochs) AS q(task_id, lease_epoch)
+                  ON a.task_id = q.task_id
+                 AND a.lease_epoch = q.lease_epoch
+                WHERE a.completed_at IS NOT NULL
+                  AND a.commit_idempotency_key IS NOT NULL;
+                """, conn, tx);
+            idemCmd.Parameters.Add(new NpgsqlParameter("@tids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = idemTaskIds.ToArray() });
+            idemCmd.Parameters.Add(new NpgsqlParameter("@epochs", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = idemEpochs.ToArray() });
+            await using NpgsqlDataReader idemReader = await idemCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await idemReader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                existingIdemAttempts[(idemReader.GetInt64(0), idemReader.GetInt64(1))] = (
+                    idemReader.GetString(2),
+                    idemReader.GetString(3),
+                    idemReader.GetInt64(4),
+                    idemReader.IsDBNull(5) ? AttemptOutcomeKind.Succeeded : (AttemptOutcomeKind)idemReader.GetInt32(5));
+            }
+        }
+
         List<CommitItemResult> results = new(items.Count);
         Dictionary<long, List<TaskSubmissionItem>> childBatchesByRun = new();
         DateTimeOffset now = authoritativeNowAfterLocks;
+        await using NpgsqlBatch commitWriteBatch = new(conn, tx);
 
         foreach (CommitBatchItem item in items)
         {
@@ -1578,6 +1918,19 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     item.AttemptEpoch,
                     false,
                     $"Task partition mismatch: task belongs to partition {task.PartitionId}, fenced partition is {expectedPartitionId.Value.Value}."));
+                continue;
+            }
+
+            // Idempotent commit replay check (handles worker retry after post-commit network drop).
+            // Never populate committedParents on replay so callers like CommitBatchFencedAsync do not duplicate side effects (e.g. shard_transfer).
+            string? trimmedIdemKey = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey.Trim();
+            if (trimmedIdemKey is not null &&
+                existingIdemAttempts.TryGetValue((item.TaskId.Value, item.AttemptEpoch.Value), out var priorAttempt) &&
+                string.Equals(priorAttempt.CommitIdempotencyKey, trimmedIdemKey, StringComparison.Ordinal) &&
+                (!expectedLeaseOwner.HasValue || string.Equals(priorAttempt.WorkerId, expectedLeaseOwner.Value.Value, StringComparison.Ordinal)) &&
+                (!expectedLeaseOwnerIncarnation.HasValue || priorAttempt.WorkerIncarnation == expectedLeaseOwnerIncarnation.Value))
+            {
+                results.Add(new CommitItemResult(item.TaskId, item.AttemptEpoch, true));
                 continue;
             }
 
@@ -1722,39 +2075,37 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                         ? $"task:{item.TaskId.Value}:result:{i.ToString(CultureInfo.InvariantCulture)}"
                         : r.IdempotencyKey.Trim();
 
-                    await using NpgsqlCommand resCmd = new("""
+                    NpgsqlBatchCommand resCmd = new("""
                         INSERT INTO runtime.result (run_id, task_id, idempotency_key, business_key, schema_id, payload_json, created_at)
                         VALUES (@run_id, @task_id, @idem, @bk, @schema_id, @payload, clock_timestamp())
                         ON CONFLICT (run_id, idempotency_key) DO NOTHING;
-                        """, conn, tx);
+                        """);
                     resCmd.Parameters.AddWithValue("@run_id", task.RunId.Value);
                     resCmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
                     resCmd.Parameters.AddWithValue("@idem", resultIdem);
                     resCmd.Parameters.Add(new NpgsqlParameter("@bk", NpgsqlDbType.Text) { Value = (object?)r.BusinessKey ?? DBNull.Value });
                     resCmd.Parameters.AddWithValue("@schema_id", r.SchemaId);
                     resCmd.Parameters.AddWithValue("@payload", r.PayloadUtf8Json.ToArray());
-                    await resCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    commitWriteBatch.BatchCommands.Add(resCmd);
                 }
 
                 foreach (StagedAssetCommitRecord staged in outcome.Effects.StagedAssets)
                 {
-                    await using (NpgsqlCommand objCmd = new("""
+                    NpgsqlBatchCommand objCmd = new("""
                         INSERT INTO assets.object (
                             tenant_id, sha256_digest, store_id, bucket, object_key, length_bytes, content_type, created_at)
                         VALUES (
                             @tenant_id, @digest, @store_id, @bucket, @object_key, @length_bytes, @content_type, clock_timestamp())
                         ON CONFLICT (tenant_id, sha256_digest) DO NOTHING;
-                        """, conn, tx))
-                    {
-                        objCmd.Parameters.AddWithValue("@tenant_id", staged.TenantId.Value);
-                        objCmd.Parameters.AddWithValue("@digest", staged.ContentSha256);
-                        objCmd.Parameters.AddWithValue("@store_id", staged.StoreId);
-                        objCmd.Parameters.AddWithValue("@bucket", staged.Bucket);
-                        objCmd.Parameters.AddWithValue("@object_key", staged.StorageKey);
-                        objCmd.Parameters.AddWithValue("@length_bytes", staged.SizeBytes);
-                        objCmd.Parameters.Add(new NpgsqlParameter("@content_type", NpgsqlDbType.Text) { Value = (object?)staged.ContentType ?? DBNull.Value });
-                        await objCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                    }
+                        """);
+                    objCmd.Parameters.AddWithValue("@tenant_id", staged.TenantId.Value);
+                    objCmd.Parameters.AddWithValue("@digest", staged.ContentSha256);
+                    objCmd.Parameters.AddWithValue("@store_id", staged.StoreId);
+                    objCmd.Parameters.AddWithValue("@bucket", staged.Bucket);
+                    objCmd.Parameters.AddWithValue("@object_key", staged.StorageKey);
+                    objCmd.Parameters.AddWithValue("@length_bytes", staged.SizeBytes);
+                    objCmd.Parameters.Add(new NpgsqlParameter("@content_type", NpgsqlDbType.Text) { Value = (object?)staged.ContentType ?? DBNull.Value });
+                    commitWriteBatch.BatchCommands.Add(objCmd);
 
                     string sourceUri = !string.IsNullOrWhiteSpace(staged.SourceUri)
                         ? staged.SourceUri
@@ -1766,7 +2117,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                         ? staged.AuthorizationScope
                         : task.Spec.AuthorizationScope;
 
-                    await using (NpgsqlCommand refCmd = new("""
+                    NpgsqlBatchCommand refCmd = new("""
                         INSERT INTO assets.reference (
                             tenant_id, run_id, task_id, sha256_digest, source_uri, authorization_scope,
                             etag, business_key, file_name, idempotency_key, created_at)
@@ -1775,20 +2126,18 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                             @etag, @business_key, @file_name, @idem_key, clock_timestamp())
                         ON CONFLICT (tenant_id, run_id, idempotency_key)
                             WHERE run_id IS NOT NULL AND idempotency_key IS NOT NULL DO NOTHING;
-                        """, conn, tx))
-                    {
-                        refCmd.Parameters.AddWithValue("@tenant_id", staged.TenantId.Value);
-                        refCmd.Parameters.AddWithValue("@run_id", task.RunId.Value);
-                        refCmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
-                        refCmd.Parameters.AddWithValue("@digest", staged.ContentSha256);
-                        refCmd.Parameters.AddWithValue("@source_uri", sourceUri);
-                        refCmd.Parameters.AddWithValue("@auth_scope", authScope);
-                        refCmd.Parameters.Add(new NpgsqlParameter("@etag", NpgsqlDbType.Text) { Value = (object?)staged.ETag ?? DBNull.Value });
-                        refCmd.Parameters.Add(new NpgsqlParameter("@business_key", NpgsqlDbType.Text) { Value = (object?)staged.BusinessKey ?? DBNull.Value });
-                        refCmd.Parameters.Add(new NpgsqlParameter("@file_name", NpgsqlDbType.Text) { Value = (object?)staged.FileName ?? DBNull.Value });
-                        refCmd.Parameters.Add(new NpgsqlParameter("@idem_key", NpgsqlDbType.Text) { Value = string.IsNullOrWhiteSpace(staged.IdempotencyKey) ? DBNull.Value : staged.IdempotencyKey.Trim() });
-                        await refCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                    }
+                        """);
+                    refCmd.Parameters.AddWithValue("@tenant_id", staged.TenantId.Value);
+                    refCmd.Parameters.AddWithValue("@run_id", task.RunId.Value);
+                    refCmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
+                    refCmd.Parameters.AddWithValue("@digest", staged.ContentSha256);
+                    refCmd.Parameters.AddWithValue("@source_uri", sourceUri);
+                    refCmd.Parameters.AddWithValue("@auth_scope", authScope);
+                    refCmd.Parameters.Add(new NpgsqlParameter("@etag", NpgsqlDbType.Text) { Value = (object?)staged.ETag ?? DBNull.Value });
+                    refCmd.Parameters.Add(new NpgsqlParameter("@business_key", NpgsqlDbType.Text) { Value = (object?)staged.BusinessKey ?? DBNull.Value });
+                    refCmd.Parameters.Add(new NpgsqlParameter("@file_name", NpgsqlDbType.Text) { Value = (object?)staged.FileName ?? DBNull.Value });
+                    refCmd.Parameters.Add(new NpgsqlParameter("@idem_key", NpgsqlDbType.Text) { Value = string.IsNullOrWhiteSpace(staged.IdempotencyKey) ? DBNull.Value : staged.IdempotencyKey.Trim() });
+                    commitWriteBatch.BatchCommands.Add(refCmd);
                 }
 
                 if (outcome.Effects.ChildTasks.Count > 0 || outcome.Effects.RemoteAssets.Count > 0)
@@ -1839,7 +2188,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
 
                 foreach (CheckpointEffect cp in outcome.Effects.Checkpoints)
                 {
-                    await using NpgsqlCommand cpCmd = new("""
+                    NpgsqlBatchCommand cpCmd = new("""
                         INSERT INTO runtime.checkpoint (run_id, task_id, cursor_name, sequence_number, state_json, updated_at)
                         VALUES (@run_id, @task_id, @cursor, @seq, @state, clock_timestamp())
                         ON CONFLICT (run_id, cursor_name) DO UPDATE SET
@@ -1848,40 +2197,37 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                             state_json = EXCLUDED.state_json,
                             updated_at = clock_timestamp()
                         WHERE EXCLUDED.sequence_number >= runtime.checkpoint.sequence_number;
-                        """, conn, tx);
+                        """);
                     cpCmd.Parameters.AddWithValue("@run_id", task.RunId.Value);
                     cpCmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
                     cpCmd.Parameters.AddWithValue("@cursor", cp.CursorName);
                     cpCmd.Parameters.AddWithValue("@seq", cp.SequenceNumber);
                     cpCmd.Parameters.AddWithValue("@state", cp.CursorStateUtf8Json.ToArray());
-                    await cpCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    commitWriteBatch.BatchCommands.Add(cpCmd);
                 }
 
                 foreach (DomainEventEffect ev in outcome.Effects.DomainEvents)
                 {
-                    await using NpgsqlCommand evCmd = new("""
+                    NpgsqlBatchCommand evCmd = new("""
                         INSERT INTO events.outbox (event_id, run_id, task_id, tenant_id, event_type, payload_json, delivery_state, attempts, available_at, created_at)
                         VALUES (@event_id, @run_id, @task_id, @tenant_id, @event_type, @payload, 0, 0, clock_timestamp(), clock_timestamp())
                         ON CONFLICT (event_id) DO NOTHING;
-                        """, conn, tx);
+                        """);
                     evCmd.Parameters.AddWithValue("@event_id", ev.EventId.Value);
                     evCmd.Parameters.AddWithValue("@run_id", task.RunId.Value);
                     evCmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
                     evCmd.Parameters.AddWithValue("@tenant_id", task.Spec.TenantId.Value);
                     evCmd.Parameters.AddWithValue("@event_type", ev.EventType);
                     evCmd.Parameters.AddWithValue("@payload", ev.PayloadUtf8Json.ToArray());
-                    await evCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    commitWriteBatch.BatchCommands.Add(evCmd);
                 }
 
-                await UpdateTaskTerminalOrRetryAsync(
-                    conn,
-                    tx,
+                commitWriteBatch.BatchCommands.Add(BuildUpdateTaskTerminalOrRetryBatchCommand(
                     item.TaskId,
                     TaskState.Succeeded,
                     now,
                     errorCategory: null,
-                    errorMessage: null,
-                    ct).ConfigureAwait(false);
+                    errorMessage: null));
                 committedNextState = TaskState.Succeeded;
             }
             else
@@ -1910,22 +2256,17 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                         break;
                 }
 
-                await UpdateTaskTerminalOrRetryAsync(
-                    conn,
-                    tx,
+                commitWriteBatch.BatchCommands.Add(BuildUpdateTaskTerminalOrRetryBatchCommand(
                     item.TaskId,
                     nextState,
                     nextAvailable,
                     outcome.ErrorCategory,
-                    outcome.ErrorMessage,
-                    ct).ConfigureAwait(false);
+                    outcome.ErrorMessage));
                 committedNextState = nextState;
 
                 if (outcome.Kind is AttemptOutcomeKind.RetryableFailure or AttemptOutcomeKind.PermanentFailure)
                 {
-                    await InsertTaskFailureEventInTxAsync(
-                        conn,
-                        tx,
+                    commitWriteBatch.BatchCommands.Add(BuildTaskFailureEventBatchCommand(
                         run.TenantId.Value,
                         task.RunId.Value,
                         run.SpiderId.Value,
@@ -1938,15 +2279,12 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                         task.Spec.BusinessKey,
                         outcome.ErrorCategory,
                         outcome.ErrorMessage,
-                        now,
-                        ct).ConfigureAwait(false);
+                        now));
                 }
 
                 if (nextState == TaskState.Dead)
                 {
-                    await InsertTaskFailureEventInTxAsync(
-                        conn,
-                        tx,
+                    commitWriteBatch.BatchCommands.Add(BuildTaskFailureEventBatchCommand(
                         run.TenantId.Value,
                         task.RunId.Value,
                         run.SpiderId.Value,
@@ -1959,12 +2297,16 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                         task.Spec.BusinessKey,
                         outcome.ErrorCategory,
                         outcome.ErrorMessage,
-                        now,
-                        ct).ConfigureAwait(false);
+                        now));
                 }
             }
 
-            await UpdateAttemptOutcomeAsync(conn, tx, item.TaskId, item.AttemptEpoch, outcome, ct).ConfigureAwait(false);
+            commitWriteBatch.BatchCommands.Add(BuildUpdateAttemptOutcomeBatchCommand(
+                item.TaskId,
+                item.AttemptEpoch,
+                outcome,
+                trimmedIdemKey,
+                committedNextState));
             string taskEventType = outcome.Kind switch
             {
                 AttemptOutcomeKind.Succeeded => "task.succeeded",
@@ -1974,9 +2316,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 AttemptOutcomeKind.Cancelled => "task.cancelled",
                 _ => "task.updated",
             };
-            await InsertRunEventInTxAsync(
-                conn,
-                tx,
+            commitWriteBatch.BatchCommands.Add(BuildInsertRunEventBatchCommand(
                 task.RunId,
                 run.TenantId,
                 taskEventType,
@@ -1989,10 +2329,18 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     resultCount = outcome.Effects.Results.Count,
                     childCount = outcome.Effects.ChildTasks.Count + outcome.Effects.RemoteAssets.Count,
                     assetCount = outcome.Effects.StagedAssets.Count,
-                }),
-                ct).ConfigureAwait(false);
+                })));
             // Update cached task state in case duplicate task_id appears later in same batch.
             tasksById[item.TaskId.Value] = task with { State = committedNextState };
+            if (trimmedIdemKey is not null)
+            {
+                existingIdemAttempts[(item.TaskId.Value, item.AttemptEpoch.Value)] = (
+                    trimmedIdemKey,
+                    task.LeaseOwner ?? string.Empty,
+                    task.LeaseOwnerIncarnation,
+                    outcome.Kind);
+            }
+
             if (committedParents is not null)
             {
                 committedParents[item.TaskId.Value] = (task.RunId, run.TenantId, outcome.Kind);
@@ -2001,12 +2349,56 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             results.Add(new CommitItemResult(item.TaskId, item.AttemptEpoch, true));
         }
 
-        foreach ((long childRunId, List<TaskSubmissionItem> children) in childBatchesByRun)
+        if (commitWriteBatch.BatchCommands.Count > 0)
         {
-            (_, int dupCount) = await InsertTasksWithDedupAsync(conn, tx, new RunId(childRunId), children, ct)
-                .ConfigureAwait(false);
-            await IncrementRunCountersAsync(conn, tx, new RunId(childRunId), children.Count, dupCount, ct)
-                .ConfigureAwait(false);
+            await commitWriteBatch.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (childBatchesByRun.Count > 0)
+        {
+            // Pre-acquire ALL dedup advisory locks across ALL runs in ONE globally sorted MATERIALIZED CTE
+            // (ORDER BY hashtextextended(k, 0)) so multi-run CommitBatchAsync can NEVER AB-BA deadlock!
+            List<string> allChildLockKeys = [];
+            foreach (List<TaskSubmissionItem> children in childBatchesByRun.Values)
+            {
+                for (int i = 0; i < children.Count; i++)
+                {
+                    TaskSubmissionItem child = children[i];
+                    if (!child.Task.DedupPolicy.Enabled)
+                    {
+                        continue;
+                    }
+
+                    string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(child.DedupKey.Scope);
+                    (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(child.DedupKey.Fingerprint);
+                    allChildLockKeys.Add($"{scopeKey}|{fpHi.ToString(CultureInfo.InvariantCulture)}|{fpLo.ToString(CultureInfo.InvariantCulture)}");
+                }
+            }
+
+            if (allChildLockKeys.Count > 0)
+            {
+                await AcquireDedupAdvisoryLocksAsync(conn, tx, allChildLockKeys.ToArray(), ct).ConfigureAwait(false);
+            }
+
+            foreach ((long childRunId, List<TaskSubmissionItem> children) in childBatchesByRun.OrderBy(static kv => kv.Key))
+            {
+                (List<TaskSubmissionReceipt> childReceipts, int dupCount) = await InsertTasksWithDedupAsync(
+                    conn,
+                    tx,
+                    new RunId(childRunId),
+                    children,
+                    childIdPool,
+                    blockIds: null,
+                    blockOrdinals: null,
+                    ct,
+                    advisoryLocksAlreadyHeld: true).ConfigureAwait(false);
+                int primaryPartition = _options.PartitionCount == 1
+                    ? 0
+                    : (int)((ulong)children[0].DedupKey.Fingerprint % (uint)_options.PartitionCount);
+                int counterBucket = ComputeCounterShard(primaryPartition, childReceipts[0].TaskId.Value);
+                await IncrementRunCountersAsync(conn, tx, new RunId(childRunId), counterBucket, children.Count, dupCount, ct)
+                    .ConfigureAwait(false);
+            }
         }
 
         return results;
@@ -2265,22 +2657,35 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
     public async ValueTask<int> RecoverExpiredLeasesAsync(DateTimeOffset utcNow, int maxBatch, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatch);
-        DateTimeOffset cutoff = utcNow.ToUniversalTime();
+        _ = utcNow; // PostgreSQL lease expiry and RetryWait promotion always use authoritative server clock_timestamp().
 
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         await using (NpgsqlCommand promoteCmd = new("""
-            UPDATE runtime.task
+            WITH due AS (
+                SELECT t.task_id
+                FROM runtime.task t
+                INNER JOIN runtime.run r ON r.run_id = t.run_id
+                WHERE r.state = @run_running
+                  AND t.state = @retry_wait
+                  AND t.available_at <= clock_timestamp()
+                ORDER BY t.task_id ASC
+                LIMIT @max_batch
+                FOR UPDATE OF t SKIP LOCKED
+            )
+            UPDATE runtime.task t
             SET state = @ready,
                 updated_at = clock_timestamp()
-            WHERE state = @retry_wait
-              AND available_at <= LEAST(@cutoff, clock_timestamp());
+            FROM due
+            WHERE t.task_id = due.task_id
+              AND t.state = @retry_wait;
             """, conn, tx))
         {
             promoteCmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+            promoteCmd.Parameters.AddWithValue("@run_running", (int)RunState.Running);
             promoteCmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
-            promoteCmd.Parameters.Add(new NpgsqlParameter("@cutoff", NpgsqlDbType.TimestampTz) { Value = cutoff });
+            promoteCmd.Parameters.AddWithValue("@max_batch", maxBatch);
             await promoteCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
@@ -2292,7 +2697,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 FROM runtime.task t
                 WHERE t.state IN (@leased, @running)
                   AND t.lease_until IS NOT NULL
-                  AND t.lease_until <= LEAST(@cutoff, clock_timestamp())
+                  AND t.lease_until <= clock_timestamp()
                 ORDER BY t.lease_until ASC
                 LIMIT @max_batch
                 FOR UPDATE OF t SKIP LOCKED
@@ -2311,7 +2716,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             WHERE t.task_id = expired.task_id
               AND t.state IN (@leased, @running)
               AND t.lease_until IS NOT NULL
-              AND t.lease_until <= LEAST(@cutoff, clock_timestamp())
+              AND t.lease_until <= clock_timestamp()
             RETURNING t.task_id, expired.lease_epoch, expired.exhausted,
                       r.tenant_id, t.run_id, r.spider_id, r.spider_version,
                       expired.lease_owner, expired.lease_owner_incarnation, expired.business_key, t.updated_at;
@@ -2319,7 +2724,6 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         {
             recCmd.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
             recCmd.Parameters.AddWithValue("@running", (int)TaskState.Running);
-            recCmd.Parameters.Add(new NpgsqlParameter("@cutoff", NpgsqlDbType.TimestampTz) { Value = cutoff });
             recCmd.Parameters.AddWithValue("@max_batch", maxBatch);
             recCmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
             recCmd.Parameters.AddWithValue("@dead", (int)TaskState.Dead);
@@ -2392,9 +2796,10 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
     {
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
-            SELECT task_id, run_id, state, lease_epoch, spec_json, created_at, updated_at
-            FROM runtime.task
-            WHERE task_id = @task_id;
+            SELECT t.task_id, t.run_id, t.state, t.lease_epoch, t.spec_json, t.created_at, t.updated_at, r.state
+            FROM runtime.task t
+            INNER JOIN runtime.run r ON r.run_id = t.run_id
+            WHERE t.task_id = @task_id;
             """, conn);
         cmd.Parameters.AddWithValue("@task_id", taskId.Value);
 
@@ -2404,10 +2809,17 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             return null;
         }
 
+        TaskState rawState = (TaskState)reader.GetInt32(2);
+        RunState runState = (RunState)reader.GetInt32(7);
+        TaskState effectiveState = runState == RunState.Cancelled &&
+                                   rawState is TaskState.Blocked or TaskState.Ready or TaskState.RetryWait
+            ? TaskState.Cancelled
+            : rawState;
+
         return new TaskQueryRecord(
             new GlobalTaskId(reader.GetInt64(0)),
             new RunId(reader.GetInt64(1)),
-            (TaskState)reader.GetInt32(2),
+            effectiveState,
             new AttemptEpoch(reader.GetInt64(3)),
             TaskSpecJsonCodec.Deserialize(reader.GetFieldValue<byte[]>(4)),
             reader.GetFieldValue<DateTimeOffset>(5),
@@ -2418,19 +2830,39 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
     public async ValueTask<RunProgressSnapshot?> GetRunProgressAsync(RunId runId, CancellationToken ct = default)
     {
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
-        RunRecord? run = await ReadRunAsync(conn, tx: null, runId, forUpdate: false, forShare: false, ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct).ConfigureAwait(false);
+        await using (NpgsqlCommand roCmd = new("SET TRANSACTION READ ONLY;", conn, tx))
+        {
+            await roCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        DateTimeOffset serverNow = await ReadClockTimestampAsync(conn, tx, ct).ConfigureAwait(false);
+        RunRecord? run = await ReadRunAsync(conn, tx, runId, forUpdate: false, forShare: false, ct).ConfigureAwait(false);
         if (run is null)
         {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
             return null;
         }
 
-        TaskStateCounts counts = await ReadTaskStateCountsAsync(conn, tx: null, runId, ct).ConfigureAwait(false);
-        long unexpanded = await ReadUnexpandedBlockCountAsync(conn, tx: null, runId, ct).ConfigureAwait(false);
-        long transferPending = await ReadPendingShardTransferCountAsync(conn, tx: null, runId, ct).ConfigureAwait(false);
-        TimeSpan? oldestWaiting = null;
-        if (counts.Ready > 0 && counts.MinReadyAvailableAt.HasValue)
+        TaskStateCounts counts = await ReadTaskStateCountsAsync(conn, tx, runId, ct).ConfigureAwait(false);
+        long unexpanded = await ReadUnexpandedBlockCountAsync(conn, tx, runId, ct).ConfigureAwait(false);
+        long transferPending = await ReadPendingShardTransferCountAsync(conn, tx, runId, ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        long effectiveReady = counts.Ready;
+        long effectiveRetryWait = counts.RetryWait;
+        long effectiveCancelled = counts.Cancelled;
+        if (run.State == RunState.Cancelled)
         {
-            TimeSpan age = DateTimeOffset.UtcNow - counts.MinReadyAvailableAt.Value;
+            effectiveCancelled += counts.Blocked + counts.Ready + counts.RetryWait;
+            effectiveReady = 0;
+            effectiveRetryWait = 0;
+        }
+
+        TimeSpan? oldestWaiting = null;
+        if (effectiveReady > 0 && counts.MinReadyAvailableAt.HasValue)
+        {
+            TimeSpan age = serverNow - counts.MinReadyAvailableAt.Value;
             oldestWaiting = age < TimeSpan.Zero ? TimeSpan.Zero : age;
         }
 
@@ -2440,13 +2872,13 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             run.DiscoveredCount,
             counts.Total,
             run.DuplicateCount,
-            counts.Ready,
+            effectiveReady,
             counts.Leased,
             counts.Running,
-            counts.RetryWait,
+            effectiveRetryWait,
             counts.Succeeded,
             counts.Dead,
-            counts.Cancelled,
+            effectiveCancelled,
             Unexpanded: unexpanded,
             TransferPending: transferPending,
             run.IsInputSealed,
@@ -2494,9 +2926,26 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
     private ValueTask<long> NextIdAsync(string idNamespace, CancellationToken ct)
     {
         LocalIdBucket bucket = _idBuckets.GetOrAdd(idNamespace, static ns => new LocalIdBucket(ns));
-        return bucket.TryTakeFast(out long fastId)
+        return bucket.TryTakeRangeFast(1, out long fastId)
             ? ValueTask.FromResult(fastId)
-            : bucket.RefillAndTakeAsync(this, _options.HiLoBlockSize, ct);
+            : bucket.RefillAndTakeRangeAsync(this, 1, _options.HiLoBlockSize, ct);
+    }
+
+    private async ValueTask<PreallocatedIdPool> PreallocateIdsAsync(string idNamespace, int count, CancellationToken ct)
+    {
+        if (count <= 0)
+        {
+            return PreallocatedIdPool.Empty;
+        }
+
+        LocalIdBucket bucket = _idBuckets.GetOrAdd(idNamespace, static ns => new LocalIdBucket(ns));
+        if (bucket.TryTakeRangeFast(count, out long fastStart))
+        {
+            return new PreallocatedIdPool(fastStart, count);
+        }
+
+        long start = await bucket.RefillAndTakeRangeAsync(this, count, _options.HiLoBlockSize, ct).ConfigureAwait(false);
+        return new PreallocatedIdPool(start, count);
     }
 
     private ValueTask<(List<TaskSubmissionReceipt> Receipts, int DupCount)> InsertTasksWithDedupAsync(
@@ -2504,27 +2953,28 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         NpgsqlTransaction tx,
         RunId runId,
         IReadOnlyList<TaskSubmissionItem> items,
+        PreallocatedIdPool taskIdPool,
         CancellationToken ct) =>
-        InsertTasksWithDedupAsync(conn, tx, runId, items, blockIds: null, blockOrdinals: null, ct);
+        InsertTasksWithDedupAsync(conn, tx, runId, items, taskIdPool, blockIds: null, blockOrdinals: null, ct);
 
     private async ValueTask<(List<TaskSubmissionReceipt> Receipts, int DupCount)> InsertTasksWithDedupAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         RunId runId,
         IReadOnlyList<TaskSubmissionItem> items,
+        PreallocatedIdPool taskIdPool,
         IReadOnlyList<long>? blockIds,
         IReadOnlyList<long>? blockOrdinals,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool advisoryLocksAlreadyHeld = false)
     {
-        // Acquire advisory locks in deterministic sorted order to prevent AB-BA deadlocks across concurrent batches.
-        List<(string ScopeKey, long FpHi, long FpLo)> distinctLockKeys = [];
-        HashSet<(string ScopeKey, long FpHi, long FpLo)> seenLockKeys = [];
+        // Collect distinct dedup buckets once so advisory locking and existing-key probing each run in ONE round-trip.
+        List<(string ScopeKey, long FpHi, long FpLo)> distinctBuckets = [];
+        HashSet<(string ScopeKey, long FpHi, long FpLo)> seenBuckets = [];
 
         for (int idx = 0; idx < items.Count; idx++)
         {
             TaskSubmissionItem item = items[idx];
-            long? blockId = blockIds is not null ? blockIds[idx] : null;
-            long? blockOrdinal = blockOrdinals is not null ? blockOrdinals[idx] : null;
             if (!item.Task.DedupPolicy.Enabled)
             {
                 continue;
@@ -2533,42 +2983,46 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(item.DedupKey.Scope);
             (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(item.DedupKey.Fingerprint);
             (string ScopeKey, long FpHi, long FpLo) lk = (scopeKey, fpHi, fpLo);
-            if (seenLockKeys.Add(lk))
+            if (seenBuckets.Add(lk))
             {
-                distinctLockKeys.Add(lk);
+                distinctBuckets.Add(lk);
             }
         }
 
-        if (distinctLockKeys.Count > 0)
+        Dictionary<(string ScopeKey, long FpHi, long FpLo), List<(byte[] Bytes, GlobalTaskId TaskId, int Ordinal)>> cachedBuckets = new(distinctBuckets.Count);
+
+        if (distinctBuckets.Count > 0)
         {
-            distinctLockKeys.Sort(static (a, b) =>
-            {
-                int cmp = StringComparer.Ordinal.Compare(a.ScopeKey, b.ScopeKey);
-                if (cmp != 0)
-                {
-                    return cmp;
-                }
+            // Strictly deduplicate & sort 64-bit advisory lock keys by ORDER BY hashtextextended(k, 0) inside a MATERIALIZED CTE
+            // so overlapping multi-scope batches can NEVER AB-BA deadlock!
+            string[] lockKeys = new string[distinctBuckets.Count];
+            string[] probeScopes = new string[distinctBuckets.Count];
+            long[] probeHis = new long[distinctBuckets.Count];
+            long[] probeLos = new long[distinctBuckets.Count];
 
-                cmp = a.FpHi.CompareTo(b.FpHi);
-                return cmp != 0 ? cmp : a.FpLo.CompareTo(b.FpLo);
-            });
-
-            await using NpgsqlBatch lockBatch = new(conn, tx);
-            foreach ((string scopeKey, _, long fpLo) in distinctLockKeys)
+            for (int i = 0; i < distinctBuckets.Count; i++)
             {
-                NpgsqlBatchCommand lockCmd = new("SELECT pg_advisory_xact_lock(hashtext(@scope), @fp_lo_int);");
-                lockCmd.Parameters.AddWithValue("@scope", scopeKey);
-                lockCmd.Parameters.AddWithValue("@fp_lo_int", unchecked((int)fpLo));
-                lockBatch.BatchCommands.Add(lockCmd);
+                (string s, long hi, long lo) = distinctBuckets[i];
+                lockKeys[i] = $"{s}|{hi.ToString(CultureInfo.InvariantCulture)}|{lo.ToString(CultureInfo.InvariantCulture)}";
+                probeScopes[i] = s;
+                probeHis[i] = hi;
+                probeLos[i] = lo;
+                cachedBuckets[distinctBuckets[i]] = [];
             }
 
-            await lockBatch.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            if (!advisoryLocksAlreadyHeld)
+            {
+                await AcquireDedupAdvisoryLocksAsync(conn, tx, lockKeys, ct).ConfigureAwait(false);
+            }
+
+            // Set-based batch bucket probe (eliminating N+1 ReadKeyBucketAsync round-trips).
+            await ReadKeyBucketsBatchAsync(conn, tx, probeScopes, probeHis, probeLos, cachedBuckets, ct)
+                .ConfigureAwait(false);
         }
 
         List<TaskSubmissionReceipt> receipts = new(items.Count);
         List<PendingTaskInsert> toInsert = [];
         List<PendingKeyInsert> keysToInsert = [];
-        Dictionary<(string ScopeKey, long FpHi, long FpLo), List<(byte[] Bytes, GlobalTaskId TaskId, int Ordinal)>> cachedBuckets = new();
         int dupCount = 0;
 
         for (int idx = 0; idx < items.Count; idx++)
@@ -2581,12 +3035,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 string scopeKey = TaskSpecJsonCodec.EncodeDedupScope(item.DedupKey.Scope);
                 (long fpHi, long fpLo) = TaskSpecJsonCodec.SplitFingerprint(item.DedupKey.Fingerprint);
                 (string ScopeKey, long FpHi, long FpLo) bucketKey = (scopeKey, fpHi, fpLo);
-
-                if (!cachedBuckets.TryGetValue(bucketKey, out List<(byte[] Bytes, GlobalTaskId TaskId, int Ordinal)>? entries))
-                {
-                    entries = await ReadKeyBucketAsync(conn, tx, scopeKey, fpHi, fpLo, ct).ConfigureAwait(false);
-                    cachedBuckets[bucketKey] = entries;
-                }
+                List<(byte[] Bytes, GlobalTaskId TaskId, int Ordinal)> entries = cachedBuckets[bucketKey];
 
                 ReadOnlySpan<byte> canonicalSpan = item.DedupKey.CanonicalKeyBytes.Span;
                 GlobalTaskId? existing = null;
@@ -2612,7 +3061,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     continue;
                 }
 
-                GlobalTaskId newTaskId = new(await NextIdAsync("task", ct).ConfigureAwait(false));
+                GlobalTaskId newTaskId = new(taskIdPool.TakeNext());
                 byte[] canonicalCopy = item.DedupKey.CanonicalKeyBytes.ToArray();
                 int nextOrdinal = maxOrdinal + 1;
                 entries.Add((canonicalCopy, newTaskId, nextOrdinal));
@@ -2622,7 +3071,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             }
             else
             {
-                GlobalTaskId newTaskId = new(await NextIdAsync("task", ct).ConfigureAwait(false));
+                GlobalTaskId newTaskId = new(taskIdPool.TakeNext());
                 toInsert.Add(BuildPendingTask(runId, newTaskId, item.Task, item.DedupKey.Fingerprint, blockId, blockOrdinal));
                 receipts.Add(new TaskSubmissionReceipt(newTaskId, item.DedupKey, AcceptedAsNew: true));
             }
@@ -2630,7 +3079,14 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
 
         if (keysToInsert.Count > 0)
         {
-            await InsertKeyIndexRowsAsync(conn, tx, keysToInsert, ct).ConfigureAwait(false);
+            if (keysToInsert.Count >= _options.CopyThreshold)
+            {
+                await BulkCopyInsertKeyIndexRowsAsync(conn, tx, keysToInsert, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await InsertKeyIndexRowsAsync(conn, tx, keysToInsert, ct).ConfigureAwait(false);
+            }
         }
 
         if (toInsert.Count > 0)
@@ -2660,7 +3116,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             ? 0
             : (int)((ulong)fingerprint % (uint)_options.PartitionCount);
 
-        DateTimeOffset availableAt = (spec.DueAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
+        DateTimeOffset? availableAt = spec.DueAtUtc?.ToUniversalTime();
         DateTimeOffset? deadlineAt = spec.DeadlineUtc?.ToUniversalTime();
         byte[] specJson = TaskSpecJsonCodec.Serialize(spec);
 
@@ -2686,37 +3142,92 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             blockOrdinal);
     }
 
-    private static async ValueTask<List<(byte[] Bytes, GlobalTaskId TaskId, int Ordinal)>> ReadKeyBucketAsync(
+    private static async ValueTask ReadKeyBucketsBatchAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
-        string scopeKey,
-        long fpHi,
-        long fpLo,
+        string[] scopeKeys,
+        long[] fpHis,
+        long[] fpLos,
+        Dictionary<(string ScopeKey, long FpHi, long FpLo), List<(byte[] Bytes, GlobalTaskId TaskId, int Ordinal)>> destination,
         CancellationToken ct)
     {
         await using NpgsqlCommand cmd = new("""
-            SELECT canonical_key, task_id, collision_ordinal
-            FROM frontier.key_index
-            WHERE scope_key = @scope
-              AND fingerprint_hi = @hi
-              AND fingerprint_lo = @lo
-            ORDER BY collision_ordinal ASC;
+            SELECT k.scope_key, k.fingerprint_hi, k.fingerprint_lo, k.canonical_key, k.task_id, k.collision_ordinal
+            FROM frontier.key_index k
+            INNER JOIN unnest(@scopes, @his, @los) AS q(scope_key, fp_hi, fp_lo)
+              ON k.scope_key = q.scope_key
+             AND k.fingerprint_hi = q.fp_hi
+             AND k.fingerprint_lo = q.fp_lo
+            ORDER BY k.collision_ordinal ASC;
             """, conn, tx);
-        cmd.Parameters.AddWithValue("@scope", scopeKey);
-        cmd.Parameters.AddWithValue("@hi", fpHi);
-        cmd.Parameters.AddWithValue("@lo", fpLo);
+        cmd.Parameters.Add(new NpgsqlParameter("@scopes", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = scopeKeys });
+        cmd.Parameters.Add(new NpgsqlParameter("@his", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = fpHis });
+        cmd.Parameters.Add(new NpgsqlParameter("@los", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = fpLos });
 
-        List<(byte[], GlobalTaskId, int)> list = [];
         await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
-            list.Add((
-                reader.GetFieldValue<byte[]>(0),
-                new GlobalTaskId(reader.GetInt64(1)),
-                reader.GetInt32(2)));
+            (string ScopeKey, long FpHi, long FpLo) key = (reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2));
+            if (destination.TryGetValue(key, out List<(byte[] Bytes, GlobalTaskId TaskId, int Ordinal)>? list))
+            {
+                list.Add((
+                    reader.GetFieldValue<byte[]>(3),
+                    new GlobalTaskId(reader.GetInt64(4)),
+                    reader.GetInt32(5)));
+            }
+        }
+    }
+
+    private static async ValueTask BulkCopyInsertKeyIndexRowsAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        IReadOnlyList<PendingKeyInsert> rows,
+        CancellationToken ct)
+    {
+        await using (NpgsqlCommand createStage = new("""
+            CREATE TEMP TABLE IF NOT EXISTS pg_temp.stage_key_index (
+                scope_key TEXT NOT NULL,
+                fingerprint_hi BIGINT NOT NULL,
+                fingerprint_lo BIGINT NOT NULL,
+                collision_ordinal INT NOT NULL,
+                canonical_key BYTEA NOT NULL,
+                task_id BIGINT NOT NULL
+            ) ON COMMIT DELETE ROWS;
+            TRUNCATE pg_temp.stage_key_index;
+            """, conn, tx))
+        {
+            await createStage.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        return list;
+        await using (NpgsqlBinaryImporter importer = await conn.BeginBinaryImportAsync("""
+            COPY pg_temp.stage_key_index (
+                scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal, canonical_key, task_id)
+            FROM STDIN (FORMAT BINARY)
+            """, ct).ConfigureAwait(false))
+        {
+            foreach (PendingKeyInsert row in rows)
+            {
+                await importer.StartRowAsync(ct).ConfigureAwait(false);
+                await importer.WriteAsync(row.ScopeKey, NpgsqlDbType.Text, ct).ConfigureAwait(false);
+                await importer.WriteAsync(row.FpHi, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
+                await importer.WriteAsync(row.FpLo, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
+                await importer.WriteAsync(row.Ordinal, NpgsqlDbType.Integer, ct).ConfigureAwait(false);
+                await importer.WriteAsync(row.CanonicalKey, NpgsqlDbType.Bytea, ct).ConfigureAwait(false);
+                await importer.WriteAsync(row.TaskId, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
+            }
+
+            await importer.CompleteAsync(ct).ConfigureAwait(false);
+        }
+
+        await using NpgsqlCommand mergeCmd = new("""
+            INSERT INTO frontier.key_index (
+                scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal, canonical_key, task_id, created_at)
+            SELECT
+                scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal, canonical_key, task_id, clock_timestamp()
+            FROM pg_temp.stage_key_index
+            ON CONFLICT (scope_key, fingerprint_hi, fingerprint_lo, collision_ordinal) DO NOTHING;
+            """, conn, tx);
+        await mergeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     private static async ValueTask InsertKeyIndexRowsAsync(
@@ -2763,7 +3274,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     spec_json, block_id, block_ordinal, last_error_category, last_error_message, created_at, updated_at)
                 VALUES (
                     @task_id, @partition_id, @run_id, @parent_task_id, @task_kind, @state, @priority_bucket,
-                    @available_at, @deadline_at, NULL, NULL,
+                    COALESCE(@available_at, clock_timestamp()), @deadline_at, NULL, NULL,
                     0, NULL, 0, @max_attempts, @business_key,
                     @source_id, @auth_scope, @session_key, @target_name, @schema_id,
                     @spec_json, @block_id, @block_ordinal, NULL, NULL, clock_timestamp(), clock_timestamp());
@@ -2775,7 +3286,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             cmd.Parameters.AddWithValue("@task_kind", row.TaskKind);
             cmd.Parameters.AddWithValue("@state", row.State);
             cmd.Parameters.AddWithValue("@priority_bucket", row.PriorityBucket);
-            cmd.Parameters.Add(new NpgsqlParameter("@available_at", NpgsqlDbType.TimestampTz) { Value = row.AvailableAtUtc });
+            cmd.Parameters.Add(new NpgsqlParameter("@available_at", NpgsqlDbType.TimestampTz) { Value = (object?)row.AvailableAtUtc ?? DBNull.Value });
             cmd.Parameters.Add(new NpgsqlParameter("@deadline_at", NpgsqlDbType.TimestampTz) { Value = (object?)row.DeadlineAtUtc ?? DBNull.Value });
             cmd.Parameters.AddWithValue("@max_attempts", row.MaxAttempts);
             cmd.Parameters.Add(new NpgsqlParameter("@business_key", NpgsqlDbType.Text) { Value = (object?)row.BusinessKey ?? DBNull.Value });
@@ -2808,7 +3319,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 task_kind INT NOT NULL,
                 state INT NOT NULL,
                 priority_bucket INT NOT NULL,
-                available_at TIMESTAMPTZ NOT NULL,
+                available_at TIMESTAMPTZ NULL,
                 deadline_at TIMESTAMPTZ NULL,
                 max_attempts INT NOT NULL,
                 business_key TEXT NULL,
@@ -2854,7 +3365,14 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 await importer.WriteAsync(row.TaskKind, NpgsqlDbType.Integer, ct).ConfigureAwait(false);
                 await importer.WriteAsync(row.State, NpgsqlDbType.Integer, ct).ConfigureAwait(false);
                 await importer.WriteAsync(row.PriorityBucket, NpgsqlDbType.Integer, ct).ConfigureAwait(false);
-                await importer.WriteAsync(row.AvailableAtUtc, NpgsqlDbType.TimestampTz, ct).ConfigureAwait(false);
+                if (row.AvailableAtUtc.HasValue)
+                {
+                    await importer.WriteAsync(row.AvailableAtUtc.Value, NpgsqlDbType.TimestampTz, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await importer.WriteNullAsync(ct).ConfigureAwait(false);
+                }
                 if (row.DeadlineAtUtc.HasValue)
                 {
                     await importer.WriteAsync(row.DeadlineAtUtc.Value, NpgsqlDbType.TimestampTz, ct).ConfigureAwait(false);
@@ -2919,7 +3437,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 spec_json, block_id, block_ordinal, last_error_category, last_error_message, created_at, updated_at)
             SELECT
                 task_id, partition_id, run_id, parent_task_id, task_kind, state, priority_bucket,
-                available_at, deadline_at, NULL, NULL,
+                COALESCE(available_at, clock_timestamp()), deadline_at, NULL, NULL,
                 0, NULL, 0, max_attempts, business_key,
                 source_id, authorization_scope, session_affinity_key, target_name, schema_id,
                 spec_json, block_id, block_ordinal, NULL, NULL, clock_timestamp(), clock_timestamp()
@@ -2927,6 +3445,78 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             ON CONFLICT (task_id) DO NOTHING;
             """, conn, tx);
         await mergeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static NpgsqlBatchCommand BuildUpdateTaskTerminalOrRetryBatchCommand(
+        GlobalTaskId taskId,
+        TaskState nextState,
+        DateTimeOffset availableAtUtc,
+        string? errorCategory,
+        string? errorMessage)
+    {
+        NpgsqlBatchCommand cmd = new("""
+            UPDATE runtime.task
+            SET state = @state,
+                available_at = @available_at,
+                lease_owner = NULL,
+                lease_owner_incarnation = NULL,
+                lease_partition_epoch = 0,
+                lease_until = NULL,
+                last_error_category = @err_cat,
+                last_error_message = @err_msg,
+                updated_at = clock_timestamp()
+            WHERE task_id = @task_id;
+            """);
+        cmd.Parameters.AddWithValue("@state", (int)nextState);
+        cmd.Parameters.Add(new NpgsqlParameter("@available_at", NpgsqlDbType.TimestampTz) { Value = availableAtUtc.ToUniversalTime() });
+        cmd.Parameters.Add(new NpgsqlParameter("@err_cat", NpgsqlDbType.Text) { Value = (object?)errorCategory ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@err_msg", NpgsqlDbType.Text) { Value = (object?)errorMessage ?? DBNull.Value });
+        cmd.Parameters.AddWithValue("@task_id", taskId.Value);
+        return cmd;
+    }
+
+    private static NpgsqlBatchCommand BuildUpdateAttemptOutcomeBatchCommand(
+        GlobalTaskId taskId,
+        AttemptEpoch epoch,
+        AttemptOutcome outcome,
+        string? commitIdempotencyKey,
+        TaskState resultingState)
+    {
+        NpgsqlBatchCommand cmd = new("""
+            UPDATE runtime.attempt
+            SET outcome = @outcome,
+                error_category = @err_cat,
+                error_message = @err_msg,
+                commit_idempotency_key = COALESCE(@idem_key, commit_idempotency_key),
+                resulting_state = @resulting_state,
+                completed_at = clock_timestamp()
+            WHERE task_id = @task_id AND lease_epoch = @epoch;
+            """);
+        cmd.Parameters.AddWithValue("@outcome", (int)outcome.Kind);
+        cmd.Parameters.Add(new NpgsqlParameter("@err_cat", NpgsqlDbType.Text) { Value = (object?)outcome.ErrorCategory ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@err_msg", NpgsqlDbType.Text) { Value = (object?)outcome.ErrorMessage ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@idem_key", NpgsqlDbType.Text) { Value = (object?)commitIdempotencyKey ?? DBNull.Value });
+        cmd.Parameters.AddWithValue("@resulting_state", (int)resultingState);
+        cmd.Parameters.AddWithValue("@task_id", taskId.Value);
+        cmd.Parameters.AddWithValue("@epoch", epoch.Value);
+        return cmd;
+    }
+
+    private static NpgsqlBatchCommand BuildInsertRunEventBatchCommand(
+        RunId runId,
+        TenantId tenantId,
+        string eventType,
+        byte[] payloadUtf8Json)
+    {
+        NpgsqlBatchCommand cmd = new("""
+            INSERT INTO runtime.run_event (run_id, tenant_id, event_type, payload_json, occurred_at)
+            VALUES (@run_id, @tenant_id, @event_type, @payload, clock_timestamp());
+            """);
+        cmd.Parameters.AddWithValue("@run_id", runId.Value);
+        cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value);
+        cmd.Parameters.AddWithValue("@event_type", eventType);
+        cmd.Parameters.AddWithValue("@payload", payloadUtf8Json);
+        return cmd;
     }
 
     private static async ValueTask UpdateTaskTerminalOrRetryAsync(
@@ -2984,24 +3574,34 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
+    private static int ComputeCounterShard(int partitionId, long seed)
+    {
+        const int stripesPerPartition = 16;
+        int stripe = (int)(unchecked((ulong)seed) % (uint)stripesPerPartition);
+        return (Math.Max(0, partitionId) * stripesPerPartition) + stripe;
+    }
+
     private static async ValueTask IncrementRunCountersAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         RunId runId,
+        int counterPartitionId,
         int discoveredDelta,
         int duplicateDelta,
         CancellationToken ct)
     {
         await using NpgsqlCommand cmd = new("""
-            UPDATE runtime.run
-            SET discovered_count = discovered_count + @disc,
-                duplicate_count = duplicate_count + @dup,
-                updated_at = clock_timestamp()
-            WHERE run_id = @run_id;
+            INSERT INTO runtime.run_partition_counters (run_id, partition_id, discovered_count, duplicate_count, updated_at)
+            VALUES (@run_id, @pid, @disc, @dup, clock_timestamp())
+            ON CONFLICT (run_id, partition_id) DO UPDATE SET
+                discovered_count = runtime.run_partition_counters.discovered_count + EXCLUDED.discovered_count,
+                duplicate_count = runtime.run_partition_counters.duplicate_count + EXCLUDED.duplicate_count,
+                updated_at = clock_timestamp();
             """, conn, tx);
+        cmd.Parameters.AddWithValue("@run_id", runId.Value);
+        cmd.Parameters.AddWithValue("@pid", counterPartitionId);
         cmd.Parameters.AddWithValue("@disc", (long)discoveredDelta);
         cmd.Parameters.AddWithValue("@dup", (long)duplicateDelta);
-        cmd.Parameters.AddWithValue("@run_id", runId.Value);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
@@ -3199,6 +3799,36 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await ReadRunAsync(conn, tx, runId, forUpdate: true, forShare: false, ct).ConfigureAwait(false)
         ?? throw new InvalidOperationException($"Run {runId} does not exist.");
 
+    private static async ValueTask<RunRecord> RequireRunForShareAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        RunId runId,
+        CancellationToken ct) =>
+        await ReadRunAsync(conn, tx, runId, forUpdate: false, forShare: true, ct).ConfigureAwait(false)
+        ?? throw new InvalidOperationException($"Run {runId} does not exist.");
+
+    private static async ValueTask AcquireDedupAdvisoryLocksAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        string[] lockKeys,
+        CancellationToken ct)
+    {
+        await using NpgsqlCommand lockCmd = new("""
+            WITH ordered AS MATERIALIZED (
+                SELECT DISTINCT hashtextextended(k, 0) AS lk
+                FROM unnest(@lock_keys) AS u(k)
+                ORDER BY lk ASC
+            )
+            SELECT pg_advisory_xact_lock(lk)
+            FROM ordered;
+            """, conn, tx);
+        lockCmd.Parameters.Add(new NpgsqlParameter("@lock_keys", NpgsqlDbType.Array | NpgsqlDbType.Text)
+        {
+            Value = lockKeys,
+        });
+        await lockCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
     private static async ValueTask<RunRecord?> ReadRunAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
@@ -3207,20 +3837,76 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         bool forShare,
         CancellationToken ct)
     {
-        string lockClause = forUpdate ? "FOR UPDATE" : forShare ? "FOR SHARE" : string.Empty;
+        if (forUpdate)
+        {
+            // Lock runtime.run FOR UPDATE FIRST, then aggregate runtime.run_partition_counters in a separate
+            // post-lock statement so totals strictly reflect concurrent FOR SHARE commits that unblocked FOR UPDATE.
+            RunRecord? baseRun = null;
+            await using (NpgsqlCommand lockCmd = new("""
+                SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
+                       r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
+                       r.discovered_count, r.duplicate_count,
+                       r.created_at, r.updated_at,
+                       r.started_at, r.terminal_at, r.source_kind, r.plan_id
+                FROM runtime.run r
+                WHERE r.run_id = @run_id
+                FOR UPDATE OF r;
+                """, conn, tx))
+            {
+                lockCmd.Parameters.AddWithValue("@run_id", runId.Value);
+                await using NpgsqlDataReader reader = await lockCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    baseRun = MapRunRecord(reader);
+                }
+            }
+
+            if (baseRun is null)
+            {
+                return null;
+            }
+
+            long deltaDiscovered = 0;
+            long deltaDuplicates = 0;
+            await using (NpgsqlCommand sumCmd = new("""
+                SELECT COALESCE(SUM(discovered_count), 0)::BIGINT,
+                       COALESCE(SUM(duplicate_count), 0)::BIGINT
+                FROM runtime.run_partition_counters
+                WHERE run_id = @run_id;
+                """, conn, tx))
+            {
+                sumCmd.Parameters.AddWithValue("@run_id", runId.Value);
+                await using NpgsqlDataReader sumReader = await sumCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await sumReader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    deltaDiscovered = sumReader.GetInt64(0);
+                    deltaDuplicates = sumReader.GetInt64(1);
+                }
+            }
+
+            return baseRun with
+            {
+                DiscoveredCount = baseRun.DiscoveredCount + deltaDiscovered,
+                DuplicateCount = baseRun.DuplicateCount + deltaDuplicates,
+            };
+        }
+
+        string lockClause = forShare ? "FOR SHARE OF r" : string.Empty;
         await using NpgsqlCommand cmd = new($"""
-            SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
-                   state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at,
-                   started_at, terminal_at, source_kind, plan_id
-            FROM runtime.run
-            WHERE run_id = @run_id
+            SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
+                   r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
+                   (r.discovered_count + COALESCE((SELECT SUM(c.discovered_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS discovered_count,
+                   (r.duplicate_count + COALESCE((SELECT SUM(c.duplicate_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS duplicate_count,
+                   r.created_at, r.updated_at,
+                   r.started_at, r.terminal_at, r.source_kind, r.plan_id
+            FROM runtime.run r
+            WHERE r.run_id = @run_id
             {lockClause};
             """, conn, tx);
         cmd.Parameters.AddWithValue("@run_id", runId.Value);
 
-        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        return await reader.ReadAsync(ct).ConfigureAwait(false) ? MapRunRecord(reader) : null;
+        await using NpgsqlDataReader reader2 = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        return await reader2.ReadAsync(ct).ConfigureAwait(false) ? MapRunRecord(reader2) : null;
     }
 
     private static async ValueTask<RunRecord?> ReadRunByIdempotencyKeyAsync(
@@ -3230,12 +3916,14 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         CancellationToken ct)
     {
         await using NpgsqlCommand cmd = new("""
-            SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
-                   state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
-                   discovered_count, duplicate_count, created_at, updated_at,
-                   started_at, terminal_at, source_kind, plan_id
-            FROM runtime.run
-            WHERE idempotency_key = @idem;
+            SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
+                   r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
+                   (r.discovered_count + COALESCE((SELECT SUM(c.discovered_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS discovered_count,
+                   (r.duplicate_count + COALESCE((SELECT SUM(c.duplicate_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS duplicate_count,
+                   r.created_at, r.updated_at,
+                   r.started_at, r.terminal_at, r.source_kind, r.plan_id
+            FROM runtime.run r
+            WHERE r.idempotency_key = @idem;
             """, conn, tx);
         cmd.Parameters.AddWithValue("@idem", idempotencyKey);
 
@@ -3358,57 +4046,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             spec.RetryPolicy,
             parentTaskId);
 
-    private static DedupKey ComputeDedupKey(RunId runId, TaskSpec spec)
-    {
-        string scopeId = spec.DedupPolicy.ScopeKind switch
-        {
-            DedupScopeKind.Run => runId.Value.ToString(CultureInfo.InvariantCulture),
-            DedupScopeKind.Spider => spec.SpiderId.Value,
-            DedupScopeKind.CrossRun => spec.DedupPolicy.CustomScopeId ?? spec.SpiderId.Value,
-            _ => runId.Value.ToString(CultureInfo.InvariantCulture),
-        };
-
-        DedupScope scope = new(
-            spec.TenantId,
-            spec.DedupPolicy.ScopeKind,
-            scopeId,
-            spec.SourceId,
-            spec.AuthorizationScope,
-            spec.TargetName);
-
-        // Exclude ParentTaskId from canonical dedup bytes so identical child tasks spawned from different parents deduplicate.
-        TaskSpec canonicalSpec = spec.ParentTaskId.HasValue
-            ? new TaskSpec(
-                spec.Kind,
-                spec.SpiderId,
-                spec.SpiderVersion,
-                spec.TargetName,
-                spec.SchemaId,
-                spec.InputUtf8Json,
-                spec.LargeInputRef,
-                spec.DeclarativeRequest,
-                spec.BusinessKey,
-                spec.TenantId,
-                spec.SolutionId,
-                spec.SourceId,
-                spec.AuthorizationScope,
-                spec.SessionAffinityKey,
-                spec.Priority,
-                spec.DueAtUtc,
-                spec.DeadlineUtc,
-                spec.DedupPolicy,
-                spec.RetryPolicy,
-                parentTaskId: null)
-            : spec;
-
-        byte[] specBytes = TaskSpecJsonCodec.Serialize(canonicalSpec);
-        Span<byte> sha = stackalloc byte[32];
-        SHA256.HashData(specBytes, sha);
-        UInt128 fp = new(
-            BitConverter.ToUInt64(sha[..8]),
-            BitConverter.ToUInt64(sha[8..16]));
-        return new DedupKey(scope, specBytes, fp);
-    }
+    private static DedupKey ComputeDedupKey(RunId runId, TaskSpec spec) =>
+        DedupKeyFingerprint.CreateForTask(runId, spec);
 
     private static TimeSpan ComputeRetryDelay(TaskSpec spec, int attemptCount, TimeSpan? retryAfter)
     {
@@ -3423,47 +4062,92 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         return cappedMs <= 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(cappedMs);
     }
 
+    private sealed class PreallocatedIdPool
+    {
+        public static readonly PreallocatedIdPool Empty = new(0, 0);
+        private long _next;
+        private readonly long _endExclusive;
+
+        public PreallocatedIdPool(long startInclusive, int count)
+        {
+            _next = startInclusive;
+            _endExclusive = checked(startInclusive + count);
+        }
+
+        public long TakeNext()
+        {
+            long id = _next++;
+            if (id >= _endExclusive)
+            {
+                throw new InvalidOperationException("Exhausted pre-allocated Hi/Lo ID pool inside write transaction.");
+            }
+
+            return id;
+        }
+    }
+
     private sealed class LocalIdBucket(string ns) : IDisposable
     {
         private readonly string _ns = ns;
-        private readonly Lock _lock = new();
         private readonly SemaphoreSlim _refill = new(1, 1);
-        private long _next;
-        private long _endExclusive;
+        private Segment? _active;
+        private long _highWaterExclusive;
 
-        public bool TryTakeFast(out long id)
+        private sealed class Segment(long startInclusive, long endExclusive)
         {
-            using (_lock.EnterScope())
+            public readonly long EndExclusive = endExclusive;
+            public long Next = startInclusive;
+        }
+
+        public bool TryTakeRangeFast(int count, out long startInclusive)
+        {
+            Segment? seg = Volatile.Read(ref _active);
+            if (seg is not null)
             {
-                if (_next < _endExclusive)
+                while (true)
                 {
-                    id = _next++;
-                    return true;
+                    long cur = Volatile.Read(ref seg.Next);
+                    long nextEnd = cur + count;
+                    if (nextEnd > seg.EndExclusive)
+                    {
+                        break;
+                    }
+
+                    if (Interlocked.CompareExchange(ref seg.Next, nextEnd, cur) == cur)
+                    {
+                        startInclusive = cur;
+                        return true;
+                    }
                 }
             }
 
-            id = 0;
+            startInclusive = 0;
             return false;
         }
 
-        public async ValueTask<long> RefillAndTakeAsync(PostgresFrontierStore store, int blockSize, CancellationToken ct)
+        public async ValueTask<long> RefillAndTakeRangeAsync(PostgresFrontierStore store, int count, int blockSize, CancellationToken ct)
         {
             await _refill.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (TryTakeFast(out long existing))
+                if (TryTakeRangeFast(count, out long existing))
                 {
                     return existing;
                 }
 
-                IdRange range = await store.AllocateBlockAsync(_ns, blockSize, ct).ConfigureAwait(false);
-                using (_lock.EnterScope())
+                int allocSize = Math.Max(blockSize, count);
+                IdRange range = await store.AllocateBlockAsync(_ns, allocSize, ct).ConfigureAwait(false);
+                long highWater = Volatile.Read(ref _highWaterExclusive);
+                if (range.StartInclusive < highWater)
                 {
-                    long id = range.StartInclusive;
-                    _next = checked(range.StartInclusive + 1);
-                    _endExclusive = range.EndExclusive;
-                    return id;
+                    throw new InvalidOperationException(
+                        $"Monotonic Hi/Lo ID regression detected for '{_ns}': {range.StartInclusive} < {highWater}.");
                 }
+
+                Volatile.Write(ref _highWaterExclusive, range.EndExclusive);
+                Segment fresh = new(checked(range.StartInclusive + count), range.EndExclusive);
+                Volatile.Write(ref _active, fresh);
+                return range.StartInclusive;
             }
             finally
             {
@@ -3490,7 +4174,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         int TaskKind,
         int State,
         int PriorityBucket,
-        DateTimeOffset AvailableAtUtc,
+        DateTimeOffset? AvailableAtUtc,
         DateTimeOffset? DeadlineAtUtc,
         int MaxAttempts,
         string? BusinessKey,

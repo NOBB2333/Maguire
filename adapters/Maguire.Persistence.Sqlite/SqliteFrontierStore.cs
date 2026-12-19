@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
@@ -26,8 +27,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
     /// <param name="options">Optional store configuration.</param>
     public SqliteFrontierStore(string connectionString, SqliteFrontierStoreOptions? options = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        _connectionString = connectionString;
+        _connectionString = SqliteDatabaseMigrator.NormalizeWalConnectionString(connectionString);
         _options = options ?? new SqliteFrontierStoreOptions();
         if (_options.PartitionCount <= 0)
         {
@@ -52,7 +52,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             IdRange range = await AllocateBlockInTxAsync(conn, tx, ns, blockSize, ct).ConfigureAwait(false);
             await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -77,7 +77,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             if (!string.IsNullOrWhiteSpace(request.IdempotencyKey))
             {
@@ -183,7 +183,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             RunRecord current = await RequireRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
             if (current.State == RunState.Running)
@@ -246,7 +246,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             RunRecord current = await RequireRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
             long activeLeases = await CountActiveLeasesAsync(conn, tx, runId, ct).ConfigureAwait(false);
@@ -316,7 +316,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             RunRecord current = await RequireRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
             PauseMode mode = current.PauseMode ?? PauseMode.Drain;
@@ -409,7 +409,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             RunRecord current = await RequireRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
             if (expectedRevision.HasValue && expectedRevision.Value != current.CommandRevision)
@@ -472,7 +472,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             RunRecord current = await RequireRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
             if (current.State == RunState.Cancelled)
@@ -502,6 +502,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
             string nowIso = FormatIso(now);
 
+            // O(active) cancel: immediately fence and cancel Leased/Running tasks; queued/retry rows
+            // are fenced out by runtime_run.state = Cancelled and lazily swept via SweepCancelledTasksAsync.
             await using (SqliteCommand cancelTasks = conn.CreateCommand())
             {
                 cancelTasks.Transaction = tx;
@@ -513,16 +515,13 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                         lease_epoch = lease_epoch + 1,
                         lease_until_unix_ms = NULL,
                         updated_at_utc = @now
-                    WHERE run_id = @run_id AND state IN (@blocked, @ready, @leased, @running, @retry_wait);
+                    WHERE run_id = @run_id AND state IN (@leased, @running);
                     """;
                 cancelTasks.Parameters.AddWithValue("@cancelled", (int)TaskState.Cancelled);
                 cancelTasks.Parameters.AddWithValue("@now", nowIso);
                 cancelTasks.Parameters.AddWithValue("@run_id", runId.Value);
-                cancelTasks.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
-                cancelTasks.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
                 cancelTasks.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
                 cancelTasks.Parameters.AddWithValue("@running", (int)TaskState.Running);
-                cancelTasks.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
                 await cancelTasks.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
@@ -561,6 +560,60 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         }
     }
 
+    /// <summary>
+    /// Lazily sweeps up to <paramref name="maxBatch"/> unswept queued/blocked/retry tasks belonging to a
+    /// <see cref="RunState.Cancelled"/> run into <see cref="TaskState.Cancelled"/> in bounded O(batch) chunks.
+    /// </summary>
+    public async ValueTask<int> SweepCancelledTasksAsync(RunId runId, int maxBatch = 1000, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatch);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            string nowIso = FormatIso(_options.TimeProvider.GetUtcNow());
+
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE runtime_task
+                SET state = @task_cancelled,
+                    lease_owner = NULL,
+                    lease_owner_incarnation = NULL,
+                    lease_until_unix_ms = NULL,
+                    updated_at_utc = @now
+                WHERE task_id IN (
+                    SELECT t.task_id
+                    FROM runtime_task t
+                    INNER JOIN runtime_run r ON r.run_id = t.run_id
+                    WHERE t.run_id = @run_id
+                      AND r.state = @run_cancelled
+                      AND t.state IN (@blocked, @ready, @retry_wait)
+                    ORDER BY t.task_id ASC
+                    LIMIT @max_batch
+                );
+                """;
+            cmd.Parameters.AddWithValue("@task_cancelled", (int)TaskState.Cancelled);
+            cmd.Parameters.AddWithValue("@now", nowIso);
+            cmd.Parameters.AddWithValue("@run_id", runId.Value);
+            cmd.Parameters.AddWithValue("@run_cancelled", (int)RunState.Cancelled);
+            cmd.Parameters.AddWithValue("@blocked", (int)TaskState.Blocked);
+            cmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+            cmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
+            cmd.Parameters.AddWithValue("@max_batch", maxBatch);
+
+            int swept = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return swept;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
     /// <inheritdoc />
     public async ValueTask<RunRecord> SealInputAsync(RunId runId, CancellationToken ct = default)
     {
@@ -568,7 +621,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             RunRecord current = await RequireRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
             if (current.IsInputSealed)
@@ -621,7 +674,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             RunRecord current = await RequireRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
             if (current.State is RunState.Succeeded or RunState.CompletedWithErrors)
@@ -812,7 +865,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             RunRecord run = await RequireRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
             if (RunStateMachine.IsTerminal(run.State) || run.State == RunState.Cancelling)
@@ -864,7 +917,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             // Refuse claiming if this worker is not Active or its incarnation has been superseded in cluster_worker (P0-1A, Q09).
             await using (SqliteCommand workerStateCmd = conn.CreateCommand())
@@ -1094,7 +1147,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
             long nowMs = now.ToUnixTimeMilliseconds();
@@ -1164,7 +1217,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
             string nowIso = FormatIso(now);
@@ -1212,7 +1265,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
             long nowMs = now.ToUnixTimeMilliseconds();
@@ -1324,7 +1377,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             DateTimeOffset authoritativeNow = _options.TimeProvider.GetUtcNow();
             DateTimeOffset requestedCutoff = utcNow.ToUniversalTime();
@@ -1465,9 +1518,10 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
         await using SqliteCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT task_id, run_id, state, lease_epoch, spec_json, created_at_utc, updated_at_utc
-            FROM runtime_task
-            WHERE task_id = @task_id;
+            SELECT t.task_id, t.run_id, t.state, t.lease_epoch, t.spec_json, t.created_at_utc, t.updated_at_utc, r.state
+            FROM runtime_task t
+            INNER JOIN runtime_run r ON r.run_id = t.run_id
+            WHERE t.task_id = @task_id;
             """;
         cmd.Parameters.AddWithValue("@task_id", taskId.Value);
 
@@ -1477,10 +1531,17 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             return null;
         }
 
+        TaskState rawState = (TaskState)reader.GetInt32(2);
+        RunState runState = (RunState)reader.GetInt32(7);
+        TaskState effectiveState = runState == RunState.Cancelled &&
+                                   rawState is TaskState.Blocked or TaskState.Ready or TaskState.RetryWait
+            ? TaskState.Cancelled
+            : rawState;
+
         return new TaskQueryRecord(
             new GlobalTaskId(reader.GetInt64(0)),
             new RunId(reader.GetInt64(1)),
-            (TaskState)reader.GetInt32(2),
+            effectiveState,
             new AttemptEpoch(reader.GetInt64(3)),
             TaskSpecJsonCodec.Deserialize(reader.GetFieldValue<byte[]>(4)),
             ParseIso(reader.GetString(5)),
@@ -1491,18 +1552,32 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
     public async ValueTask<RunProgressSnapshot?> GetRunProgressAsync(RunId runId, CancellationToken ct = default)
     {
         await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-        RunRecord? run = await ReadRunAsync(conn, tx: null, runId, ct).ConfigureAwait(false);
+        await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: true);
+        RunRecord? run = await ReadRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
         if (run is null)
         {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
             return null;
         }
 
-        TaskStateCounts counts = await ReadTaskStateCountsAsync(conn, tx: null, runId, ct).ConfigureAwait(false);
-        long unexpanded = await ReadUnexpandedBlockCountAsync(conn, tx: null, runId, ct).ConfigureAwait(false);
-        long transferPending = await ReadPendingShardTransferCountAsync(conn, tx: null, runId, ct).ConfigureAwait(false);
+        TaskStateCounts counts = await ReadTaskStateCountsAsync(conn, tx, runId, ct).ConfigureAwait(false);
+        long unexpanded = await ReadUnexpandedBlockCountAsync(conn, tx, runId, ct).ConfigureAwait(false);
+        long transferPending = await ReadPendingShardTransferCountAsync(conn, tx, runId, ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+
         long admitted = counts.Total;
+        long effectiveReady = counts.Ready;
+        long effectiveRetryWait = counts.RetryWait;
+        long effectiveCancelled = counts.Cancelled;
+        if (run.State == RunState.Cancelled)
+        {
+            effectiveCancelled += counts.Blocked + counts.Ready + counts.RetryWait;
+            effectiveReady = 0;
+            effectiveRetryWait = 0;
+        }
+
         TimeSpan? oldestWaiting = null;
-        if (counts.Ready > 0 && counts.MinReadyAvailableMs.HasValue)
+        if (effectiveReady > 0 && counts.MinReadyAvailableMs.HasValue)
         {
             long ageMs = Math.Max(0, _options.TimeProvider.GetUtcNow().ToUnixTimeMilliseconds() - counts.MinReadyAvailableMs.Value);
             oldestWaiting = TimeSpan.FromMilliseconds(ageMs);
@@ -1514,13 +1589,13 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             run.DiscoveredCount,
             admitted,
             run.DuplicateCount,
-            counts.Ready,
+            effectiveReady,
             counts.Leased,
             counts.Running,
-            counts.RetryWait,
+            effectiveRetryWait,
             counts.Succeeded,
             counts.Dead,
-            counts.Cancelled,
+            effectiveCancelled,
             Unexpanded: unexpanded,
             TransferPending: transferPending,
             run.IsInputSealed,
@@ -1534,7 +1609,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         {
             _disposed = true;
             _writeGate.Dispose();
-            SqliteConnection.ClearAllPools();
+            using SqliteConnection poolConn = new(_connectionString);
+            SqliteConnection.ClearPool(poolConn);
         }
 
         return ValueTask.CompletedTask;
@@ -1562,6 +1638,28 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         if (task is null)
         {
             return new CommitItemResult(item.TaskId, item.AttemptEpoch, false, "Task does not exist.");
+        }
+
+        string? trimmedIdemKey = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey.Trim();
+        if (trimmedIdemKey is not null)
+        {
+            await using SqliteCommand idemCmd = conn.CreateCommand();
+            idemCmd.Transaction = tx;
+            idemCmd.CommandText = """
+                SELECT commit_idempotency_key
+                FROM runtime_attempt
+                WHERE task_id = @task_id
+                  AND lease_epoch = @epoch
+                  AND completed_at_utc IS NOT NULL
+                  AND commit_idempotency_key IS NOT NULL;
+                """;
+            idemCmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
+            idemCmd.Parameters.AddWithValue("@epoch", item.AttemptEpoch.Value);
+            object? existingIdem = await idemCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (existingIdem is string existingKey && string.Equals(existingKey, trimmedIdemKey, StringComparison.Ordinal))
+            {
+                return new CommitItemResult(item.TaskId, item.AttemptEpoch, true);
+            }
         }
 
         if (!TaskStateMachine.CanCommit(task.State, task.LeaseEpoch, item.AttemptEpoch))
@@ -1614,6 +1712,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         }
 
         AttemptOutcome outcome = item.Outcome;
+        TaskState committedNextState;
         if (outcome.Kind == AttemptOutcomeKind.Succeeded)
         {
             for (int i = 0; i < outcome.Effects.Results.Count; i++)
@@ -1799,6 +1898,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 errorMessage: null,
                 nowIso,
                 ct).ConfigureAwait(false);
+            committedNextState = TaskState.Succeeded;
         }
         else
         {
@@ -1836,6 +1936,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 outcome.ErrorMessage,
                 nowIso,
                 ct).ConfigureAwait(false);
+            committedNextState = nextState;
 
             if (outcome.Kind is AttemptOutcomeKind.RetryableFailure or AttemptOutcomeKind.PermanentFailure)
             {
@@ -1880,7 +1981,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             }
         }
 
-        await UpdateAttemptOutcomeAsync(conn, tx, item.TaskId, item.AttemptEpoch, outcome, nowIso, ct).ConfigureAwait(false);
+        await UpdateAttemptOutcomeAsync(conn, tx, item.TaskId, item.AttemptEpoch, outcome, nowIso, trimmedIdemKey, committedNextState, ct).ConfigureAwait(false);
         string taskEventType = outcome.Kind switch
         {
             AttemptOutcomeKind.Succeeded => "task.succeeded",
@@ -2167,12 +2268,18 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             SET state = @ready,
                 updated_at_utc = @now
             WHERE state = @retry_wait
-              AND available_at_unix_ms <= @now_ms;
+              AND available_at_unix_ms <= @now_ms
+              AND EXISTS (
+                  SELECT 1 FROM runtime_run r
+                  WHERE r.run_id = runtime_task.run_id
+                    AND r.state = @run_running
+              );
             """;
         cmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
         cmd.Parameters.AddWithValue("@now", nowIso);
         cmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
         cmd.Parameters.AddWithValue("@now_ms", nowMs);
+        cmd.Parameters.AddWithValue("@run_running", (int)RunState.Running);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
@@ -2217,6 +2324,19 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         AttemptEpoch epoch,
         AttemptOutcome outcome,
         string nowIso,
+        CancellationToken ct) =>
+        await UpdateAttemptOutcomeAsync(conn, tx, taskId, epoch, outcome, nowIso, commitIdempotencyKey: null, resultingState: null, ct)
+            .ConfigureAwait(false);
+
+    private static async ValueTask UpdateAttemptOutcomeAsync(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        GlobalTaskId taskId,
+        AttemptEpoch epoch,
+        AttemptOutcome outcome,
+        string nowIso,
+        string? commitIdempotencyKey,
+        TaskState? resultingState,
         CancellationToken ct)
     {
         await using SqliteCommand cmd = conn.CreateCommand();
@@ -2226,12 +2346,16 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             SET outcome = @outcome,
                 error_category = @err_cat,
                 error_message = @err_msg,
+                commit_idempotency_key = COALESCE(@idem_key, commit_idempotency_key),
+                resulting_state = COALESCE(@resulting_state, resulting_state),
                 completed_at_utc = @now
             WHERE task_id = @task_id AND lease_epoch = @epoch;
             """;
         cmd.Parameters.AddWithValue("@outcome", (int)outcome.Kind);
         cmd.Parameters.AddWithValue("@err_cat", (object?)outcome.ErrorCategory ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@err_msg", (object?)outcome.ErrorMessage ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@idem_key", (object?)commitIdempotencyKey ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@resulting_state", resultingState.HasValue ? (int)resultingState.Value : DBNull.Value);
         cmd.Parameters.AddWithValue("@now", nowIso);
         cmd.Parameters.AddWithValue("@task_id", taskId.Value);
         cmd.Parameters.AddWithValue("@epoch", epoch.Value);
@@ -2629,57 +2753,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             reader.GetString(12));
     }
 
-    private static DedupKey ComputeDedupKey(RunId runId, TaskSpec spec)
-    {
-        string scopeId = spec.DedupPolicy.ScopeKind switch
-        {
-            DedupScopeKind.Run => runId.Value.ToString(CultureInfo.InvariantCulture),
-            DedupScopeKind.Spider => spec.SpiderId.Value,
-            DedupScopeKind.CrossRun => spec.DedupPolicy.CustomScopeId ?? spec.SpiderId.Value,
-            _ => runId.Value.ToString(CultureInfo.InvariantCulture),
-        };
-
-        DedupScope scope = new(
-            spec.TenantId,
-            spec.DedupPolicy.ScopeKind,
-            scopeId,
-            spec.SourceId,
-            spec.AuthorizationScope,
-            spec.TargetName);
-
-        // Exclude ParentTaskId from canonical dedup bytes so identical child tasks spawned from different parents deduplicate.
-        TaskSpec canonicalSpec = spec.ParentTaskId.HasValue
-            ? new TaskSpec(
-                spec.Kind,
-                spec.SpiderId,
-                spec.SpiderVersion,
-                spec.TargetName,
-                spec.SchemaId,
-                spec.InputUtf8Json,
-                spec.LargeInputRef,
-                spec.DeclarativeRequest,
-                spec.BusinessKey,
-                spec.TenantId,
-                spec.SolutionId,
-                spec.SourceId,
-                spec.AuthorizationScope,
-                spec.SessionAffinityKey,
-                spec.Priority,
-                spec.DueAtUtc,
-                spec.DeadlineUtc,
-                spec.DedupPolicy,
-                spec.RetryPolicy,
-                parentTaskId: null)
-            : spec;
-
-        byte[] specBytes = TaskSpecJsonCodec.Serialize(canonicalSpec);
-        Span<byte> sha = stackalloc byte[32];
-        System.Security.Cryptography.SHA256.HashData(specBytes, sha);
-        UInt128 fp = new(
-            BitConverter.ToUInt64(sha[..8]),
-            BitConverter.ToUInt64(sha[8..16]));
-        return new DedupKey(scope, specBytes, fp);
-    }
+    private static DedupKey ComputeDedupKey(RunId runId, TaskSpec spec) =>
+        DedupKeyFingerprint.CreateForTask(runId, spec);
 
     private static TimeSpan ComputeRetryDelay(TaskSpec spec, int attemptCount, TimeSpan? retryAfter)
     {

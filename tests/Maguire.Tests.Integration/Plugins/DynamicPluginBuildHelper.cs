@@ -322,8 +322,7 @@ internal static class DynamicPluginBuildHelper
         string prefix = "maguire_test_wp09",
         CancellationToken ct = default)
     {
-        string adminConnRaw = Environment.GetEnvironmentVariable("MAGUIRE_TEST_PG_ADMIN_CONN")
-            ?? "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong";
+        string adminConnRaw = await Persistence.TestPostgresServer.GetAdminConnectionStringAsync(ct).ConfigureAwait(false);
         string adminConn = new NpgsqlConnectionStringBuilder(adminConnRaw) { Pooling = false }.ConnectionString;
         string dbName = $"{prefix}_{Guid.NewGuid():N}"[..28];
 
@@ -338,7 +337,7 @@ internal static class DynamicPluginBuildHelper
         {
             Database = dbName,
             MaxPoolSize = 8,
-            ConnectionIdleLifetime = 5,
+            ConnectionIdleLifetime = 15,
         }.ConnectionString;
         return (adminConn, dbName, dbConn);
     }

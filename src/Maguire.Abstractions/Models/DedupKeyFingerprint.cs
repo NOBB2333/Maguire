@@ -1,6 +1,8 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Text;
 using Maguire.Abstractions.Identifiers;
 
@@ -44,6 +46,126 @@ internal static class DedupKeyFingerprint
     {
         UInt128 fingerprint = ComputeFingerprint(effectiveScope, original.CanonicalKeyBytes.Span);
         return new DedupKey(effectiveScope, original.CanonicalKeyBytes, fingerprint);
+    }
+
+    /// <summary>
+    /// Single authoritative canonical key + 128-bit XXH3-128 fingerprint builder shared by
+    /// <c>DedupKeyFactory.CreateForTask</c> and all persistence adapters (SubmitAsync and CommitBatchAsync child fan-out).
+    /// Excludes transient execution ancestry such as <see cref="TaskSpec.ParentTaskId"/> so identical tasks
+    /// submitted at root or spawned as children deduplicate 100% identically.
+    /// </summary>
+    internal static DedupKey CreateForTask(RunId runId, TaskSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+
+        string scopeId = spec.DedupPolicy.ScopeKind switch
+        {
+            DedupScopeKind.Run => runId.Value.ToString(CultureInfo.InvariantCulture),
+            DedupScopeKind.Spider => spec.SpiderId.Value,
+            DedupScopeKind.CrossRun => string.IsNullOrWhiteSpace(spec.DedupPolicy.CustomScopeId)
+                ? spec.SpiderId.Value
+                : spec.DedupPolicy.CustomScopeId.Trim(),
+            _ => throw new ArgumentOutOfRangeException(nameof(spec)),
+        };
+
+        DedupScope scope = new(
+            spec.TenantId,
+            spec.DedupPolicy.ScopeKind,
+            scopeId,
+            spec.SourceId,
+            spec.AuthorizationScope,
+            spec.TargetName);
+
+        ArrayBufferWriter<byte> writer = new(256);
+        WriteUtf8Segment(writer, spec.Kind.ToString());
+        WriteUtf8Segment(writer, spec.TargetName);
+        WriteUtf8Segment(writer, spec.SchemaId);
+        WriteUtf8Segment(writer, spec.SourceId);
+        WriteUtf8Segment(writer, spec.AuthorizationScope);
+        WriteUtf8Segment(writer, spec.BusinessKey ?? string.Empty);
+
+        if (spec.DeclarativeRequest is RequestSpec req)
+        {
+            WriteUtf8Segment(writer, req.Method);
+            WriteUtf8Segment(writer, req.RequestUri.OriginalString);
+            WriteRequestBodyDigest(writer, req.Body);
+        }
+
+        if (!spec.InputUtf8Json.IsEmpty)
+        {
+            WriteUtf8Segment(writer, "input");
+            WriteRawLengthPrefixed(writer, spec.InputUtf8Json.Span);
+        }
+
+        if (spec.LargeInputRef is StoredObjectRef largeRef)
+        {
+            WriteUtf8Segment(writer, largeRef.Digest?.Value ?? largeRef.Key);
+        }
+
+        byte[] canonicalBytes = writer.WrittenMemory.ToArray();
+        UInt128 fingerprint = ComputeFingerprint(scope, canonicalBytes);
+        return new DedupKey(scope, canonicalBytes, fingerprint);
+    }
+
+    private static void WriteRequestBodyDigest(ArrayBufferWriter<byte> writer, RequestBodySpec body)
+    {
+        WriteUtf8Segment(writer, ((int)body.Kind).ToString(CultureInfo.InvariantCulture));
+        switch (body.Kind)
+        {
+            case RequestBodyKind.Empty:
+                break;
+            case RequestBodyKind.Utf8Json:
+            case RequestBodyKind.Bytes:
+                Span<byte> hash = stackalloc byte[32];
+                SHA256.HashData(body.PayloadBytes.Span, hash);
+                WriteRawLengthPrefixed(writer, hash);
+                break;
+            case RequestBodyKind.FormUrlEncoded:
+                if (body.FormFields is not null)
+                {
+                    using IncrementalHash formHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    Span<byte> lenBuf = stackalloc byte[4];
+                    foreach ((string k, string v) in body.FormFields)
+                    {
+                        AppendHashedField(formHash, k, lenBuf);
+                        AppendHashedField(formHash, v, lenBuf);
+                    }
+
+                    Span<byte> digest = stackalloc byte[32];
+                    formHash.GetHashAndReset(digest);
+                    WriteRawLengthPrefixed(writer, digest);
+                }
+
+                break;
+            case RequestBodyKind.StoredRef:
+                WriteUtf8Segment(writer, body.StoredRef?.Digest?.Value ?? body.StoredRef?.Key ?? string.Empty);
+                break;
+        }
+    }
+
+    private static void AppendHashedField(IncrementalHash hash, string text, Span<byte> lenBuf)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes(text);
+        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, utf8.Length);
+        hash.AppendData(lenBuf);
+        hash.AppendData(utf8);
+    }
+
+    private static void WriteUtf8Segment(ArrayBufferWriter<byte> writer, string value)
+    {
+        int byteCount = Encoding.UTF8.GetByteCount(value);
+        Span<byte> dest = writer.GetSpan(4 + byteCount);
+        BinaryPrimitives.WriteInt32LittleEndian(dest, byteCount);
+        Encoding.UTF8.GetBytes(value, dest[4..]);
+        writer.Advance(4 + byteCount);
+    }
+
+    private static void WriteRawLengthPrefixed(ArrayBufferWriter<byte> writer, ReadOnlySpan<byte> bytes)
+    {
+        Span<byte> dest = writer.GetSpan(4 + bytes.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(dest, bytes.Length);
+        bytes.CopyTo(dest[4..]);
+        writer.Advance(4 + bytes.Length);
     }
 
     internal static UInt128 ComputeFingerprint(DedupScope scope, ReadOnlySpan<byte> canonicalKeyBytes)

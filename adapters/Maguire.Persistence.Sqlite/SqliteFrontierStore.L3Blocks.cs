@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -28,7 +29,7 @@ public sealed partial class SqliteFrontierStore
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             string nowIso = FormatIso(_options.TimeProvider.GetUtcNow());
 
@@ -189,7 +190,7 @@ public sealed partial class SqliteFrontierStore
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             FrontierBlockRecord block = await ReadBlockInternalAsync(conn, tx, blockId, ct).ConfigureAwait(false)
                 ?? throw new InvalidOperationException($"Frontier block '{blockId}' does not exist.");
@@ -359,7 +360,20 @@ public sealed partial class SqliteFrontierStore
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+
+            // Abort cleanly without materializing tasks if the Run is already Cancelled, Cancelling, or terminal!
+            RunRecord? run = await ReadRunAsync(conn, tx, runId, ct).ConfigureAwait(false);
+            if (run is null)
+            {
+                throw new InvalidOperationException($"Run {runId} does not exist.");
+            }
+
+            if (RunStateMachine.IsTerminal(run.State) || run.State == RunState.Cancelling)
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return new BlockExpansionBatchResult(blockId, snapshotBlock.CursorOrdinal, snapshotBlock.CursorOrdinal, 0, 0, 0, []);
+            }
 
             FrontierBlockRecord authBlock = await ReadBlockInternalAsync(conn, tx, blockId, ct).ConfigureAwait(false)
                 ?? throw new InvalidOperationException($"Frontier block '{blockId}' does not exist.");
@@ -515,7 +529,7 @@ public sealed partial class SqliteFrontierStore
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             SegmentManifestRecord? manifest = await ReadSegmentManifestInternalAsync(conn, tx, segmentId, ct).ConfigureAwait(false);
             if (manifest is null || manifest.Status == SegmentLifecycleStatus.Retired)
@@ -583,7 +597,7 @@ public sealed partial class SqliteFrontierStore
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
-            await using SqliteTransaction tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             SegmentManifestRecord? current = await ReadSegmentManifestInternalAsync(conn, tx, request.SegmentId, ct).ConfigureAwait(false);
             if (current is null || current.ManifestGeneration != request.ExpectedManifestGeneration)
@@ -895,30 +909,6 @@ public sealed partial class SqliteFrontierStore
             spec.RetryPolicy,
             spec.ParentTaskId);
 
-    private static DedupKey BuildFallbackTaskDedupKey(RunId runId, TaskSpec spec)
-    {
-        string scopeId = spec.DedupPolicy.ScopeKind switch
-        {
-            DedupScopeKind.Run => runId.Value.ToString(CultureInfo.InvariantCulture),
-            DedupScopeKind.Spider => spec.SpiderId.Value,
-            DedupScopeKind.CrossRun => string.IsNullOrWhiteSpace(spec.DedupPolicy.CustomScopeId)
-                ? spec.SpiderId.Value
-                : spec.DedupPolicy.CustomScopeId.Trim(),
-            _ => runId.Value.ToString(CultureInfo.InvariantCulture),
-        };
-
-        DedupScope scope = new(
-            spec.TenantId,
-            spec.DedupPolicy.ScopeKind,
-            scopeId,
-            spec.SourceId,
-            spec.AuthorizationScope,
-            spec.TargetName);
-
-        string raw = $"{spec.Kind}|{spec.TargetName}|{spec.SchemaId}|{spec.BusinessKey}|{spec.DeclarativeRequest?.Method}|{spec.DeclarativeRequest?.RequestUri.OriginalString}";
-        byte[] bytes = Encoding.UTF8.GetBytes(raw);
-        byte[] sha = SHA256.HashData(bytes);
-        UInt128 fp = ((UInt128)BitConverter.ToUInt64(sha, 0) << 64) | BitConverter.ToUInt64(sha, 8);
-        return new DedupKey(scope, bytes, fp);
-    }
+    private static DedupKey BuildFallbackTaskDedupKey(RunId runId, TaskSpec spec) =>
+        DedupKeyFingerprint.CreateForTask(runId, spec);
 }
