@@ -13,6 +13,7 @@ using Maguire.Delivery;
 using Maguire.Frontier;
 using Maguire.Hosting.Grpc;
 using Maguire.Hosting.Observability;
+using Maguire.Hosting.Plugins.Development;
 using Maguire.Hosting.Plugins.Loading;
 using Maguire.Hosting.Plugins.Packaging;
 using Maguire.Hosting.Plugins.Registry;
@@ -60,9 +61,21 @@ public static class MaguireOpenControlExtensions
         services.TryAddSingleton<MaguirePrometheusMetricsCollector>();
         services.TryAddSingleton<ITenantSecretStore, InMemoryTenantSecretStore>();
         services.TryAddSingleton<ITenantSecretVault>(sp =>
-            new AesGcmTenantSecretVault(
+        {
+            MaguireServerOptions opts = sp.GetRequiredService<MaguireServerOptions>();
+            ILogger<AesGcmTenantSecretVault>? vaultLogger = sp.GetService<ILoggerFactory>()?.CreateLogger<AesGcmTenantSecretVault>();
+            return new AesGcmTenantSecretVault(
                 sp.GetRequiredService<ITenantSecretStore>(),
-                sp.GetRequiredService<MaguireServerOptions>().SecretMasterKeyBase64));
+                opts.SecretMasterKeyBase64,
+                opts.RequirePersistentMasterKey,
+                vaultLogger);
+        });
+        services.TryAddSingleton<DevelopmentSessionManager>(sp =>
+        {
+            CollectibleAlcPluginLoader loader = sp.GetService<CollectibleAlcPluginLoader>()
+                ?? sp.GetRequiredService<AuthoritativePluginRegistry>().Loader;
+            return new DevelopmentSessionManager(sp.GetRequiredService<IPluginRegistryStore>(), loader);
+        });
         services.AddProblemDetails();
         services.AddOpenApi();
         services.AddGrpc();
@@ -80,28 +93,50 @@ public static class MaguireOpenControlExtensions
 
         return app.Use(async (context, next) =>
         {
-            if (context.Request.Path.StartsWithSegments("/v1", StringComparison.OrdinalIgnoreCase))
+            bool isV1 = context.Request.Path.StartsWithSegments("/v1", StringComparison.OrdinalIgnoreCase);
+            bool isMetrics = context.Request.Path.StartsWithSegments("/metrics", StringComparison.OrdinalIgnoreCase);
+            if (isV1 || isMetrics)
             {
                 MaguireApiSecurityOptions security = context.RequestServices.GetRequiredService<MaguireApiSecurityOptions>();
-                string? token = MaguireAuthHttpContextExtensions.ExtractCredentialToken(context.Request);
-                if (!security.TryAuthenticate(token, out CallerPrincipal? principal) || principal is null)
+                if (isV1 || security.ApiKeys.Count > 0)
                 {
-                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                    context.Response.ContentType = "application/problem+json";
-                    ProblemDetails problem = new()
+                    string? token = MaguireAuthHttpContextExtensions.ExtractCredentialToken(context.Request);
+                    if (!security.TryAuthenticate(token, out CallerPrincipal? principal) || principal is null)
                     {
-                        Status = StatusCodes.Status401Unauthorized,
-                        Title = "Unauthorized",
-                        Detail = "A valid Bearer token or X-Maguire-Api-Key header is required.",
-                        Type = "https://maguire.dev/problems/401",
-                        Instance = context.Request.Path.Value,
-                    };
-                    await context.Response.WriteAsJsonAsync(problem, JsonOptions, "application/problem+json", context.RequestAborted)
-                        .ConfigureAwait(false);
-                    return;
-                }
+                        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                        context.Response.ContentType = "application/problem+json";
+                        ProblemDetails problem = new()
+                        {
+                            Status = StatusCodes.Status401Unauthorized,
+                            Title = "Unauthorized",
+                            Detail = "A valid Bearer token or X-Maguire-Api-Key header is required.",
+                            Type = "https://maguire.dev/problems/401",
+                            Instance = context.Request.Path.Value,
+                        };
+                        await context.Response.WriteAsJsonAsync(problem, JsonOptions, "application/problem+json", context.RequestAborted)
+                            .ConfigureAwait(false);
+                        return;
+                    }
 
-                context.SetCallerPrincipal(principal);
+                    if (isMetrics && !principal.IsOperatorAdmin && !principal.HasScope("metrics:read"))
+                    {
+                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        context.Response.ContentType = "application/problem+json";
+                        ProblemDetails problem = new()
+                        {
+                            Status = StatusCodes.Status403Forbidden,
+                            Title = "Forbidden",
+                            Detail = "Operator admin or metrics:read permission is required to access /metrics.",
+                            Type = "https://maguire.dev/problems/403",
+                            Instance = context.Request.Path.Value,
+                        };
+                        await context.Response.WriteAsJsonAsync(problem, JsonOptions, "application/problem+json", context.RequestAborted)
+                            .ConfigureAwait(false);
+                        return;
+                    }
+
+                    context.SetCallerPrincipal(principal);
+                }
             }
 
             await next(context).ConfigureAwait(false);
@@ -125,8 +160,10 @@ public static class MaguireOpenControlExtensions
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
-        // Ensure Prometheus MeterListener is instantiated at endpoint mapping time.
+        // Ensure Prometheus MeterListener and TenantSecretVault are instantiated at endpoint mapping time
+        // so misconfigured RequirePersistentMasterKey fails fast BEFORE /health/ready goes green.
         _ = endpoints.ServiceProvider.GetRequiredService<MaguirePrometheusMetricsCollector>();
+        _ = endpoints.ServiceProvider.GetRequiredService<ITenantSecretVault>();
 
         endpoints.MapOpenApi("/openapi/v1.json");
         endpoints.MapGrpcService<MaguireClusterGrpcService>();
@@ -163,8 +200,41 @@ public static class MaguireOpenControlExtensions
             }
         });
 
-        endpoints.MapGet("/metrics", (MaguirePrometheusMetricsCollector collector) =>
-            Results.Text(collector.RenderPrometheusText(), "text/plain; version=0.0.4; charset=utf-8"));
+        endpoints.MapGet("/metrics", (
+            HttpContext ctx,
+            MaguireApiSecurityOptions security,
+            MaguirePrometheusMetricsCollector collector) =>
+        {
+            // Defense-in-depth auth check directly inside the endpoint handler (in addition to middleware)
+            // so even non-canonical paths (e.g., /metrics/) or custom middleware orderings cannot bypass auth.
+            if (security.ApiKeys.Count > 0)
+            {
+                CallerPrincipal? principal = ctx.GetCallerPrincipal();
+                if (principal is null)
+                {
+                    string? token = MaguireAuthHttpContextExtensions.ExtractCredentialToken(ctx.Request);
+                    if (!security.TryAuthenticate(token, out principal) || principal is null)
+                    {
+                        return MaguireAuthHttpContextExtensions.Problem(
+                            StatusCodes.Status401Unauthorized,
+                            "Unauthorized",
+                            "A valid Bearer token or X-Maguire-Api-Key header is required.",
+                            instance: ctx.Request.Path.Value);
+                    }
+                }
+
+                if (!principal.IsOperatorAdmin && !principal.HasScope("metrics:read"))
+                {
+                    return MaguireAuthHttpContextExtensions.Problem(
+                        StatusCodes.Status403Forbidden,
+                        "Forbidden",
+                        "Operator admin or metrics:read permission is required to access /metrics.",
+                        instance: ctx.Request.Path.Value);
+                }
+            }
+
+            return Results.Text(collector.RenderPrometheusText(), "text/plain; version=0.0.4; charset=utf-8");
+        });
 
         RouteGroupBuilder v1 = endpoints.MapGroup("/v1")
             .AddEndpointFilter(async (efiContext, next) =>
@@ -269,6 +339,7 @@ public static class MaguireOpenControlExtensions
                 "partitions",
                 "subscriptions",
                 "secrets",
+                "dev-sessions",
             ];
             if (opts.EnablePackageUploads)
             {
@@ -286,6 +357,7 @@ public static class MaguireOpenControlExtensions
         });
 
         MaguireOpenControlCatalogEndpoints.MapCatalogEndpoints(v1);
+        MaguireDevSessionEndpoints.MapDevSessionEndpoints(v1);
 
         v1.MapPost("/spiders", InstallSpiderAsync);
         v1.MapGet("/spiders", ListSpidersAsync);
@@ -349,11 +421,17 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Request", "sourcePath is required.");
         }
 
+        IResult? sourcePathError = ValidateInstallSourcePath(request.SourcePath, serverOptions, out string validatedSourcePath);
+        if (sourcePathError is not null)
+        {
+            return sourcePathError;
+        }
+
         PluginActivationMode mode = ParseActivationMode(request.ActivationMode);
         try
         {
             PluginVersionRecord installed = await registry.InstallAndLoadAsync(
-                request.SourcePath,
+                validatedSourcePath,
                 serverOptions.PackagesRoot,
                 activate: request.Activate,
                 activationMode: mode,
@@ -1729,6 +1807,20 @@ public static class MaguireOpenControlExtensions
         ctx.Response.Headers.CacheControl = "no-cache";
         ctx.Response.Headers.Connection = "keep-alive";
 
+        bool resyncRequired = false;
+        long? earliestRetainedSeq = null;
+        if (cursor > 0)
+        {
+            IReadOnlyList<RunEventRecord> earliest = await openControlStore
+                .QueryRunEventsAsync(runId, 0L, 1, ct)
+                .ConfigureAwait(false);
+            if (earliest.Count > 0 && earliest[0].EventSeq > cursor)
+            {
+                resyncRequired = true;
+                earliestRetainedSeq = earliest[0].EventSeq;
+            }
+        }
+
         RunProgressSnapshot? progress = await frontierStore.GetRunProgressAsync(runId, ct).ConfigureAwait(false);
         string snapshotJson = JsonSerializer.Serialize(new
         {
@@ -1743,7 +1835,28 @@ public static class MaguireOpenControlExtensions
             resumedAfterSeq = cursor,
         }, JsonOptions);
 
-        await ctx.Response.WriteAsync($"id: {cursor}\nevent: snapshot\ndata: {snapshotJson}\n\n", ct).ConfigureAwait(false);
+        if (resyncRequired)
+        {
+            string resyncJson = JsonSerializer.Serialize(new
+            {
+                runId = run.RunId.ToString(),
+                requestedAfterSeq = cursor,
+                earliestRetainedSeq,
+                reason = "last_event_id_behind_retained_window",
+            }, JsonOptions);
+            await ctx.Response.WriteAsync($"event: resync_required\ndata: {resyncJson}\n\n", ct).ConfigureAwait(false);
+            await ctx.Response.WriteAsync($"event: snapshot\ndata: {snapshotJson}\n\n", ct).ConfigureAwait(false);
+        }
+        else if (cursor == 0)
+        {
+            // Omit id: on empty-cursor initial snapshot so browsers/clients never record synthetic cursor 0 as Last-Event-ID.
+            await ctx.Response.WriteAsync($"event: snapshot\ndata: {snapshotJson}\n\n", ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await ctx.Response.WriteAsync($"id: {cursor}\nevent: snapshot\ndata: {snapshotJson}\n\n", ct).ConfigureAwait(false);
+        }
+
         await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
 
         DateTimeOffset lastKeepAlive = DateTimeOffset.UtcNow;
@@ -2064,12 +2177,14 @@ public static class MaguireOpenControlExtensions
                         $"'{kind}' resource policy scopeId is a shared bare identifier and cannot use a 'tenant:' prefix."));
                 }
 
-                if (isWrite && !caller.IsOperatorAdmin)
+                if (!caller.IsOperatorAdmin)
                 {
                     return (null, MaguireAuthHttpContextExtensions.Problem(
                         StatusCodes.Status403Forbidden,
                         "Forbidden",
-                        $"Modifying '{kind}' resource policy requires operator admin privileges."));
+                        isWrite
+                            ? $"Modifying '{kind}' resource policy requires operator admin privileges."
+                            : $"Inspecting shared '{kind}' resource policy requires operator admin privileges."));
                 }
 
                 return (new ResourceScopeKey(kind, normalizedId), null);
@@ -2346,9 +2461,19 @@ public static class MaguireOpenControlExtensions
     }
 
     private static async Task<IResult> ListWorkersAsync(
+        HttpContext ctx,
         IOpenControlStore openControlStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.IsOperatorAdmin && !caller.HasScope("cluster:read") && !caller.HasScope("cluster:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status403Forbidden,
+                "Forbidden",
+                "Listing cluster workers requires operator admin or cluster:read permission.");
+        }
+
         IReadOnlyList<WorkerNodeRecord> workers = await openControlStore.ListWorkersAsync(ct).ConfigureAwait(false);
         return Results.Ok(new
         {
@@ -2392,9 +2517,19 @@ public static class MaguireOpenControlExtensions
     }
 
     private static async Task<IResult> ListPartitionsAsync(
+        HttpContext ctx,
         IClusterCoordinator coordinator,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.IsOperatorAdmin && !caller.HasScope("cluster:read") && !caller.HasScope("cluster:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status403Forbidden,
+                "Forbidden",
+                "Listing cluster partitions requires operator admin or cluster:read permission.");
+        }
+
         IReadOnlyList<PartitionOwnership> partitions = await coordinator.GetPartitionsAsync(ct).ConfigureAwait(false);
         return Results.Ok(new
         {
@@ -2907,6 +3042,143 @@ public static class MaguireOpenControlExtensions
         }
 
         return true;
+    }
+
+    internal static IResult? ValidateInstallSourcePath(
+        string rawSourcePath,
+        MaguireServerOptions serverOptions,
+        out string validatedFullPath)
+    {
+        validatedFullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawSourcePath) || rawSourcePath.IndexOf('\0') >= 0)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status400BadRequest,
+                "Invalid Source Path",
+                "sourcePath must be a non-empty valid filesystem path.");
+        }
+
+        string fullSource;
+        try
+        {
+            fullSource = Path.GetFullPath(rawSourcePath.Trim());
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status400BadRequest,
+                "Invalid Source Path",
+                "sourcePath is not a valid filesystem path.");
+        }
+
+        if (File.Exists(fullSource) || Directory.Exists(fullSource))
+        {
+            FileAttributes attrs = File.GetAttributes(fullSource);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                return MaguireAuthHttpContextExtensions.Problem(
+                    StatusCodes.Status400BadRequest,
+                    "Symlink Source Path Rejected",
+                    "Installing spider packages from symlink or reparse-point source paths is forbidden.");
+            }
+        }
+
+        fullSource = NormalizePathForComparison(fullSource);
+
+        if (serverOptions.AllowedArtifactRoots.Count > 0)
+        {
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            string? matchedRoot = null;
+            List<string> allowedRoots = new(serverOptions.AllowedArtifactRoots.Count + 1);
+            foreach (string root in serverOptions.AllowedArtifactRoots)
+            {
+                if (!string.IsNullOrWhiteSpace(root))
+                {
+                    allowedRoots.Add(NormalizePathForComparison(root));
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(serverOptions.PackagesRoot))
+            {
+                allowedRoots.Add(NormalizePathForComparison(serverOptions.PackagesRoot));
+            }
+
+            foreach (string root in allowedRoots)
+            {
+                string prefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
+                if (string.Equals(fullSource, root, cmp) || fullSource.StartsWith(prefix, cmp))
+                {
+                    matchedRoot = root;
+                    break;
+                }
+            }
+
+            if (matchedRoot is null)
+            {
+                return MaguireAuthHttpContextExtensions.Problem(
+                    StatusCodes.Status403Forbidden,
+                    "Source Path Outside Allowed Artifact Roots",
+                    "sourcePath is outside the host's configured AllowedArtifactRoots.");
+            }
+
+            // Ensure no intermediate directory segment between matchedRoot and fullSource is a symlink/reparse point.
+            string? cursor = Directory.Exists(fullSource) ? fullSource : Path.GetDirectoryName(fullSource);
+            while (!string.IsNullOrEmpty(cursor))
+            {
+                cursor = NormalizePathForComparison(cursor);
+                if (Directory.Exists(cursor) && (File.GetAttributes(cursor) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return MaguireAuthHttpContextExtensions.Problem(
+                        StatusCodes.Status400BadRequest,
+                        "Symlink Traversal Rejected",
+                        "sourcePath traverses a symlink or reparse-point directory inside AllowedArtifactRoots.");
+                }
+
+                if (string.Equals(cursor, matchedRoot, cmp))
+                {
+                    break;
+                }
+
+                string? parent = Path.GetDirectoryName(cursor);
+                if (string.IsNullOrEmpty(parent))
+                {
+                    break;
+                }
+
+                string normalizedParent = NormalizePathForComparison(parent);
+                if (string.Equals(normalizedParent, cursor, cmp))
+                {
+                    break;
+                }
+
+                cursor = normalizedParent;
+            }
+        }
+
+        validatedFullPath = fullSource;
+        return null;
+    }
+
+    private static string NormalizePathForComparison(string path)
+    {
+        string full = Path.GetFullPath(path.Trim());
+        string? root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root) || string.Equals(full, root, StringComparison.Ordinal))
+        {
+            return full;
+        }
+
+        string trimmed = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(trimmed) ||
+            (trimmed.Length == 2 && trimmed[1] == ':' && root.Length == 3))
+        {
+            return root;
+        }
+
+        return trimmed;
     }
 
     internal static SpiderVersionDto ToSpiderDto(PluginVersionRecord record) =>

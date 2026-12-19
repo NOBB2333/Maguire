@@ -11,6 +11,7 @@ using Maguire.Hosting.Server;
 using Maguire.Runtime.Observability;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 
 namespace Maguire.Hosting.Api;
@@ -414,9 +415,9 @@ internal static class MaguireOpenControlCatalogEndpoints
         string? workerId,
         string? runId,
         string? stage,
-        IResourceGovernor resourceGovernor,
-        IQuotaGrantAuthority quotaAuthority,
-        IBrowserSessionTracker? browserTracker,
+        [Microsoft.AspNetCore.Mvc.FromServices] IResourceGovernor? resourceGovernor,
+        [Microsoft.AspNetCore.Mvc.FromServices] IQuotaGrantAuthority? quotaAuthority,
+        [Microsoft.AspNetCore.Mvc.FromServices] IBrowserSessionTracker? browserTracker,
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
@@ -553,7 +554,9 @@ internal static class MaguireOpenControlCatalogEndpoints
                 s.Waiters is null ? null : ToWaiterDto(s.Waiters)));
         }
 
-        StageResourceSnapshotDto[] stageDtos = govSnap is null
+        bool isAdmin = caller.IsOperatorAdmin;
+
+        StageResourceSnapshotDto[] stageDtos = !isAdmin || govSnap is null
             ? []
             : govSnap.Stages
                 .Where(s => !stageFilter.HasValue || s.Stage == stageFilter.Value)
@@ -570,7 +573,7 @@ internal static class MaguireOpenControlCatalogEndpoints
         if (sessionSnap is not null)
         {
             ActiveBrowserSessionDto[] filteredSessions = sessionSnap.Sessions
-                .Where(s => !s.TenantId.HasValue || caller.CanAccessTenant(s.TenantId.Value))
+                .Where(s => isAdmin || (s.TenantId.HasValue && caller.CanAccessTenant(s.TenantId.Value)))
                 .Where(s => trimmedTenant is null || (s.TenantId.HasValue && string.Equals(s.TenantId.Value.Value, trimmedTenant, StringComparison.Ordinal)))
                 .Where(s => trimmedWorker is null || string.Equals(s.WorkerId.Value, trimmedWorker, StringComparison.Ordinal))
                 .Where(s => trimmedRun is null || (s.RunId.HasValue && string.Equals(s.RunId.Value.ToString(), trimmedRun, StringComparison.Ordinal)))
@@ -584,35 +587,44 @@ internal static class MaguireOpenControlCatalogEndpoints
                     s.StartedAtUtc))
                 .ToArray();
 
-            int visibleCount = caller.IsOperatorAdmin && trimmedTenant is null && trimmedWorker is null && trimmedRun is null
+            int visibleCount = isAdmin && trimmedTenant is null && trimmedWorker is null && trimmedRun is null
                 ? sessionSnap.ActiveSessionCount
                 : filteredSessions.Length;
 
-            sessionDto = new BrowserSessionSnapshotDto(
-                visibleCount,
-                filteredSessions,
-                sessionSnap.TotalCreatedCount,
-                sessionSnap.TotalCreateFailures,
-                sessionSnap.TotalCloseFailures,
-                sessionSnap.LastSanitizedCloseError,
-                sessionSnap.LastCloseErrorAtUtc);
+            sessionDto = isAdmin
+                ? new BrowserSessionSnapshotDto(
+                    visibleCount,
+                    filteredSessions,
+                    sessionSnap.TotalCreatedCount,
+                    sessionSnap.TotalCreateFailures,
+                    sessionSnap.TotalCloseFailures,
+                    sessionSnap.LastSanitizedCloseError,
+                    sessionSnap.LastCloseErrorAtUtc)
+                : new BrowserSessionSnapshotDto(
+                    visibleCount,
+                    filteredSessions,
+                    TotalCreatedCount: 0,
+                    TotalCreateFailures: 0,
+                    TotalCloseFailures: 0,
+                    LastSanitizedCloseError: null,
+                    LastCloseErrorAtUtc: null);
         }
 
         return Results.Ok(new ResourcesSnapshotDto(
             govSnap?.AsOfUtc ?? DateTimeOffset.UtcNow,
             coverage,
-            govSnap?.WorkerId?.Value,
-            govSnap?.WorkerIncarnation,
-            govSnap?.MaxBufferedBytesPerWorker,
-            govSnap?.CurrentWorkerBufferedBytes,
-            govSnap?.CachedUnusedCredits,
-            govSnap?.TotalHttpInUse,
-            govSnap?.TotalHttpWaiters,
+            isAdmin ? govSnap?.WorkerId?.Value : null,
+            isAdmin ? govSnap?.WorkerIncarnation : null,
+            isAdmin ? govSnap?.MaxBufferedBytesPerWorker : null,
+            isAdmin ? govSnap?.CurrentWorkerBufferedBytes : null,
+            isAdmin ? govSnap?.CachedUnusedCredits : null,
+            isAdmin ? govSnap?.TotalHttpInUse : null,
+            isAdmin ? govSnap?.TotalHttpWaiters : null,
             scopeDtos,
             stageDtos,
             sessionDto,
-            govSnap?.HttpWaiters is null ? null : ToWaiterDto(govSnap.HttpWaiters),
-            govSnap?.ByteWaiters is null ? null : ToWaiterDto(govSnap.ByteWaiters)));
+            isAdmin && govSnap?.HttpWaiters is not null ? ToWaiterDto(govSnap.HttpWaiters) : null,
+            isAdmin && govSnap?.ByteWaiters is not null ? ToWaiterDto(govSnap.ByteWaiters) : null));
     }
 
     private static async Task<IResult> GetWorkerActivityAsync(
@@ -625,6 +637,14 @@ internal static class MaguireOpenControlCatalogEndpoints
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.IsOperatorAdmin && !caller.HasScope("cluster:read") && !caller.HasScope("cluster:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status403Forbidden,
+                "Forbidden",
+                "Inspecting cluster worker activity requires operator admin or cluster:read permission.");
+        }
+
         WorkerNodeRecord? worker = await openControlStore.GetWorkerAsync(new WorkerId(id.Trim()), ct).ConfigureAwait(false);
         if (worker is null)
         {
@@ -884,7 +904,18 @@ internal static class MaguireOpenControlCatalogEndpoints
             ctx.Response.ContentLength = length;
         }
 
-        Stream readStream = new ObjectStoreRangeReadStream(objectStore, descriptor.ObjectRef.Bucket, descriptor.ObjectRef.Key, length);
+        Stream readStream;
+        try
+        {
+            readStream = await objectStore
+                .OpenReadAsync(descriptor.ObjectRef.Bucket, descriptor.ObjectRef.Key, ct)
+                .ConfigureAwait(false);
+        }
+        catch (FileNotFoundException)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Asset Content Unavailable", "Referenced asset payload is no longer available.");
+        }
+
         return Results.Stream(readStream, contentType, fileDownloadName: null, lastModified: descriptor.CreatedAtUtc, enableRangeProcessing: false);
     }
 
@@ -931,7 +962,43 @@ internal static class MaguireOpenControlCatalogEndpoints
             bool receivedFile = false;
             if (ctx.Request.HasFormContentType)
             {
-                IFormCollection form = await ctx.Request.ReadFormAsync(ct).ConfigureAwait(false);
+                long maxMultipartBytes = maxUploadBytes + (256 * 1024);
+                IHttpMaxRequestBodySizeFeature? bodyLimitFeature = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+                if (bodyLimitFeature is { IsReadOnly: false })
+                {
+                    bodyLimitFeature.MaxRequestBodySize = maxMultipartBytes;
+                }
+
+                FormOptions formOptions = new()
+                {
+                    MultipartBodyLengthLimit = maxMultipartBytes,
+                    BufferBodyLengthLimit = maxMultipartBytes,
+                    MemoryBufferThreshold = 64 * 1024,
+                    ValueCountLimit = 64,
+                };
+                FormFeature formFeature = new(ctx.Request, formOptions);
+                IFormCollection form;
+                try
+                {
+                    form = await formFeature.ReadFormAsync(ct).ConfigureAwait(false);
+                }
+                catch (InvalidDataException ex) when (
+                    ex.Message.Contains("limit", StringComparison.OrdinalIgnoreCase) ||
+                    ex.Message.Contains("length", StringComparison.OrdinalIgnoreCase))
+                {
+                    return MaguireAuthHttpContextExtensions.Problem(
+                        StatusCodes.Status413PayloadTooLarge,
+                        "Package Too Large",
+                        $"Uploaded multipart payload exceeds maximum permitted size of {maxUploadBytes} bytes.");
+                }
+                catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+                {
+                    return MaguireAuthHttpContextExtensions.Problem(
+                        StatusCodes.Status413PayloadTooLarge,
+                        "Package Too Large",
+                        $"Uploaded multipart payload exceeds maximum permitted size of {maxUploadBytes} bytes.");
+                }
+
                 IFormFile? file = form.Files.Count > 0 ? form.Files[0] : null;
                 if (file is null)
                 {
@@ -1080,20 +1147,49 @@ internal static class MaguireOpenControlCatalogEndpoints
         {
             using FileStream fs = File.OpenRead(archivePath);
             using ZipArchive zip = new(fs, ZipArchiveMode.Read, leaveOpen: false);
+            if (zip.Entries.Count > options.MaxEntryCount)
+            {
+                return (false, $"Package exceeds MaxEntryCount ({options.MaxEntryCount}).");
+            }
+
             long totalDeclaredBytes = 0;
             int count = 0;
+            HashSet<string> seenPaths = new(StringComparer.OrdinalIgnoreCase);
 
             foreach (ZipArchiveEntry entry in zip.Entries)
             {
-                if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
-                {
-                    continue;
-                }
-
+                // Increment BEFORE skipping directory entries to defeat directory-entry ZIP bombs.
                 count++;
                 if (count > options.MaxEntryCount)
                 {
                     return (false, $"Package exceeds MaxEntryCount ({options.MaxEntryCount}).");
+                }
+
+                if (SpiderPackagePathValidator.IsUnixSymlink(entry))
+                {
+                    return (false, $"Archive entry '{entry.FullName}' is a Unix symlink, which is forbidden.");
+                }
+
+                if (SpiderPackagePathValidator.IsRootDirectoryEntry(entry.FullName))
+                {
+                    return (false, $"Archive contains illegal root directory entry '{entry.FullName}'.");
+                }
+
+                if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
+                {
+                    string trimmedDir = entry.FullName.TrimEnd('/', '\\');
+                    if (!string.IsNullOrEmpty(trimmedDir))
+                    {
+                        _ = SpiderPackagePathValidator.NormalizeAndValidateRelativePath(trimmedDir);
+                    }
+
+                    continue;
+                }
+
+                string normalized = SpiderPackagePathValidator.NormalizeAndValidateRelativePath(entry.FullName);
+                if (!seenPaths.Add(normalized))
+                {
+                    return (false, $"Archive contains case-colliding or duplicate entry '{normalized}'.");
                 }
 
                 long len = entry.Length;
@@ -1110,6 +1206,10 @@ internal static class MaguireOpenControlCatalogEndpoints
             }
 
             return (true, null);
+        }
+        catch (SpiderPackageValidationException ex)
+        {
+            return (false, ex.Message);
         }
         catch (InvalidDataException)
         {
@@ -1183,9 +1283,9 @@ internal static class MaguireOpenControlCatalogEndpoints
         {
             ResourceScopeKind.Global => true,
             ResourceScopeKind.Tenant => string.Equals(scopeId, caller.TenantId.Value, StringComparison.Ordinal),
-            ResourceScopeKind.Solution or ResourceScopeKind.Spider or ResourceScopeKind.Run =>
+            ResourceScopeKind.Solution or ResourceScopeKind.Spider or ResourceScopeKind.Run or
+            ResourceScopeKind.Source or ResourceScopeKind.Domain or ResourceScopeKind.Ip or ResourceScopeKind.Worker =>
                 scopeId.StartsWith($"tenant:{caller.TenantId.Value}:", StringComparison.Ordinal),
-            ResourceScopeKind.Source or ResourceScopeKind.Domain or ResourceScopeKind.Ip or ResourceScopeKind.Worker => true,
             _ => false,
         };
     }
@@ -1276,52 +1376,5 @@ internal static class MaguireOpenControlCatalogEndpoints
         }
 
         return len == 0 ? "asset" : new string(buf[..len]);
-    }
-
-    private sealed class ObjectStoreRangeReadStream(
-        IObjectStore objectStore,
-        string bucket,
-        string key,
-        long totalLength) : Stream
-    {
-        private long _position;
-
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => totalLength;
-        public override long Position
-        {
-            get => _position;
-            set => throw new NotSupportedException();
-        }
-
-        public override void Flush() { }
-
-        public override int Read(byte[] buffer, int offset, int count) =>
-            ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            if (_position >= totalLength || buffer.IsEmpty)
-            {
-                return 0;
-            }
-
-            long remaining = totalLength - _position;
-            int maxChunk = (int)Math.Min(Math.Min(buffer.Length, 64 * 1024), remaining);
-            int read = await objectStore
-                .GetRangeAsync(bucket, key, _position, buffer[..maxChunk], cancellationToken)
-                .ConfigureAwait(false);
-            _position += read;
-            return read;
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

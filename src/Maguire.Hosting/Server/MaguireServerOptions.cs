@@ -145,6 +145,19 @@ public sealed class MaguireServerOptions
     public string? SecretMasterKeyBase64 { get; init; }
 
     /// <summary>
+    /// Gets or sets whether <see cref="Maguire.Hosting.Security.AesGcmTenantSecretVault"/> must fail closed when
+    /// no persistent master key is configured (<c>WP09</c>). Defaults to <see langword="false"/> for ephemeral dev/test hosts.
+    /// </summary>
+    public bool RequirePersistentMasterKey { get; init; }
+
+    /// <summary>
+    /// Gets or sets optional allowed filesystem root directories for <c>POST /v1/spiders</c> <c>sourcePath</c> installs
+    /// and remote dev-session path deployments (<c>WP09</c>). When non-empty, <c>sourcePath</c> must reside strictly
+    /// within one of these roots (or <see cref="PackagesRoot"/>) with zero symlink/reparse-point traversal.
+    /// </summary>
+    public IReadOnlyList<string> AllowedArtifactRoots { get; init; } = Array.Empty<string>();
+
+    /// <summary>
     /// Gets or sets whether streaming <c>.spider</c> uploads (<c>POST /v1/packages/uploads</c>) are enabled (<c>F06</c>).
     /// Defaults to <see langword="true"/> and can be disabled for clean rollback to <c>sourcePath</c>-only installation.
     /// </summary>

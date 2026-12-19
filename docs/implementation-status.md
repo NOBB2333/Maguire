@@ -2,10 +2,10 @@
 
 Maguire（马奎尔）按总体 WP00–WP11（`TECHNICAL-SPEC.md` §16）、能力范围 F01–F09（§1.2）、详细设计 D01–D11（`10-IMPLEMENTATION-AND-ACCEPTANCE.md`）及验收门禁 R01–R18 / P01–P18 / W01–W18（§15.4–15.9）逐项如实记录。
 
-> **双栏如实台账口径（ADR-0008 / 审查校准）**：
+> **双栏如实台账口径（ADR-0008 / ADR-0017 审查校准）**：
 > 为杜绝将“本机单机/局部切片通过”上推为“规定目标集群/长跑全量通过”，所有条目统一区分：
-> 1. **本机功能与多进程集成实测**（macOS arm64 + 本地 PostgreSQL 16.14 + SQLite WAL + 真实 Kestrel 模拟源 + `Maguire.Host` / `Maguire.Platform.Api` 多进程）
-> 2. **规定目标集群 / 全量门禁状态**（`TECHNICAL-SPEC.md` §15.2–15.9 定义的 H2/H3/H4 裸机集群、10GbE 存储带宽、8h/72h 长跑、外部 Docker 中间件、同步备库 HA 与云端 SSH DevWorker）。
+> 1. **本机功能与多进程集成实测**（已覆盖 macOS arm64 + 本地 PG 16.14 与 Windows x64 `.NET 11.0.101` + Docker 真实 `postgres:16-alpine` / `redis:7.4-alpine` / `rabbitmq:4.0-alpine` / `apache/kafka:3.9.0` + SQLite WAL + 真实 Kestrel 模拟源 + `Maguire.Host` 多进程）
+> 2. **规定目标集群 / 全量门禁状态**（`TECHNICAL-SPEC.md` §15.2–15.9 定义的 H2/H3/H4/H5 裸机多机集群、10GbE 存储带宽、8h/72h 长跑、同步备库 HA、Playwright 真实 Chromium 浏览器二进制与云端 SSH DevWorker）。
 > 状态值严格限定为 `{PASS, FAIL, NOT_RUN, BLOCKED}`。
 
 ## 1. WP00–WP11 总览
@@ -19,10 +19,10 @@ Maguire（马奎尔）按总体 WP00–WP11（`TECHNICAL-SPEC.md` §16）、能�
 | WP04 | **PASS** | **PASS** | 固定 `RequestExecutor`、准入后业务签名（`D04`）、JSON/HTML/XML/CSV 金样本、`BoundedByteBudgetSink` 与 `D11` 观测硬门禁全数通过（`P10`/`P15` 目标硬件挑战单列于 WP10/P10/P15）。 |
 | WP05 | **PASS** | **NOT_RUN** | 本机实测通过 `AssetEngine`（Range/If-Range/ETag/CAS 先落盘后记断点）、`LocalObjectStore`、`S3ObjectStore` 契约、`Downloader`/`Playwright` 计量与端到端资产同事务提交（`Q05`）；**8h 大文件混跑**、外部 S3/SeaweedFS 集群及 `P13` 2.5/10GbE 带宽为 `NOT_RUN`。 |
 | WP06 | **PASS** | **NOT_RUN** | 本机实测通过 L3 `MGL3` 不可变段、4 种布局 10k 规模 100% 等价、`BinaryFuse16` (`P08`) 与 `R11`/`R16`–`R18` 故障恢复；百万/亿级 `W13`/`W14` 目标集群容量为 `NOT_RUN`。 |
-| WP07 | **PASS** | **BLOCKED** | 本机实测通过 4 层增量（`P16` 50 商品切片）与 PG16 + Kestrel HMAC Webhook `Outbox`/`Inbox`（`R08`）；外部 Docker Redis/RabbitMQ/Kafka 容器因本机无 Docker daemon 标 `BLOCKED`，`P16` `W08` 百万级规模为 `NOT_RUN`。 |
-| WP08 | **PASS** | **NOT_RUN** | 本机实测通过双 PG 16 分片库跨片采集、3 协调器 + 4 Worker、`Q04` 源分片同事务防残留与 `R15` 8 步迁移故障注入；多机同步副本高可用 `R13` 与多机扩容 `W15`/`W16` 为 `NOT_RUN`。 |
-| WP09 | **PASS** | **NOT_RUN** | 本机实测通过 `Maguire.Host` 全角色（含 PG16 `coordinator + worker + api` 三进程拆分部署、`--partitions`、`--secret-master-key`）、REST/SSE/OpenAPI/gRPC/`/metrics`、Schema V9、fail-closed 鉴权与 `PUT /v1/secrets/{secretRef}`、动态插件水印同步、优雅排空、`POST /v1/plans` 触发与 `D05`/`D06`/`D09`；`D07` 云端 SSH DevWorker 与 `D10` 全量集群为 `NOT_RUN`。 |
-| WP10 | **PASS**（子集） | **NOT_RUN** | 本机 `macos-arm64-loopback` Micro/E2E 基准子集（`benchmarks/results/local-macos-arm64/`）及 51/51 故障注入测试已实测留证；H2/H3/H4 10GbE 集群 `W01–W18`、外部 `DotnetSpider` 基准对照与 72h `W10`/`P18` 长跑为 `NOT_RUN`。 |
+| WP07 | **PASS** | **NOT_RUN**（百万规模） | 本机实测通过 4 层增量（`P16` 50 商品切片）、PG16 + Kestrel HMAC Webhook `Outbox`/`Inbox`（含两阶段 `Processing` 租约与 `ProcessingEpoch` 崩溃恢复）以及 **Windows x64 真实 Docker `redis:7.4-alpine` / `rabbitmq:4.0-alpine` / `apache/kafka:3.9.0` 端到端容器实测**（`ADR-0017`）；`P16` `W08` 百万级规模与多节点外部集群为 `NOT_RUN`。 |
+| WP08 | **PASS** | **NOT_RUN** | 本机实测通过 Weighted Rendezvous Hashing (`XxHash3` HRW 零既有分片扰动)、V11 `cluster.placement_reservation` 数据库原子容量预留、双 PG 16 分片库跨片采集、gRPC 调用方 `WorkerId` 绑定/强制分区围栏/跨片 `outgoingTransfers` 透传、3 协调器 + 4 Worker、`Q04` 与 `R15` 8 步迁移故障注入；多机同步副本高可用 `R13` 与多机扩容 `W15`/`W16` 为 `NOT_RUN`。 |
+| WP09 | **PASS** | **NOT_RUN** | 本机实测通过 `Maguire.Host` 全角色（PG16 无锁快路径 `MigrateAsync` + `coordinator + worker + api` 多进程）、`LoadFromStream` 零 Windows DLL 锁可卸载 ALC + 精准 STJ 缓存淘汰、`.spider` 目录项炸弹/符号链接/跨进程发布锁防护、REST/SSE（`resync_required`）/OpenAPI/gRPC/`/metrics`（鉴权闭环）、`/v1/resources/snapshot` 跨租户作用域过滤、`AllowedArtifactRoots`、D07 `/v1/dev/sessions/*`、`RequirePersistentMasterKey` 失败闭合与 `D05`/`D06`/`D09`；`D07` 云端 SSH DevWorker 与 `D10` 全量集群为 `NOT_RUN`。 |
+| WP10 | **PASS**（H1 子集） | **NOT_RUN** | 已留存 `macos-arm64`（`benchmarks/results/local-macos-arm64/`）及 **Windows x64 统一内核 H1**（`benchmarks/results/h1-win-x64-unified/`，含真实 Docker PG16 `P09`）Release Micro/E2E 基准、`scripts/verify.ps1` 9 门禁、零 `:latest`/非 root 硬化 Compose & K8s 清单与 62/62 故障注入测试；H2/H3/H4/H5 10GbE 集群 `W01–W18`、外部 `DotnetSpider` 基准对照与 72h `W10`/`P18` 长跑为 `NOT_RUN`。 |
 | WP11 | **PASS** | **BLOCKED** | 本机实测：独立 `platform/Maguire.Platform.slnx`（严格 6 `.csproj`、零跨方案引用、冷 `maguire.*` 缓存 `--locked-mode` + `MAGUIRE_EXTERNAL_HOST_DLL` 独立目录构建测试 **11/11** 通过）、PG16 `platform.*`/`ecommerce.*` 独立 schema 与旧 `public.*` 事务对账/共存迁移、PG16/SQLite 故障注入单事务原子 Inbox + 单调乱序快照 + `pg_advisory_xact_lock` 新 SKU 并发串行化、严格 Webhook 字段与 RFC 3339 时区时间校验（非 ISO/无时区拒收零增量）、强制 `AuthorizedDataSource` 与 `secretRef` 全入口（Run/SubmitTasks/Plan）一致性绑定、零明文任务/计划凭据扫描（`inputBytes` 全量解码 + 正对照）及共享 `--secret-master-key` 跨进程与重启解密、Host 2.7s 断线补投对账及 Vue 3 / `vxe-table` 构建全过；**待裁决/未跑边界（`BLOCKED`/`NOT_RUN`）**：独立 Git 仓库物理拆分与 Vben Admin 壳框架集成待所有者裁决（`ADR-0008`），浏览器交互 UI E2E 为 `NOT_RUN`。 |
 
 ## 2. F01–F09 能力范围验收矩阵
@@ -66,7 +66,7 @@ Maguire（马奎尔）按总体 WP00–WP11（`TECHNICAL-SPEC.md` §16）、能�
 | R05 | **PASS** | **PASS** | `FrontierPersistenceIntegrationTests` & `D09`：`RequestPauseAsync` < 200ms 持久化，barrier 后 `ClaimAsync` 返回 0，210 Run 零饥饿完成暂停屏障。 |
 | R06 | **PASS** | **PASS** | `FrontierFaultInjectionTests`：租约到期恢复推进 epoch 后旧 worker 提交全部被拒绝。 |
 | R07 | **PASS** | **PASS** | `D06PluginUnloadAndDrainTests` & `Q07` 三进程拆分部署：`Draining` 允许必要派生、未 `Active` 拒绝新 Run/Invoke、`Frozen` 阻断 claim。 |
-| R08 | **PASS** | **BLOCKED**（MQ 容器） | PG 16 + Kestrel HMAC Webhook（确认丢失重发 + `InboxProcessor` 去重 + DLQ 重放 + SSRF 阻断）与 Platform PG16/SQLite 故障注入单事务原子 Inbox + 乱序单调快照（`ADR-0009`）实测 `PASS`；外部 RabbitMQ/Kafka Docker 容器联调 `BLOCKED`。 |
+| R08 | **PASS** | **NOT_RUN**（多机集群） | PG 16 + Kestrel HMAC Webhook（两阶段 `Inbox` 租约与 `ProcessingEpoch` 崩溃恢复 + DLQ 重放 + SSRF 阻断）以及 **Windows x64 真实 Docker `rabbitmq:4.0-alpine` / `apache/kafka:3.9.0` 端到端联调**均实测 `PASS`（`ADR-0017`）；多物理机高可用集群与 72h 长跑为 `NOT_RUN`。 |
 | R09 | **PASS** | **PASS** | `AssetEngineRangeIntegrationTests` & `AssetDeliveryEndToEndAndFaultTests`：先 `FlushToDisk` 后记断点、`200` 拒拼、`ETag` 变更重下、CAS 同事务入库。 |
 | R10 | **PASS** | **PASS** | `FrontierFaultInjectionTests`：24 并发提交 + 128-bit 合成碰撞在 SQLite WAL & PG 16 均 100% 精确去重。 |
 | R11 | **PASS** | **PASS** | `L3BlockFaultAndConcurrencyTests`：半封存段、PG 提交前崩溃孤儿段与压缩切代恢复 0 虚增/0 不可达段。 |
@@ -120,10 +120,10 @@ Maguire（马奎尔）按总体 WP00–WP11（`TECHNICAL-SPEC.md` §16）、能�
 | W13 | **PASS**（局部切片） | **NOT_RUN** | 100 万随机 SKU 存储/WAL/压缩率基线待 WP10；10k 4 布局容量已通过 `WP06`。 |
 | W14 | **PASS**（局部切片） | **NOT_RUN** | 100 万同模板 SKU 全量规模待 WP10 集群实测；4 种任务布局 10k 规模等价已通过 `L3FourLayoutsEquivalenceTests` 与 `R18`。 |
 | W15 | **PASS**（双库切片） | **NOT_RUN** | 4/8/16 Worker 多机异构扩容效率待 WP10；双 PG 4 Worker 跨分片与 `R15` 迁移已通过 `WP08`。 |
-| W16 | **PASS**（双库切片） | **BLOCKED**（Docker） | 多机 Redis/MQ/PG 集群灾备待 WP10/Docker；本地 PG 故障转移已通过 `WP08`，Docker 容器因无 daemon 标 `BLOCKED`。 |
-| W17 | **NOT_RUN** | **NOT_RUN** | 100 万小对象对比 MinIO/SeaweedFS 待 WP10/Docker 集群。 |
-| W18 | **PASS**（本地基线子集） | **NOT_RUN** | 完整 `DotnetSpider`/多语言跨机对比待 WP10；本机 `macos-arm64-loopback` 4 配置已实测保存于 `e2e-summary.json`。 |
-| Docker 外部依赖 | **BLOCKED** | **BLOCKED** | 本机无运行中的 Docker daemon，无法拉起外部 Redis/RabbitMQ/Kafka/MinIO/SeaweedFS 容器集群；对应适配器已通过进程内协议会话契约测试覆盖。 |
+| W16 | **PASS**（单机双库 + Docker 切片） | **NOT_RUN**（多机集群） | 多物理机 H2–H5 Redis/MQ/PG 集群灾备为 `NOT_RUN`；本机 PG 故障转移（`WP08`）及 Windows x64 单机 Docker `postgres:16-alpine` / `redis:7.4-alpine` / `rabbitmq:4.0-alpine` / `apache/kafka:3.9.0` 适配器联调已 `PASS`（`ADR-0017`）。 |
+| W17 | **NOT_RUN** | **NOT_RUN** | 100 万小对象对比 MinIO/SeaweedFS 待 WP10/多机存储集群实测。 |
+| W18 | **PASS**（本地基线子集） | **NOT_RUN** | 完整 `DotnetSpider`/多语言跨机对比为 `NOT_RUN`；本机 `macos-arm64` 及 Windows x64 `h1-win-x64-unified` 4 配置已实测保存于 `e2e-summary.json`。 |
+| Docker 外部依赖 | **PASS**（单机 PG16/Redis/RMQ/Kafka） | **NOT_RUN**（多机 H2–H5 + SeaweedFS） | Windows x64 已通过真实 Docker `postgres:16-alpine`、`redis:7.4-alpine`、`rabbitmq:4.0-alpine`、`apache/kafka:3.9.0` 容器端到端实测（`0` 残留容器，`ADR-0017`）；多机 H2–H5 外部集群及 SeaweedFS 大对象压力保持 `NOT_RUN`。 |
 
 
 ## WP00 实测证据
@@ -639,3 +639,39 @@ Maguire（马奎尔）按总体 WP00–WP11（`TECHNICAL-SPEC.md` §16）、能�
 | **增量-P01 ~ P10** | `P01` 综合看板、 `P02` 多 Spider 包逻辑目录与按版本查能力、`P03` 网页流式上传与节点加载矩阵、`P04` 去电商默认通用运行管理与外部 Run 发现、`P05` 采集计划列表/触发决策/不推游标手动执行、`P06` 跨批当前/历史失败与受控批量重放（拦截已取消父 Run）、`P07` 集群分区热力图与邻接协同关系图、`P08` 多层配额非相加对比与降配收敛、`P09` 三阶段活动监控（区分活跃会话与槽位）、`P10` 分析员独立可读的通用 `schemaId` 结果与 `F05` 文件重鉴权下载 | **PASS** | `PlatformWave3BackendTests` & `PlatformWave3BClosureTests`：在真实双 `Maguire.Host` 进程（PG16 + SQLite）与非电商双 Spider 测试包 `AcademyCoursePackage`（`course.catalog` + `course.detail`）上端到端跑通。 |
 | **增量-P11** | 客户、应用、一次性 API Key（前缀+SHA-256、即时撤销）、代码注册 `ApiEndpoint` 目录、`ApiGrant`、`.NET` `FixedWindowRateLimiter` + 数据库条件原子扣减日月硬额度、幂等键单次扣费、`ApiCallLog`、`/api/data/v1/*`（存量查询 + 实时双 Spider 单次计费 `Invoke` + 异步 `202` `Run`）及过滤管理 API 的客户专属 OpenAPI 3.1 + `Scalar.AspNetCore 3.6.0` 文档 | **PASS** | `PlatformWave3BClosureTests`：双测试客户覆盖 `401`/`403`/`409`/`429`/`200`/`202`，PG16 与 SQLite 并发争抢最后 1 个日额度严格仅 1 请求通过，单次请求触发 2 只 Spider 仅记 1 次客户调用，`/openapi/customer-data-v1.json` 与 `/scalar/customer` 零管理端点与零密钥泄露。 |
 | **增量-P12 ~ P14** | `P12` 类型化时间窗口独立对象去重告警（“5 分钟内 5 个不同任务 Dead”：4 任务 + 1 重复不触发，第 5 任务仅开 1 条告警并支持确认/恢复）、`P13` 多运行域隔离（相同租户与 `RunId=1` 切环境零串数据）与系统设置、`P14` 统一 `Solutions:Ecommerce:Enabled` 开关（通用部署默认 `false`，不新建 `ecommerce.*` 表且保留既有表/数据/代码，重开立即可用） | **PASS** | `PlatformWave3BackendTests` & `PlatformWave3BClosureTests`（PG16 + SQLite + 双 `Maguire.Host` 进程实测通过）。 |
+
+
+## Waves U1–U4 内核统一加固与 Windows x64 + Docker 真实中间件实测证据（`ADR-0017`）
+
+- **ID**: `Waves U1–U4`, `WP01–WP10`, `ADR-0017` (Schema V11 additive), `H1` (`h1-win-x64-unified`)
+- **需求文档**: `TECHNICAL-SPEC.md` §1–§16; `docs/adr/ADR-0017-unified-maguire-next-kernel-integration.md`; `docs/evidence/first-principles-SKILL.md`
+- **关键变更（零 `Maguire.Sdk 1.0.0` 破坏性变更、零 `F01–F06`/`M01–M02`/`SecretVault` 能力回退）**:
+  - **Wave U1（契约、源生成与安全日志）**: 强化 `MaguireRegistrationGenerator` 编译期诊断、`StjCollectibleCacheEvictor` 单 ALC 精准反射淘汰与 `BoundedSerilogSink` 恒定安全模板 `"{Message}"`（消除模板注入风险）。
+  - **Wave U2（Frontier、调度与运行时加固）**: `runtime.attempt` 幂等提交重放、`runtime.run_partition_counters` 非串行计数、`ix_runtime_task_ready_run` 租户有界 `SKIP LOCKED` 认领、`cluster.resource_policy.is_inherited_default` 与真实 Docker `redis:7.4-alpine` 分布式配额集成验证。
+  - **Wave U3（资产、L3 段与真实 MQ 投递）**: `assets.download_checkpoint.version` 单调 CAS 断点、`LocalObjectStore` 符号链接/悬空链接统一拒绝、`frontier.segment_read_lease.lease_until_utc` 租约 TTL、两阶段 `events.inbox` (`Processing` / `ProcessingEpoch` 并发冲突失败闭合) 与真实 Docker `rabbitmq:4.0-alpine` + `apache/kafka:3.9.0` 端到端集成验证。
+  - **Wave U4（集群 HRW/DB 预留、可卸载插件、Open Control 安全、部署清单与 9 门禁脚本）**:
+    - **WP08**: `ShardRouter.CreateUniformManifest`/`CreateWeightedManifest` 升级为 `XxHash3` + 53-bit IEEE-754 加权一致性哈希（HRW，`N -> N+1` 零既有分片互迁）；新增 `IPlacementReservationStore` 及 V11 `cluster.placement_reservation`（PG `pg_advisory_xact_lock` / SQLite 事务）杜绝多协调器双订；`MaguireClusterGrpcService` 强制调用方 `WorkerId` 绑定、`WatchRun` 租户鉴权、分区存储缺失围栏 fail-closed (`FailedPrecondition`) 与 `outgoingTransfers` 原子透传；`PostgresDatabaseMigrator.MigrateAsync` 增加无锁 V11 架构快路径与 `pg_advisory_xact_lock`，消除多进程并发启动 `ALTER TABLE` `ACCESS EXCLUSIVE` 死锁。
+    - **WP09**: `CollectibleSpiderLoadContext` / `CollectibleAlcPluginLoader` 改用 `LoadFromStream` 加载程序集与 PDB（彻底消除 Windows DLL 文件锁）并替换全局 STJ 缓存清空为 `SpiderJsonDefaults.ReleaseCollectibleContext`；`SpiderPackageInstaller` 修复目录项 ZIP 炸弹、拒绝 Unix 符号链接/根项/Windows 保留设备名/大小写碰撞并增加跨进程 `.publish.lock`；新增 `IObjectStore.OpenReadAsync` 替换 64 KiB 分块循环；Open Control 收紧 `/metrics`、`/v1/workers*`、`/v1/partitions` 鉴权、`/v1/resources/snapshot` 非管理员跨租户作用域过滤、`POST /v1/spiders` `AllowedArtifactRoots` 与重解析点校验、`POST /v1/packages/uploads` 预缓冲限流、SSE `resync_required`、`AesGcmTenantSecretVault.RequirePersistentMasterKey` 失败闭合、D07 `/v1/dev/sessions/*` 与 `CliCommands` XML 转义 + MSBuild `TargetDir` 解析。
+    - **WP10**: 锁定版本硬化 `deploy/compose/`（`sdk:11.0.101`/`aspnet:11.0.1` 非 root `USER 1654`、`postgres:16-alpine`、`redis:7.4-alpine`、`rabbitmq:4.0-alpine`、`apache/kafka:3.9.0`、`chrislusf/seaweedfs:3.85`，零 `:latest`）与 `deploy/kubernetes/base/`（`readOnlyRootFilesystem`、`capabilities.drop: [ALL]`、`seccompProfile: RuntimeDefault`、PDB、HPA、`preStop` 排空）、`.github/workflows/ci.yml` 4 服务容器、`DeploymentAndManifestGovernanceTests` 及跨平台 PowerShell 5.1 脚本 `scripts/pack-sdk.ps1` + `scripts/verify.ps1`（9 门禁）。
+- **已运行实测结果（Windows x64 `.NET 11.0.101` + Docker PG16 / Redis 7.4 / RabbitMQ 4.0 / Kafka 3.9）**:
+  - **执行命令**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1`（**9/9 门禁全部退出 0**）
+  - **结构与构建**: 严格 **`30`** 个 `.csproj`（磁盘/`slnx`/Git 一致，0 忽略 `.csproj`）；`Directory.Packages.props` 与全部 `packages.lock.json` 零修改；16 份部署清单 `0 :latest`、`0` 凭据泄漏；`--locked-mode` restore 与 Release `-warnaserror` 编译 **`0 warnings, 0 errors`**。
+  - **自动化测试（4 工程合计 `494/494`，`0 failed, 0 skipped`）**:
+    - `Maguire.Tests.Contract`: **`16/16`** PASS
+    - `Maguire.Tests.Unit`: **`224/224`** PASS（含 `DeploymentAndManifestGovernanceTests` 4/4 与 `WaveU4HardeningUnitTests` 7/7）
+    - `Maguire.Tests.Fault`: **`62/62`** PASS
+    - `Maguire.Tests.Integration`: **`192/192`** PASS（含实测 Docker PG16 / Redis 7.4 / RabbitMQ 4.0 / Kafka 3.9、Windows `LoadFromStream` 零锁卸载、真实 Python 3 外部 `D09` 闭环及 `WaveU4IntegrationHardeningTests` 4/4）
+  - **冒烟、确定性打包与容器清理**:
+    - `Maguire.Samples`: `resultsCommitted=3, outboxEventsEmitted=2, assetsCommitted=2, assetObjects=2`；`Maguire.Host` (`--version`/`migrate`/`doctor`): `schemaVersion = 11`
+    - 跨目录无 `.git` 确定性 `.nupkg` 逐字节一致：`Maguire.Abstractions.1.0.0.nupkg` (`SHA-256: 1D5C37E781FE21C9EC5C32FDE59AE81EFCF3C607E1E00761F2422E419338AFDA`)、`Maguire.Sdk.1.0.0.nupkg` (`SHA-256: 018D99EBBCB0098DE6B56BD066AC8B5EC31DEC0680A7A2AB11A67B9B90C093EB`)
+    - `maguire.test=true` 残留 Docker 容器：**`0`**
+  - **H1 统一内核基准实测（`benchmarks/results/h1-win-x64-unified/`，已脱敏 `machine = "Ben-host"`，`Microsoft Windows 10.0.26300 x64`，28 逻辑核，`.NET 11.0.1` Release）**:
+    - `Micro`（14 项）：`InterlockedIncrement` `5.40 ns/op` (`185.2M ops/s`), `DenseBitmapTest` `5.25 ns/op` (`190.7M ops/s`), `BinaryFuse16MayContain` `36.01 ns/op` (`27.8M ops/s`, `0 B/op`), `ShardedExactIndexTryGet` `87.26 ns/op` (`11.5M ops/s`, `0 B/op`), `BoundedChannelEnqueueDequeue` `70.40 ns/op` (`14.2M ops/s`), `SingleOwnerRingEnqueueDequeue` `74.02 ns/op` (`13.5M ops/s`), `TimingWheelScheduleAndCancel` `63.08 ns/op` (`15.9M ops/s`), `HtmlSelectTitleAndPrice` `30,003.80 ns/op` (`33,329 ops/s`)
+    - `P01`: Ring 1P/1C 中位数 **`2,400,796 items/s`**；MPMC 4x4 中位数 **`2,467,588 items/s`**
+    - `P07`（1M 键）：中位数 **`22,881,934 lookups/s`**，`alloc = 0.00 B/op`
+    - `P09`（Docker `postgres:16-alpine`）：`batch=64` 中位数 **`334 rows/s`** (`p50=190.14ms`)；`batch=256` 中位数 **`1,226 rows/s`** (`p50=207.94ms`)
+    - `P10/W18/D11`：`Native_HttpClient` **`122,253.1 res/s`** (`p99=0.29ms`)；`Maguire_ObserverOff` **`75,304.0 res/s`** (`p99=0.29ms`)；`Maguire_ObserverOn` **`71,653.8 res/s`** (`p99=0.57ms`, `drop=0`)；`Maguire_ObserverPlusSerilogFile` **`20,032.5 res/s`** (`p99=4.59ms`, `drop=0`)
+- **诚实保留未测 / 阻塞边界（`NOT_RUN` / `BLOCKED`）**:
+  - **多物理机集群与规模基准 (`NOT_RUN`)**: H2/H3/H4/H5 多机 10GbE 集群、`P03`/`P04`/`P09` H3/`P10` H2/`P11`/`P12`/`P13`、全量 `W01–W18`、外部 `DotnetSpider` 基线对比与远程 GitHub Actions CI 均未在目标集群运行。
+  - **长稳与高可用切换 (`NOT_RUN`)**: 72 小时 Soak 压测（增量 `R08` / V7 `W10` / `P18`）、8 小时大文件混跑、`R13` PostgreSQL 同步副本故障切换、`D07` 云端 SSH DevWorker 断点调试均保持 `NOT_RUN`。
+  - **缺失外部二进制与待裁决项 (`BLOCKED`)**: 本机环境未安装 Playwright Chromium 浏览器二进制（`PlaywrightBrowserTransport` 通过契约与会话跟踪集成测试验证，真实 Chromium 网页渲染标 `BLOCKED`）；`ADR-0008` Vben Admin 壳框架替换与 `Maguire.Platform` 跨仓同步/双仓 E2E（排期于 Wave U6）继续诚实标 `BLOCKED` / 待后续波次验证。

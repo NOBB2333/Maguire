@@ -12,10 +12,12 @@ namespace Maguire.Hosting.Api;
 /// <param name="TenantId">Owning tenant identifier.</param>
 /// <param name="IsOperatorAdmin">Whether this principal holds cluster operator/admin privileges.</param>
 /// <param name="Scopes">Granted authorization scopes.</param>
+/// <param name="BoundWorkerId">Optional worker identifier binding restricting gRPC worker RPCs to a single worker identity.</param>
 public sealed record CallerPrincipal(
     TenantId TenantId,
     bool IsOperatorAdmin,
-    IReadOnlySet<string> Scopes)
+    IReadOnlySet<string> Scopes,
+    string? BoundWorkerId = null)
 {
     /// <summary>
     /// Determines whether this principal can access a resource owned by <paramref name="resourceTenantId"/>.
@@ -28,6 +30,25 @@ public sealed record CallerPrincipal(
     /// </summary>
     public bool HasScope(string scope) =>
         IsOperatorAdmin || Scopes.Contains(scope);
+
+    /// <summary>
+    /// Determines whether this principal is authorized to execute cluster worker RPCs as <paramref name="workerId"/>.
+    /// </summary>
+    public bool CanActAsWorker(string workerId)
+    {
+        if (string.IsNullOrWhiteSpace(workerId))
+        {
+            return false;
+        }
+
+        if (IsOperatorAdmin)
+        {
+            return true;
+        }
+
+        return BoundWorkerId is null ||
+               string.Equals(BoundWorkerId, workerId.Trim(), StringComparison.Ordinal);
+    }
 }
 
 /// <summary>
@@ -49,6 +70,11 @@ public sealed class ApiKeyPrincipalConfig
     /// Gets or sets granted scope names for this token.
     /// </summary>
     public string[] Scopes { get; init; } = [];
+
+    /// <summary>
+    /// Gets or sets an optional bound worker identifier restricting cluster worker RPCs to this specific worker.
+    /// </summary>
+    public string? BoundWorkerId { get; init; }
 }
 
 /// <summary>
@@ -148,7 +174,20 @@ public sealed class MaguireApiSecurityOptions
         }
 
         HashSet<string> scopeSet = new(matched.Scopes, StringComparer.OrdinalIgnoreCase);
-        principal = new CallerPrincipal(new TenantId(matched.TenantId), matched.IsOperatorAdmin, scopeSet);
+        string? boundWorkerId = string.IsNullOrWhiteSpace(matched.BoundWorkerId) ? null : matched.BoundWorkerId.Trim();
+        if (boundWorkerId is null)
+        {
+            foreach (string scope in matched.Scopes)
+            {
+                if (scope.StartsWith("worker:", StringComparison.OrdinalIgnoreCase) && scope.Length > 7)
+                {
+                    boundWorkerId = scope[7..].Trim();
+                    break;
+                }
+            }
+        }
+
+        principal = new CallerPrincipal(new TenantId(matched.TenantId), matched.IsOperatorAdmin, scopeSet, boundWorkerId);
         return true;
     }
 }

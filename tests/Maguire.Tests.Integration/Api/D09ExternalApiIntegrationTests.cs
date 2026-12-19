@@ -209,29 +209,33 @@ public sealed class D09ExternalApiIntegrationTests
                 allowLoopbackAuthority: workload.Authority,
                 allowLoopbackWebhooks: true);
 
-            string pythonScriptPath = Path.Combine(tempRoot, "d09_client.py");
-            await File.WriteAllTextAsync(pythonScriptPath, BuildPythonD09Script(), ct);
+            (string clientExe, string[] clientArgs, string clientKind) = await PrepareOutOfProcessD09ClientAsync(tempRoot, ct);
 
-            ProcessStartInfo pyPsi = new("python3", pythonScriptPath)
+            ProcessStartInfo clientPsi = new(clientExe)
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
-            pyPsi.Environment["MAGUIRE_URL"] = hostProc.HttpUrl;
-            pyPsi.Environment["TOKEN_A"] = tokenA;
-            pyPsi.Environment["TOKEN_B"] = tokenB;
-            pyPsi.Environment["SPIDER_ARCHIVE"] = archivePath;
-            pyPsi.Environment["WEBHOOK_URL"] = $"{workload.BaseUri}api/webhook-receiver";
+            foreach (string arg in clientArgs)
+            {
+                clientPsi.ArgumentList.Add(arg);
+            }
 
-            using Process pyProc = Process.Start(pyPsi)!;
-            Task<string> pyOutTask = pyProc.StandardOutput.ReadToEndAsync(ct);
-            Task<string> pyErrTask = pyProc.StandardError.ReadToEndAsync(ct);
-            await pyProc.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(60), ct);
+            clientPsi.Environment["MAGUIRE_URL"] = hostProc.HttpUrl;
+            clientPsi.Environment["TOKEN_A"] = tokenA;
+            clientPsi.Environment["TOKEN_B"] = tokenB;
+            clientPsi.Environment["SPIDER_ARCHIVE"] = archivePath;
+            clientPsi.Environment["WEBHOOK_URL"] = $"{workload.BaseUri}api/webhook-receiver";
 
-            string pyOut = await pyOutTask;
-            string pyErr = await pyErrTask;
-            Assert.True(pyProc.ExitCode == 0, $"Python D09 client failed (exit={pyProc.ExitCode}):\nSTDOUT:\n{pyOut}\nSTDERR:\n{pyErr}");
+            using Process clientProc = Process.Start(clientPsi)!;
+            Task<string> clientOutTask = clientProc.StandardOutput.ReadToEndAsync(ct);
+            Task<string> clientErrTask = clientProc.StandardError.ReadToEndAsync(ct);
+            await clientProc.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(60), ct);
+
+            string pyOut = await clientOutTask;
+            string pyErr = await clientErrTask;
+            Assert.True(clientProc.ExitCode == 0, $"Out-of-process {clientKind} D09 client failed (exit={clientProc.ExitCode}):\nSTDOUT:\n{pyOut}\nSTDERR:\n{pyErr}");
 
             using JsonDocument summary = JsonDocument.Parse(pyOut);
             JsonElement root = summary.RootElement;
@@ -1044,8 +1048,12 @@ public sealed class D09ExternalApiIntegrationTests
         s_sse, _, _ = req("GET", f"/v1/runs/{run_id}/events?once=true", token=TOKEN_B)
         assert s_run == 403 and s_res == 403 and s_inv == 403 and s_sse == 403, (s_run, s_res, s_inv, s_sse)
 
-        # 11. Prometheus /metrics low-cardinality verification
-        s, metrics_text, _ = req("GET", "/metrics")
+        # 11. Prometheus /metrics auth hardening + low-cardinality verification
+        s_unauth, _, _ = req("GET", "/metrics")
+        assert s_unauth == 401, f"Expected 401 on unauthenticated /metrics, got {s_unauth}"
+        s_forbid, _, _ = req("GET", "/metrics", token=TOKEN_B)
+        assert s_forbid == 403, f"Expected 403 on non-admin /metrics, got {s_forbid}"
+        s, metrics_text, _ = req("GET", "/metrics", token=TOKEN_A)
         assert s == 200 and "maguire_executions_completed_total" in metrics_text, (s, metrics_text)
         assert "task_id=" not in metrics_text and "run_id=" not in metrics_text and "tenant_id=" not in metrics_text, metrics_text
 
@@ -1061,6 +1069,374 @@ public sealed class D09ExternalApiIntegrationTests
             "nonRetryableVerified": True,
             "internalOperationBlocked": True,
         }))
+        """;
+
+    private static async Task<(string Executable, string[] Arguments, string Kind)> PrepareOutOfProcessD09ClientAsync(
+        string tempRoot,
+        CancellationToken ct)
+    {
+        (string Exe, string[] ProbeArgs, string[] ScriptPrefix)[] pythonCandidates =
+        [
+            ("python3", ["--version"], []),
+            ("python", ["--version"], []),
+            ("py", ["-3", "--version"], ["-3"]),
+        ];
+
+        foreach ((string exe, string[] probeArgs, string[] scriptPrefix) in pythonCandidates)
+        {
+            if (await TryProbePython3Async(exe, probeArgs, ct))
+            {
+                string pyPath = Path.Combine(tempRoot, "d09_client.py");
+                await File.WriteAllTextAsync(pyPath, BuildPythonD09Script(), ct);
+                return (exe, [.. scriptPrefix, pyPath], $"Python ({exe})");
+            }
+        }
+
+        string psPath = Path.Combine(tempRoot, "d09_client.ps1");
+        await File.WriteAllTextAsync(psPath, BuildPowerShellD09Script(), ct);
+        string psExe = OperatingSystem.IsWindows() ? "powershell.exe" : "pwsh";
+        return (psExe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psPath], $"PowerShell ({psExe})");
+    }
+
+    private static async Task<bool> TryProbePython3Async(string exe, string[] args, CancellationToken ct)
+    {
+        try
+        {
+            ProcessStartInfo psi = new(exe)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            using Process? proc = Process.Start(psi);
+            if (proc is null)
+            {
+                return false;
+            }
+
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync(ct);
+            Task<string> errTask = proc.StandardError.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            string combined = ((await outTask) + "\n" + (await errTask)).Trim();
+            return proc.ExitCode == 0 && combined.Contains("Python 3.", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string BuildPowerShellD09Script() => """
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName System.Net.Http
+
+        $BASE_URL = $env:MAGUIRE_URL.TrimEnd('/')
+        $TOKEN_A = $env:TOKEN_A
+        $TOKEN_B = $env:TOKEN_B
+        $SPIDER_ARCHIVE = $env:SPIDER_ARCHIVE
+        $WEBHOOK_URL = $env:WEBHOOK_URL
+
+        $http = New-Object System.Net.Http.HttpClient
+        $http.Timeout = [TimeSpan]::FromSeconds(15)
+
+        function Assert-True([bool]$Cond, [string]$Msg) {
+            if (-not $Cond) {
+                throw "ASSERTION FAILED: $Msg"
+            }
+        }
+
+        function Invoke-Api {
+            param(
+                [string]$Method,
+                [string]$Path,
+                $Body = $null,
+                [string]$Token = $null,
+                [hashtable]$Headers = @{}
+            )
+            $req = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($Method)), "$BASE_URL$Path")
+            if ($Token) {
+                $req.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $Token)
+            }
+            foreach ($k in $Headers.Keys) {
+                $null = $req.Headers.TryAddWithoutValidation($k, [string]$Headers[$k])
+            }
+            if ($null -ne $Body) {
+                $json = $Body | ConvertTo-Json -Depth 12 -Compress
+                $req.Content = New-Object System.Net.Http.StringContent($json, [System.Text.Encoding]::UTF8, 'application/json')
+            }
+            $resp = $http.SendAsync($req).GetAwaiter().GetResult()
+            $raw = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $ct = if ($resp.Content.Headers.ContentType) { $resp.Content.Headers.ContentType.MediaType } else { '' }
+            $parsed = $raw
+            if ($raw -and ($ct -like '*json*')) {
+                try { $parsed = $raw | ConvertFrom-Json } catch { $parsed = $raw }
+            }
+            return @{ Status = [int]$resp.StatusCode; Body = $parsed; Raw = $raw }
+        }
+
+        # 1. Unauthenticated /v1/* -> 401
+        $r = Invoke-Api -Method GET -Path '/v1/capabilities'
+        Assert-True ($r.Status -eq 401) "Expected 401 on /v1/capabilities, got $($r.Status)"
+
+        # 2. Health, OpenAPI, Capabilities
+        $r = Invoke-Api -Method GET -Path '/health/live'
+        Assert-True ($r.Status -eq 200 -and $r.Body.status -eq 'live') "health/live failed: $($r.Status)"
+        $r = Invoke-Api -Method GET -Path '/health/ready'
+        Assert-True ($r.Status -eq 200 -and $r.Body.status -eq 'ready') "health/ready failed: $($r.Status)"
+        $r = Invoke-Api -Method GET -Path '/openapi/v1.json'
+        Assert-True ($r.Status -eq 200 -and $null -ne $r.Body.paths) "openapi failed: $($r.Status)"
+        $r = Invoke-Api -Method GET -Path '/v1/capabilities' -Token $TOKEN_A
+        Assert-True ($r.Status -eq 200 -and $r.Body.product -eq 'Maguire.Framework') "capabilities failed: $($r.Status)"
+
+        # 3. Install & inspect Spider + Operations (IsOpenApi=false hidden & 403)
+        $r = Invoke-Api -Method POST -Path '/v1/spiders' -Body @{ sourcePath = $SPIDER_ARCHIVE; activate = $true } -Token $TOKEN_A
+        Assert-True (($r.Status -in 200,201) -and $r.Body.state -eq 'Active') "install failed: $($r.Status) $($r.Raw)"
+        $r = Invoke-Api -Method GET -Path '/v1/spiders/catalog/operations' -Token $TOKEN_A
+        $opIds = @($r.Body.operations | ForEach-Object { $_.operationId })
+        Assert-True ($r.Status -eq 200 -and ($opIds -contains 'price.fast') -and -not ($opIds -contains 'internal.secret')) "ops check failed: $($r.Raw)"
+        $r = Invoke-Api -Method POST -Path '/v1/spiders/catalog/operations/internal.secret/invoke' -Body @{ input = @{ label = 'x'; delayMs = 50 } } -Token $TOKEN_A
+        Assert-True ($r.Status -eq 403) "Expected 403 for internal.secret, got $($r.Status)"
+
+        # 3b. Concurrent idempotency barriers (identical, conflicting, POST /v1/runs)
+        function Invoke-ConcurrentPair([string]$Path, [string]$Body0, [string]$Body1, [string]$IdemKey) {
+            $barrier = New-Object System.Threading.Barrier(2)
+            $pool = [RunspaceFactory]::CreateRunspacePool(1, 2)
+            $pool.Open()
+            $script = {
+                param($url, $path, $tok, $bodyJson, $idem, $bar)
+                Add-Type -AssemblyName System.Net.Http
+                $c = New-Object System.Net.Http.HttpClient
+                $c.Timeout = [TimeSpan]::FromSeconds(15)
+                $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, "$url$path")
+                $req.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $tok)
+                $null = $req.Headers.TryAddWithoutValidation('Idempotency-Key', $idem)
+                $req.Content = New-Object System.Net.Http.StringContent($bodyJson, [System.Text.Encoding]::UTF8, 'application/json')
+                $bar.SignalAndWait()
+                $resp = $c.SendAsync($req).GetAwaiter().GetResult()
+                $raw = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                $c.Dispose()
+                return @{ Status = [int]$resp.StatusCode; Raw = $raw; Body = ($raw | ConvertFrom-Json) }
+            }
+            $ps0 = [PowerShell]::Create(); $ps0.RunspacePool = $pool
+            $null = $ps0.AddScript($script).AddArgument($BASE_URL).AddArgument($Path).AddArgument($TOKEN_A).AddArgument($Body0).AddArgument($IdemKey).AddArgument($barrier)
+            $ps1 = [PowerShell]::Create(); $ps1.RunspacePool = $pool
+            $null = $ps1.AddScript($script).AddArgument($BASE_URL).AddArgument($Path).AddArgument($TOKEN_A).AddArgument($Body1).AddArgument($IdemKey).AddArgument($barrier)
+            $h0 = $ps0.BeginInvoke()
+            $h1 = $ps1.BeginInvoke()
+            $res0 = $ps0.EndInvoke($h0)[0]
+            $res1 = $ps1.EndInvoke($h1)[0]
+            $ps0.Dispose(); $ps1.Dispose(); $pool.Close(); $pool.Dispose(); $barrier.Dispose()
+            return @($res0, $res1)
+        }
+
+        $sameJson = (@{ input = @{ label = 'concurrent-review'; delayMs = 80 }; businessKey = 'bk-concurrent-review'; waitTimeoutMs = 5000 } | ConvertTo-Json -Compress)
+        $resSame = Invoke-ConcurrentPair '/v1/spiders/catalog/operations/price.slow/invoke' $sameJson $sameJson 'concurrent-review'
+        Assert-True ($resSame[0].Status -eq 200 -and $resSame[1].Status -eq 200) "concurrent same failed"
+        Assert-True ($resSame[0].Body.invocationId -eq $resSame[1].Body.invocationId) "concurrent same invocationId mismatch"
+
+        $conf0 = (@{ input = @{ label = 'conflict-0'; delayMs = 80 }; businessKey = 'bk-concurrent-conflict'; waitTimeoutMs = 5000 } | ConvertTo-Json -Compress)
+        $conf1 = (@{ input = @{ label = 'conflict-1'; delayMs = 80 }; businessKey = 'bk-concurrent-conflict'; waitTimeoutMs = 5000 } | ConvertTo-Json -Compress)
+        $resConf = Invoke-ConcurrentPair '/v1/spiders/catalog/operations/price.slow/invoke' $conf0 $conf1 'concurrent-conflict'
+        $confStatuses = @($resConf[0].Status, $resConf[1].Status) | Sort-Object
+        Assert-True ($confStatuses[0] -eq 200 -and $confStatuses[1] -eq 409) "concurrent conflict expected [200,409], got $($confStatuses -join ',')"
+        $conf409 = ($resConf | Where-Object { $_.Status -eq 409 })[0].Raw
+        Assert-True (-not $conf409.Contains('ux_runtime') -and -not $conf409.Contains('PostgresException')) "conflict detail leaked internals: $conf409"
+
+        $runJson = (@{ spiderId = 'catalog'; sealInput = $true } | ConvertTo-Json -Compress)
+        $resRuns = Invoke-ConcurrentPair '/v1/runs' $runJson $runJson 'concurrent-run-create'
+        Assert-True (($resRuns[0].Status -in 200,201) -and ($resRuns[1].Status -in 200,201)) "concurrent runs failed"
+        Assert-True ($resRuns[0].Body.runId -eq $resRuns[1].Body.runId) "concurrent runs runId mismatch"
+
+        # 3c. Non-retryable operation -> strictly 1 attempt -> Dead
+        $rNr = Invoke-Api -Method POST -Path '/v1/spiders/catalog/operations/order.submit/invoke' -Body @{ input = @{ label = 'q06'; delayMs = 50 }; businessKey = 'bk-nonretry-q06'; waitTimeoutMs = 5000 } -Token $TOKEN_A -Headers @{ 'Idempotency-Key' = 'nonretry-q06' }
+        Assert-True ($rNr.Status -eq 200 -and $rNr.Body.state -eq 'Dead') "non-retryable failed: $($rNr.Raw)"
+        $rNrAtt = Invoke-Api -Method GET -Path "/v1/tasks/$($rNr.Body.rootTaskId)/attempts" -Token $TOKEN_A
+        Assert-True ($rNrAtt.Status -eq 200 -and $rNrAtt.Body.items.Count -eq 1) "non-retryable attempts count != 1"
+
+        # 4. Fast synchronous invoke + replay + 409 conflict
+        $fastPayload = @{ input = @{ sku = 'SKU-1' }; businessKey = 'SKU-1'; waitTimeoutMs = 5000 }
+        $rFast = Invoke-Api -Method POST -Path '/v1/spiders/catalog/operations/price.fast/invoke' -Body $fastPayload -Token $TOKEN_A -Headers @{ 'Idempotency-Key' = 'py-idem-1' }
+        Assert-True ($rFast.Status -eq 200 -and $rFast.Body.state -eq 'Succeeded' -and [double]$rFast.Body.result.price -eq 101.25) "fast invoke failed: $($rFast.Raw)"
+        $rReplay = Invoke-Api -Method POST -Path '/v1/spiders/catalog/operations/price.fast/invoke' -Body $fastPayload -Token $TOKEN_A -Headers @{ 'Idempotency-Key' = 'py-idem-1' }
+        Assert-True ($rReplay.Status -eq 200 -and $rReplay.Body.invocationId -eq $rFast.Body.invocationId) "fast replay mismatch"
+        $rDiff = Invoke-Api -Method POST -Path '/v1/spiders/catalog/operations/price.fast/invoke' -Body @{ input = @{ sku = 'SKU-2' }; businessKey = 'SKU-2'; waitTimeoutMs = 5000 } -Token $TOKEN_A -Headers @{ 'Idempotency-Key' = 'py-idem-1' }
+        Assert-True ($rDiff.Status -eq 409) "expected 409 conflict, got $($rDiff.Status)"
+
+        # 5. Slow invoke -> 202 Accepted -> poll GET /v1/invocations/{id}
+        $rSlow = Invoke-Api -Method POST -Path '/v1/spiders/catalog/operations/price.slow/invoke' -Body @{ input = @{ label = 'SLOW-1'; delayMs = 180 }; businessKey = 'SLOW-1'; waitTimeoutMs = 20 } -Token $TOKEN_A -Headers @{ 'Idempotency-Key' = 'py-slow-1' }
+        Assert-True ($rSlow.Status -eq 202 -and $null -ne $rSlow.Body.invocationId) "slow invoke expected 202, got $($rSlow.Status)"
+        $slowId = $rSlow.Body.invocationId
+        $slowDone = $null
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+        while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $cur = Invoke-Api -Method GET -Path "/v1/invocations/$slowId" -Token $TOKEN_A
+            Assert-True ($cur.Status -eq 200) "poll slow failed"
+            if ($cur.Body.state -eq 'Succeeded') { $slowDone = $cur.Body; break }
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-True ($null -ne $slowDone -and $slowDone.result.completed -eq $true) "slow invoke did not complete"
+
+        # 6. TenantSecretVault + Webhook subscription
+        $rSec = Invoke-Api -Method PUT -Path '/v1/secrets/d09-webhook-ref' -Body @{ tenantId = 'tenant-a'; value = 'd09-webhook-secret' } -Token $TOKEN_A
+        Assert-True ($rSec.Status -eq 200 -and $rSec.Body.stored -eq $true) "secret store failed"
+        $rSub = Invoke-Api -Method POST -Path '/v1/subscriptions' -Body @{ subscriptionId = 'sub-d09-webhook'; kind = 'Webhook'; destination = $WEBHOOK_URL; secretRef = 'd09-webhook-ref'; eventTypeFilter = 'catalog.price.updated' } -Token $TOKEN_A
+        Assert-True ($rSub.Status -eq 201) "subscription create failed: $($rSub.Status)"
+
+        # 7. Batch Run -> unsealed progress null % -> pause/resume -> final submit + seal
+        $rRun = Invoke-Api -Method POST -Path '/v1/runs' -Body @{ spiderId = 'catalog'; sealInput = $false } -Token $TOKEN_A
+        Assert-True ($rRun.Status -eq 201) "create run failed"
+        $runId = $rRun.Body.runId
+
+        $rSub1 = Invoke-Api -Method POST -Path "/v1/runs/$runId/tasks" -Body @{
+            seal = $false
+            tasks = @(
+                @{ kind = 'Operation'; targetName = 'sku.fetch'; input = @{ sku = 'SKU-1' }; businessKey = 'SKU-1'; maxAttempts = 1 },
+                @{ kind = 'Operation'; targetName = 'sku.fetch'; input = @{ sku = 'SKU-2' }; businessKey = 'SKU-2'; maxAttempts = 1 }
+            )
+        } -Token $TOKEN_A
+        Assert-True ($rSub1.Status -eq 200 -and $rSub1.Body.acceptedNewCount -eq 2) "sub1 failed"
+
+        $rProg1 = Invoke-Api -Method GET -Path "/v1/runs/$runId/progress" -Token $TOKEN_A
+        Assert-True ($rProg1.Status -eq 200 -and $rProg1.Body.isInputSealed -eq $false -and $null -eq $rProg1.Body.completionPercentage) "prog1 unsealed check failed"
+
+        $rCur = Invoke-Api -Method GET -Path "/v1/runs/$runId" -Token $TOKEN_A
+        $rev = $rCur.Body.commandRevision
+        $rPause = Invoke-Api -Method POST -Path "/v1/runs/$runId/pause" -Body @{ mode = 'Drain'; expectedRevision = $rev } -Token $TOKEN_A
+        Assert-True ($rPause.Status -eq 200) "pause failed"
+        $rchk = $null
+        for ($i = 0; $i -lt 100; $i++) {
+            $tmp = Invoke-Api -Method GET -Path "/v1/runs/$runId" -Token $TOKEN_A
+            $rchk = $tmp.Body
+            if ($rchk.state -eq 'Paused') { $rev = $rchk.commandRevision; break }
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-True ($null -ne $rchk -and $rchk.state -eq 'Paused') "run did not pause"
+        $rResume = Invoke-Api -Method POST -Path "/v1/runs/$runId/resume" -Body @{ expectedRevision = $rev } -Token $TOKEN_A
+        Assert-True ($rResume.Status -eq 200 -and $rResume.Body.state -eq 'Running') "resume failed"
+
+        $rSub2 = Invoke-Api -Method POST -Path "/v1/runs/$runId/tasks" -Body @{
+            seal = $true
+            tasks = @(
+                @{ kind = 'Operation'; targetName = 'sku.fetch'; input = @{ sku = 'SKU-3' }; businessKey = 'SKU-3'; maxAttempts = 1 },
+                @{ kind = 'Operation'; targetName = 'sku.fetch'; input = @{ sku = 'SKU-FAIL' }; businessKey = 'SKU-FAIL'; maxAttempts = 1 }
+            )
+        } -Token $TOKEN_A
+        Assert-True ($rSub2.Status -eq 200 -and $rSub2.Body.isInputSealed -eq $true) "sub2 failed"
+
+        $rstate = $null
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+        while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $rstate = (Invoke-Api -Method GET -Path "/v1/runs/$runId" -Token $TOKEN_A).Body
+            if ($rstate.state -eq 'CompletedWithErrors') { break }
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-True ($rstate.state -eq 'CompletedWithErrors') "expected CompletedWithErrors, got $($rstate.state)"
+
+        $p1 = Invoke-Api -Method GET -Path "/v1/runs/$runId/results?limit=2" -Token $TOKEN_A
+        Assert-True ($p1.Status -eq 200 -and $p1.Body.items.Count -eq 2 -and $p1.Body.hasMore -eq $true) "page1 failed"
+        $p2 = Invoke-Api -Method GET -Path "/v1/runs/$runId/results?limit=2&cursor=$($p1.Body.nextCursor)" -Token $TOKEN_A
+        Assert-True ($p2.Status -eq 200 -and $p2.Body.items.Count -eq 1 -and $p2.Body.hasMore -eq $false) "page2 failed"
+        $bk = Invoke-Api -Method GET -Path "/v1/runs/$runId/results?businessKey=SKU-1" -Token $TOKEN_A
+        Assert-True ($bk.Status -eq 200 -and $bk.Body.items.Count -eq 1 -and $bk.Body.items[0].businessKey -eq 'SKU-1') "bk filter failed"
+
+        $dead = Invoke-Api -Method GET -Path "/v1/runs/$runId/tasks?state=Dead" -Token $TOKEN_A
+        Assert-True ($dead.Status -eq 200 -and $dead.Body.items.Count -eq 1) "dead tasks failed"
+        $failedTaskId = $dead.Body.items[0].taskId
+
+        $attBefore = Invoke-Api -Method GET -Path "/v1/tasks/$failedTaskId/attempts" -Token $TOKEN_A
+        Assert-True ($attBefore.Status -eq 200 -and $attBefore.Body.items.Count -eq 1 -and ($attBefore.Body.items[0].outcome -in 'RetryableFailure','PermanentFailure')) "att before failed"
+
+        $replayed = Invoke-Api -Method POST -Path "/v1/tasks/$failedTaskId/replay" -Body @{ reason = 'transient upstream fixed' } -Token $TOKEN_A
+        Assert-True ($replayed.Status -eq 200 -and $replayed.Body.currentState -eq 'Ready' -and $replayed.Body.runReopened -eq $true) "replay failed"
+
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+        while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $rstate = (Invoke-Api -Method GET -Path "/v1/runs/$runId" -Token $TOKEN_A).Body
+            if ($rstate.state -eq 'Succeeded') { break }
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-True ($rstate.state -eq 'Succeeded') "replayed run did not succeed"
+
+        $attAfter = Invoke-Api -Method GET -Path "/v1/tasks/$failedTaskId/attempts" -Token $TOKEN_A
+        Assert-True ($attAfter.Status -eq 200 -and $attAfter.Body.items.Count -eq 2) "att after count != 2"
+        Assert-True (($attAfter.Body.items[0].outcome -in 'RetryableFailure','PermanentFailure') -and $attAfter.Body.items[1].outcome -eq 'Succeeded') "att after outcomes mismatch"
+
+        # 8. SSE Last-Event-ID delta resume check
+        function Fetch-Sse($LastId = $null) {
+            $hdrs = @{ 'Accept' = 'text/event-stream' }
+            if ($null -ne $LastId) { $hdrs['Last-Event-ID'] = [string]$LastId }
+            $res = Invoke-Api -Method GET -Path "/v1/runs/$runId/events?once=true" -Token $TOKEN_A -Headers $hdrs
+            Assert-True ($res.Status -eq 200) "SSE status $($res.Status)"
+            $frames = @()
+            $blocks = ($res.Raw -replace "`r`n","`n").Trim() -split "`n`n"
+            foreach ($b in $blocks) {
+                if (-not $b.Trim()) { continue }
+                $evId = $null; $evName = $null; $evData = $null
+                foreach ($line in ($b -split "`n")) {
+                    if ($line.StartsWith('id:')) { $evId = [long]$line.Substring(3).Trim() }
+                    elseif ($line.StartsWith('event:')) { $evName = $line.Substring(6).Trim() }
+                    elseif ($line.StartsWith('data:')) { $evData = $line.Substring(5).Trim() }
+                }
+                if ($evName) { $frames += ,@($evId, $evName, $evData) }
+            }
+            return ,$frames
+        }
+
+        $allFrames = Fetch-Sse
+        $deltaFrames = @($allFrames | Where-Object { $_[1] -ne 'snapshot' })
+        Assert-True ($deltaFrames.Count -ge 3) "expected >= 3 SSE delta frames, got $($deltaFrames.Count)"
+        $resumeCursor = $deltaFrames[1][0]
+        $resumedFrames = Fetch-Sse -LastId $resumeCursor
+        $resumedDeltas = @($resumedFrames | Where-Object { $_[1] -ne 'snapshot' })
+        Assert-True ($resumedDeltas.Count -eq ($deltaFrames.Count - 2)) "resumed delta count mismatch: $($resumedDeltas.Count) vs $($deltaFrames.Count - 2)"
+        foreach ($f in $resumedDeltas) { Assert-True ($f[0] -gt $resumeCursor) "resumed frame id <= cursor" }
+
+        # 9. Webhook delivery audit verification
+        $deliveries = @()
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(10)
+        while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $delResp = Invoke-Api -Method GET -Path '/v1/subscriptions/sub-d09-webhook/deliveries' -Token $TOKEN_A
+            if ($delResp.Status -eq 200 -and $delResp.Body.items.Count -ge 1) {
+                $deliveries = @($delResp.Body.items)
+                break
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-True ($deliveries.Count -ge 1 -and $deliveries[0].status -eq 'Succeeded') "webhook delivery check failed"
+
+        # 10. Multi-tenant isolation: Tenant B MUST be rejected (403)
+        Assert-True ((Invoke-Api -Method GET -Path "/v1/runs/$runId" -Token $TOKEN_B).Status -eq 403) "tenant B run not 403"
+        Assert-True ((Invoke-Api -Method GET -Path "/v1/runs/$runId/results" -Token $TOKEN_B).Status -eq 403) "tenant B results not 403"
+        Assert-True ((Invoke-Api -Method GET -Path "/v1/invocations/$slowId" -Token $TOKEN_B).Status -eq 403) "tenant B invocation not 403"
+        Assert-True ((Invoke-Api -Method GET -Path "/v1/runs/$runId/events?once=true" -Token $TOKEN_B).Status -eq 403) "tenant B sse not 403"
+
+        # 11. Prometheus /metrics auth hardening + low-cardinality verification
+        Assert-True ((Invoke-Api -Method GET -Path '/metrics').Status -eq 401) "unauthenticated /metrics expected 401"
+        Assert-True ((Invoke-Api -Method GET -Path '/metrics' -Token $TOKEN_B).Status -eq 403) "non-admin /metrics expected 403"
+        $m = Invoke-Api -Method GET -Path '/metrics' -Token $TOKEN_A
+        Assert-True ($m.Status -eq 200 -and $m.Raw.Contains('maguire_executions_completed_total')) "metrics missing counter: $($m.Status)"
+        Assert-True (-not $m.Raw.Contains('task_id=') -and -not $m.Raw.Contains('run_id=') -and -not $m.Raw.Contains('tenant_id=')) "metrics leaked high-cardinality label"
+
+        $http.Dispose()
+
+        $summary = [ordered]@{
+            ok = $true
+            runId = $runId
+            replayAttemptsCount = $attAfter.Body.items.Count
+            sseDeltaCount = $deltaFrames.Count
+            sseResumeVerified = $true
+            tenantIsolationVerified = $true
+            metricsLowCardinalityVerified = $true
+            concurrentIdempotencyVerified = $true
+            nonRetryableVerified = $true
+            internalOperationBlocked = $true
+        }
+        Write-Output ($summary | ConvertTo-Json -Compress)
         """;
 
     [Fact]
@@ -2270,10 +2646,15 @@ public sealed class D09ExternalApiIntegrationTests
         psi.ArgumentList.Add("--worker-id");
         psi.ArgumentList.Add(workerId);
         psi.ArgumentList.Add("--print-ready-json");
-        if (!string.IsNullOrWhiteSpace(secretMasterKeyBase64))
+        string? effectiveMasterKey = !string.IsNullOrWhiteSpace(secretMasterKeyBase64)
+            ? secretMasterKeyBase64
+            : string.Equals(storage, "postgres", StringComparison.OrdinalIgnoreCase)
+                ? Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("d09-test-persistent-master-key")))
+                : null;
+        if (!string.IsNullOrWhiteSpace(effectiveMasterKey))
         {
             psi.ArgumentList.Add("--secret-master-key");
-            psi.ArgumentList.Add(secretMasterKeyBase64);
+            psi.ArgumentList.Add(effectiveMasterKey);
         }
         if (!string.IsNullOrWhiteSpace(allowLoopbackAuthority))
         {

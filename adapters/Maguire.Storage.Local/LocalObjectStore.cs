@@ -286,6 +286,39 @@ public sealed class LocalObjectStore : IObjectStore
     }
 
     /// <inheritdoc />
+    public async ValueTask<Stream> OpenReadAsync(
+        string bucket,
+        string key,
+        CancellationToken ct = default)
+    {
+        (string normalizedBucket, string normalizedKey, string finalPath) = ResolveSafeObjectPath(bucket, key);
+        EnsureExistingPathChainSafe(finalPath);
+
+        SemaphoreSlim keyLock = GetKeyLock(normalizedBucket, normalizedKey);
+        await keyLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!TryResolveLiveObjectLocked(finalPath, out string? blobPath, out _) || blobPath is null)
+            {
+                throw new FileNotFoundException($"Object '{bucket}/{key}' does not exist.", finalPath);
+            }
+
+            EnsureExistingPathChainSafe(blobPath);
+            return new FileStream(
+                blobPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read | FileShare.Delete,
+                _options.StreamBufferSizeBytes,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        finally
+        {
+            keyLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
     public async ValueTask<int> GetRangeAsync(
         string bucket,
         string key,
@@ -1466,7 +1499,7 @@ public sealed class LocalObjectStore : IObjectStore
         string trimmed = uploadId.Trim();
         ValidateSingleSegmentStrict(trimmed, nameof(uploadId));
 
-        if (Path.Exists(_stagingPath) && IsReparsePoint(_stagingPath))
+        if (IsReparsePoint(_stagingPath))
         {
             throw new UnauthorizedAccessException("LocalObjectStore staging root is a forbidden reparse point.");
         }
@@ -1477,7 +1510,7 @@ public sealed class LocalObjectStore : IObjectStore
             throw new UnauthorizedAccessException($"Multipart upload '{uploadId}' escapes staging jail '{_stagingPath}'.");
         }
 
-        if (Path.Exists(canonical) && IsReparsePoint(canonical))
+        if (IsReparsePoint(canonical))
         {
             throw new UnauthorizedAccessException($"Multipart upload directory for '{uploadId}' is a forbidden reparse point.");
         }

@@ -58,10 +58,10 @@ echo "=== [Framework 4/9] Framework Release build (0 warnings / 0 errors) ==="
 dotnet build Maguire.Framework.slnx -c Release --no-restore -warnaserror
 
 echo "=== [Framework 5/9] Framework full Release test suite (Unit + Contract + Fault + Integration) ==="
-dotnet test --project tests/Maguire.Tests.Contract/Maguire.Tests.Contract.csproj -c Release --no-build --minimum-expected-tests 8
-dotnet test --project tests/Maguire.Tests.Unit/Maguire.Tests.Unit.csproj -c Release --no-build --minimum-expected-tests 151
-dotnet test --project tests/Maguire.Tests.Fault/Maguire.Tests.Fault.csproj -c Release --no-build --minimum-expected-tests 62 -- -maxThreads 4
-dotnet test --project tests/Maguire.Tests.Integration/Maguire.Tests.Integration.csproj -c Release --no-build --minimum-expected-tests 165 -- -maxThreads 4
+dotnet test --project tests/Maguire.Tests.Contract/Maguire.Tests.Contract.csproj -c Release --no-build --minimum-expected-tests 16
+dotnet test --project tests/Maguire.Tests.Unit/Maguire.Tests.Unit.csproj -c Release --no-build --minimum-expected-tests 224
+dotnet test --project tests/Maguire.Tests.Fault/Maguire.Tests.Fault.csproj -c Release --no-build --minimum-expected-tests 62 -- --max-threads 4
+dotnet test --project tests/Maguire.Tests.Integration/Maguire.Tests.Integration.csproj -c Release --no-build --minimum-expected-tests 192 -- --max-threads 4
 
 echo "=== [Framework 6/9] Maguire.Samples & Maguire.Host smoke check ==="
 dotnet run --project samples/Maguire.Samples/Maguire.Samples.csproj -c Release --no-build
@@ -79,7 +79,7 @@ mkdir -p "$TMP_COLD_DIR/out-repo" "$TMP_COLD_DIR/out-nogit"
 
 echo "=== [Framework 8/9] Cross-directory (no-.git) byte-identical deterministic .nupkg verification ==="
 mkdir -p "$TMP_COLD_DIR/repo-nogit/src" "$TMP_COLD_DIR/repo-nogit/scripts"
-for root_file in Directory.Build.props Directory.Build.targets Directory.Packages.props NuGet.config global.json; do
+for root_file in .editorconfig Directory.Build.props Directory.Build.targets Directory.Packages.props NuGet.config global.json; do
   cp "$REPO_ROOT/$root_file" "$TMP_COLD_DIR/repo-nogit/"
 done
 cp "$REPO_ROOT/scripts/pack-sdk.sh" "$TMP_COLD_DIR/repo-nogit/scripts/"

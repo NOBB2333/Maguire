@@ -2,7 +2,6 @@ services:
   maguire-local:
     image: ghcr.io/maguire-framework/maguire-host:1.0.0
     command:
-      - serve
       - --role
       - all
       - --storage

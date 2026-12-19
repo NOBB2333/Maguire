@@ -111,14 +111,16 @@ public sealed class HostConfigAndOptionalAdaptersTests
             string dbPath = Path.Combine(tempRoot, "host.db");
             string packagesRoot = Path.Combine(tempRoot, "packages");
             Directory.CreateDirectory(packagesRoot);
+            string connJson = System.Text.Json.JsonSerializer.Serialize($"Data Source={dbPath};Mode=ReadWriteCreate;Cache=Shared");
+            string packagesRootJson = System.Text.Json.JsonSerializer.Serialize(packagesRoot);
 
             string json = $$"""
                 {
                   "Maguire": {
                     "Role": "All",
                     "Storage": "Sqlite",
-                    "ConnectionString": "Data Source={{dbPath}};Mode=ReadWriteCreate;Cache=Shared",
-                    "PackagesRoot": "{{packagesRoot}}",
+                    "ConnectionString": {{connJson}},
+                    "PackagesRoot": {{packagesRootJson}},
                     "HttpHost": "127.0.0.1",
                     "HttpPort": 0,
                     "ObjectStorage": {
@@ -222,6 +224,24 @@ public sealed class HostConfigAndOptionalAdaptersTests
 
             Assert.IsType<GrpcClusterClient>(provider.GetRequiredService<IClusterCoordinator>());
             Assert.IsType<GrpcRemoteFrontierDataPlane>(provider.GetRequiredService<IFrontierStore>());
+
+            // U4-08 / U4-10: Postgres defaults RequirePersistentMasterKey=true (overridable via --allow-ephemeral-secret-key),
+            // Security:AllowedArtifactRoots parses JSON arrays, and MAGUIRE_S3_PROVIDER_KIND binds cleanly.
+            string samplePath = Path.Combine(Maguire.Tests.Integration.Plugins.DynamicPluginBuildHelper.FindRepoRoot(), "deploy", "config", "appsettings.sample.json");
+            Dictionary<string, string?> pgEnv = new(StringComparer.Ordinal)
+            {
+                ["MAGUIRE_PG_CONNECTION"] = "Host=127.0.0.1;Port=5432;Database=maguire;Username=maguire",
+                ["MAGUIRE_S3_PROVIDER_KIND"] = "SeaweedFs",
+            };
+            HostLaunchConfig pgCfg = HostConfigurationLoader.LoadLaunchConfig(["--config", samplePath], pgEnv);
+            Assert.True(pgCfg.RequirePersistentMasterKey);
+            Assert.Contains("/var/lib/maguire/packages", pgCfg.AllowedArtifactRoots!);
+            Assert.Equal(S3StorageProviderKind.SeaweedFs, pgCfg.ObjectStorage!.S3ProviderKind);
+
+            HostLaunchConfig optOutCfg = HostConfigurationLoader.LoadLaunchConfig(
+                ["--storage", "postgres", "--connection", "Host=127.0.0.1;Database=maguire", "--allow-ephemeral-secret-key"],
+                new Dictionary<string, string?>());
+            Assert.False(optOutCfg.RequirePersistentMasterKey);
         }
         finally
         {

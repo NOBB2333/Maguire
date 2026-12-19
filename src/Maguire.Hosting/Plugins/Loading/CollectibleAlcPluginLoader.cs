@@ -92,8 +92,6 @@ public sealed class PluginExecutionLease : IDisposable
 
 internal sealed class LoadedPluginSlot
 {
-    internal static readonly Action<Type[]?>? StjClearCache = CreateStjClearCacheDelegate();
-
     private CollectibleSpiderLoadContext? _context;
     private ISpiderPackageRegistration? _registration;
     private int _activeLeases;
@@ -181,60 +179,25 @@ internal sealed class LoadedPluginSlot
         CollectibleSpiderLoadContext? ctx = Interlocked.Exchange(ref _context, null);
         if (ctx is not null)
         {
-            Type[]? pluginTypes = EvictTypeDescriptorAndCollectTypes(ctx);
+            EvictCachesForContext(ctx);
             ctx.Unload();
             ctx = null;
-            if (pluginTypes is { Length: > 0 })
-            {
-                StjClearCache?.Invoke(pluginTypes);
-            }
         }
 
         return WeakReference;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    internal static Type[] EvictTypeDescriptorAndCollectTypes(CollectibleSpiderLoadContext ctx)
+    internal static void EvictCachesForContext(CollectibleSpiderLoadContext ctx)
     {
-        List<Type> types = [];
         foreach (Assembly asm in ctx.Assemblies)
         {
             System.ComponentModel.TypeDescriptor.Refresh(asm);
-            try
-            {
-                types.AddRange(asm.GetTypes());
-            }
-            catch (ReflectionTypeLoadException ex)
-            {
-                foreach (Type? t in ex.Types)
-                {
-                    if (t is not null)
-                    {
-                        types.Add(t);
-                    }
-                }
-            }
         }
 
-        return types.ToArray();
-    }
-
-    private static Action<Type[]?>? CreateStjClearCacheDelegate()
-    {
-        try
-        {
-            Type? handlerType = typeof(System.Text.Json.JsonSerializer).Assembly
-                .GetType("System.Text.Json.JsonSerializerOptionsUpdateHandler");
-            MethodInfo? clearMethod = handlerType?.GetMethod(
-                "ClearCache",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
-                [typeof(Type[])]);
-            return clearMethod?.CreateDelegate<Action<Type[]?>>();
-        }
-        catch
-        {
-            return null;
-        }
+        // Surgical per-ALC System.Text.Json cache eviction: removes ONLY this unloading ALC's entries
+        // without calling global JsonSerializerOptionsUpdateHandler.ClearCache on sibling ALCs.
+        SpiderJsonDefaults.ReleaseCollectibleContext(ctx);
     }
 }
 
@@ -511,7 +474,7 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
         CollectibleSpiderLoadContext alc = new(artifact.VersionId, entryFull);
         try
         {
-            Assembly entryAssembly = alc.LoadFromAssemblyPath(entryFull);
+            Assembly entryAssembly = alc.LoadEntryAssembly(entryFull);
             ISpiderPackageRegistration registration = ExtractAndVerifyRegistration(entryAssembly, expectedManifest);
 
             SpiderId[] spiderIds = registration.Spiders.Select(static s => new SpiderId(s.Id)).ToArray();
@@ -563,12 +526,10 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
             : new SpiderVersionId("inspect", "0.0.0", "inspect");
 
         CollectibleSpiderLoadContext alc = new(tempId, entryFull);
-        Type[]? pluginTypes = null;
         try
         {
-            Assembly entryAssembly = alc.LoadFromAssemblyPath(entryFull);
+            Assembly entryAssembly = alc.LoadEntryAssembly(entryFull);
             ISpiderPackageRegistration registration = ExtractAndVerifyRegistration(entryAssembly, expectedManifest);
-            pluginTypes = LoadedPluginSlot.EvictTypeDescriptorAndCollectTypes(alc);
 
             List<SpiderOperationManifestEntry> entries = [];
             foreach (SpiderDefinition spider in registration.Spiders.OrderBy(static s => s.Id, StringComparer.Ordinal))
@@ -587,11 +548,8 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
         }
         finally
         {
+            LoadedPluginSlot.EvictCachesForContext(alc);
             alc.Unload();
-            if (pluginTypes is { Length: > 0 })
-            {
-                LoadedPluginSlot.StjClearCache?.Invoke(pluginTypes);
-            }
         }
     }
 

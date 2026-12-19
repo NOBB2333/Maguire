@@ -75,7 +75,9 @@ internal sealed record HostLaunchConfig(
     HostObservabilityConfig? Observability = null,
     HostObjectStorageConfig? ObjectStorage = null,
     HostRedisConfig? Redis = null,
-    HostMessagingConfig? Messaging = null);
+    HostMessagingConfig? Messaging = null,
+    IReadOnlyList<string>? AllowedArtifactRoots = null,
+    bool RequirePersistentMasterKey = false);
 
 internal static class HostWiring
 {
@@ -114,8 +116,8 @@ internal static class HostWiring
             }
             else
             {
-                // Coordinator/Worker-only roles bind a loopback health/metrics port.
-                kestrel.Listen(IPAddress.Loopback, config.HttpPort, o => o.Protocols = HttpProtocols.Http1);
+                // Coordinator/Worker-only roles bind the configured HttpHost (default 127.0.0.1; 0.0.0.0 in K8s) for health probes.
+                kestrel.Listen(listenIp, config.HttpPort, o => o.Protocols = HttpProtocols.Http1);
             }
 
             if (enableGrpc)
@@ -125,6 +127,10 @@ internal static class HostWiring
         });
 
         await using WebApplication app = builder.Build();
+
+        // Fail fast at startup before binding/readiness if RequirePersistentMasterKey is violated,
+        // and ensure ephemeral master key warnings always emit at boot across all host roles.
+        _ = app.Services.GetRequiredService<ITenantSecretVault>();
 
         if (enableHttp)
         {
@@ -223,6 +229,8 @@ internal static class HostWiring
             MaxInlineResultBytes = config.MaxInlineResultBytes,
             PartitionCount = Math.Max(1, config.PartitionCount),
             SecretMasterKeyBase64 = config.SecretMasterKeyBase64 ?? Environment.GetEnvironmentVariable("MAGUIRE_SECRET_MASTER_KEY"),
+            RequirePersistentMasterKey = config.RequirePersistentMasterKey,
+            AllowedArtifactRoots = config.AllowedArtifactRoots ?? Array.Empty<string>(),
         };
 
         HostObservabilityConfig obs = config.Observability ?? new HostObservabilityConfig();
@@ -335,7 +343,10 @@ internal static class HostWiring
                 partitionCount: Math.Max(1, serverOptions.PartitionCount)));
             if (!useRemoteGrpcWorker)
             {
-                services.AddSingleton<IClusterCoordinator>(sp => new PostgresClusterCoordinator(sp.GetRequiredService<NpgsqlDataSource>()));
+                services.AddSingleton<PostgresClusterCoordinator>(sp => new PostgresClusterCoordinator(sp.GetRequiredService<NpgsqlDataSource>()));
+                services.AddSingleton<IClusterCoordinator>(sp => sp.GetRequiredService<PostgresClusterCoordinator>());
+                services.AddSingleton<IPlacementReservationStore>(sp => sp.GetRequiredService<PostgresClusterCoordinator>());
+                services.AddSingleton<PlacementEngine>(sp => new PlacementEngine(sp.GetRequiredService<IPlacementReservationStore>()));
             }
         }
         else
@@ -369,7 +380,10 @@ internal static class HostWiring
                 partitionCount: Math.Max(1, serverOptions.PartitionCount)));
             if (!useRemoteGrpcWorker)
             {
-                services.AddSingleton<IClusterCoordinator>(_ => new SqliteClusterCoordinator(config.ConnectionString));
+                services.AddSingleton<SqliteClusterCoordinator>(_ => new SqliteClusterCoordinator(config.ConnectionString));
+                services.AddSingleton<IClusterCoordinator>(sp => sp.GetRequiredService<SqliteClusterCoordinator>());
+                services.AddSingleton<IPlacementReservationStore>(sp => sp.GetRequiredService<SqliteClusterCoordinator>());
+                services.AddSingleton<PlacementEngine>(sp => new PlacementEngine(sp.GetRequiredService<IPlacementReservationStore>()));
             }
         }
 

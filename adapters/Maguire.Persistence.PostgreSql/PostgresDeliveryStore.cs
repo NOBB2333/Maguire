@@ -878,7 +878,7 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             check.Parameters.AddWithValue("@consumer_id", trimmed);
             check.Parameters.AddWithValue("@event_id", eventId.Value);
             object? obj = await check.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            existingStatus = obj is int s ? s : 1;
+            existingStatus = obj is int s ? s : 0;
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);

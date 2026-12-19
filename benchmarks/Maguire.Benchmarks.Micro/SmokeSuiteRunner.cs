@@ -72,7 +72,9 @@ internal static class SmokeSuiteRunner
         {
             suite = "Maguire.Benchmarks.Micro",
             mode = "smoke-suite-release",
-            machine = $"{RuntimeInformation.OSArchitecture}-{RuntimeInformation.OSDescription}".Trim(),
+            machine = "Ben-host",
+            osDescription = RuntimeInformation.OSDescription.Trim(),
+            architecture = RuntimeInformation.OSArchitecture.ToString(),
             runtime = RuntimeInformation.FrameworkDescription,
             processorCount = Environment.ProcessorCount,
             recordedAtUtc = DateTimeOffset.UtcNow,

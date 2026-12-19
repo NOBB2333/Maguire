@@ -299,3 +299,59 @@ public interface IPartitionFencedFrontierStore
         IReadOnlyList<ShardTransferRecord>? outgoingTransfers = null,
         CancellationToken ct = default);
 }
+
+/// <summary>
+/// Authoritative shared multi-coordinator worker capacity reservation store preventing double-booking across
+/// concurrent Coordinator processes (<c>TECHNICAL-SPEC.md</c> §12.3.3).
+/// </summary>
+public interface IPlacementReservationStore
+{
+    /// <summary>
+    /// Atomically verifies that reserving <paramref name="requestedSlots"/> on <paramref name="worker"/> does not exceed
+    /// <paramref name="workerAvailableSlots"/> (after sweeping expired unbound reservations) and records an idempotent
+    /// reservation keyed by <paramref name="operationId"/>. Returns <see langword="null"/> when capacity is exhausted.
+    /// </summary>
+    ValueTask<PlacementReservation?> TryReserveCapacityAsync(
+        WorkerIdentity worker,
+        int workerAvailableSlots,
+        int requestedSlots,
+        TimeSpan reservationTtl,
+        string operationId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Idempotently binds an unexpired <paramref name="reservationId"/> for <paramref name="operationId"/>.
+    /// Returns <see langword="null"/> when the reservation no longer exists or has expired.
+    /// </summary>
+    ValueTask<PlacementReservation?> BindReservationAsync(
+        string reservationId,
+        string operationId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Releases a reservation when placement is cancelled or execution completes.
+    /// </summary>
+    ValueTask<bool> ReleaseReservationAsync(
+        string reservationId,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Removes expired unbound reservations and returns the count swept.
+    /// </summary>
+    ValueTask<int> SweepExpiredReservationsAsync(
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Returns active (unexpired or bound) reserved slot counts grouped by <see cref="WorkerIdentity"/>.
+    /// </summary>
+    ValueTask<IReadOnlyDictionary<WorkerIdentity, int>> GetActiveReservedSlotsAsync(
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Looks up an active (unexpired or bound) reservation previously recorded for <paramref name="operationId"/>,
+    /// enabling idempotent coordinator replay even when the worker's remaining slots are currently zero.
+    /// </summary>
+    ValueTask<PlacementReservation?> GetReservationByOperationIdAsync(
+        string operationId,
+        CancellationToken ct = default);
+}

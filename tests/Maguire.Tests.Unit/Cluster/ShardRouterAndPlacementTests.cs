@@ -118,15 +118,17 @@ public sealed class ShardRouterAndPlacementTests
         WorkerCapabilityProfile tightWorker = fourWorkers[0] with { AvailableSlots = 2 };
         PlacementRequirement tightReq = new(spiderVer, new HashSet<string>(["http"]), 1, 1024, 1024, "tight-key");
 
-        PlacementReservation?[] reservations = Enumerable.Range(0, 4)
+        (int Index, PlacementReservation? Reservation)[] reservations = Enumerable.Range(0, 4)
             .AsParallel()
-            .Select(i => engine.TryReserve([tightWorker], tightReq, TimeSpan.FromSeconds(5), $"op-{i}"))
+            .Select(i => (i, engine.TryReserve([tightWorker], tightReq, TimeSpan.FromSeconds(5), $"op-{i}")))
             .ToArray();
 
-        Assert.Equal(2, reservations.Count(static r => r is not null));
-        PlacementReservation first = reservations.First(static r => r is not null)!;
-        PlacementReservation? bound1 = engine.BindReservation(first.ReservationId, "bind-1");
-        PlacementReservation? bound2 = engine.BindReservation(first.ReservationId, "bind-1");
+        Assert.Equal(2, reservations.Count(static r => r.Reservation is not null));
+        (int firstIdx, PlacementReservation? firstOrNull) = reservations.First(static r => r.Reservation is not null);
+        PlacementReservation first = firstOrNull!;
+        Assert.Null(engine.BindReservation(first.ReservationId, "wrong-op"));
+        PlacementReservation? bound1 = engine.BindReservation(first.ReservationId, $"op-{firstIdx}");
+        PlacementReservation? bound2 = engine.BindReservation(first.ReservationId, $"op-{firstIdx}");
         Assert.NotNull(bound1);
         Assert.True(bound1.IsBound);
         Assert.Equal(bound1, bound2);

@@ -1,111 +1,241 @@
+name: maguire-cluster
+
 services:
   postgres:
-    image: postgres:16.6-alpine
+    image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-maguire}"
       POSTGRES_USER: "${POSTGRES_USER:-maguire}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
     volumes:
       - maguire_cluster_pg:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maguire} -d ${POSTGRES_DB:-maguire}"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
 
   redis:
-    image: redis:7.4.1-alpine
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+    volumes:
+      - maguire_cluster_redis:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
       retries: 5
+
+  rabbitmq:
+    image: rabbitmq:4.0-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_USER:-maguire}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}"
+    volumes:
+      - maguire_cluster_rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  kafka:
+    image: apache/kafka:3.9.0
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      CLUSTER_ID: "${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}"
+    volumes:
+      - maguire_cluster_kafka:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      start_period: 30s
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.85
+    restart: unless-stopped
+    command:
+      - "server"
+      - "-dir=/data"
+      - "-s3"
+      - "-s3.port=8333"
+      - "-volume.max=100"
+    volumes:
+      - maguire_cluster_seaweedfs:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   maguire-api:
     image: ghcr.io/maguire-framework/maguire-host:1.0.0
-    depends_on:
-      postgres:
-        condition: service_healthy
-    command:
-      - serve
-      - --role
-      - api
-      - --storage
-      - postgres
-      - --connection
-      - "${MAGUIRE_PG_CONNECTION:?Set MAGUIRE_PG_CONNECTION}"
-      - --packages-root
-      - /var/lib/maguire/packages
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8080"
-      - --grpc-port
-      - "8081"
-    ports:
-      - "8080:8080"
-      - "8081:8081"
-    environment:
-      MAGUIRE_API_KEYS: "${MAGUIRE_API_KEYS:?Set MAGUIRE_API_KEYS}"
-      MAGUIRE_REDIS_CONNECTION: "${MAGUIRE_REDIS_CONNECTION:-redis:6379}"
-    volumes:
-      - maguire_cluster_packages:/var/lib/maguire/packages
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health/ready || exit 1"]
-      interval: 10s
-      timeout: 3s
-      retries: 6
+    build: &maguire-host-build
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+      target: runtime
     restart: unless-stopped
-
-  maguire-coordinator:
-    image: ghcr.io/maguire-framework/maguire-host:1.0.0
-    depends_on:
-      postgres:
-        condition: service_healthy
-    command:
-      - serve
-      - --role
-      - coordinator
-      - --storage
-      - postgres
-      - --connection
-      - "${MAGUIRE_PG_CONNECTION:?Set MAGUIRE_PG_CONNECTION}"
-      - --packages-root
-      - /var/lib/maguire/packages
-    environment:
-      MAGUIRE_REDIS_CONNECTION: "${MAGUIRE_REDIS_CONNECTION:-redis:6379}"
-    volumes:
-      - maguire_cluster_packages:/var/lib/maguire/packages
-    restart: unless-stopped
-
-  maguire-worker:
-    image: ghcr.io/maguire-framework/maguire-host:1.0.0
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
     command:
-      - serve
+      - --role
+      - api
+      - --storage
+      - postgres
+      - --packages-root
+      - /var/lib/maguire/packages
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5080"
+      - --grpc-port
+      - "5081"
+      - --partitions
+      - "4"
+    ports:
+      - "127.0.0.1:5080:5080"
+      - "127.0.0.1:5081:5081"
+    environment: &cluster-common-env
+      MAGUIRE_CONNECTION_STRING: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-maguire};Username=${POSTGRES_USER:-maguire};Password=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
+      MAGUIRE_API_KEYS: "${MAGUIRE_API_KEYS:?MAGUIRE_API_KEYS is required}"
+      MAGUIRE_SECRET_MASTER_KEY: "${MAGUIRE_SECRET_MASTER_KEY:?MAGUIRE_SECRET_MASTER_KEY is required}"
+      MAGUIRE_REQUIRE_PERSISTENT_MASTER_KEY: "true"
+      MAGUIRE_ALLOWED_ARTIFACT_ROOTS: "/var/lib/maguire/packages"
+      MAGUIRE_REDIS_CONNECTION: "redis:6379,password=${REDIS_PASSWORD:?REDIS_PASSWORD is required},abortConnect=false"
+      MAGUIRE_RABBITMQ_HOST: "rabbitmq"
+      MAGUIRE_RABBITMQ_USER: "${RABBITMQ_USER:-maguire}"
+      MAGUIRE_RABBITMQ_PASSWORD: "${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}"
+      MAGUIRE_KAFKA_BROKERS: "kafka:9092"
+      MAGUIRE_OBJECT_STORE: "S3"
+      MAGUIRE_S3_PROVIDER_KIND: "SeaweedFs"
+      MAGUIRE_S3_ENDPOINT: "http://seaweedfs:8333"
+      MAGUIRE_S3_ACCESS_KEY: "${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}"
+      MAGUIRE_S3_SECRET_KEY: "${S3_SECRET_KEY:?S3_SECRET_KEY is required}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+    volumes:
+      - maguire_cluster_packages:/var/lib/maguire/packages
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5080/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  maguire-coordinator:
+    image: ghcr.io/maguire-framework/maguire-host:1.0.0
+    build: *maguire-host-build
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    command:
+      - --role
+      - coordinator
+      - --storage
+      - postgres
+      - --packages-root
+      - /var/lib/maguire/packages
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5080"
+      - --grpc-port
+      - "5081"
+      - --partitions
+      - "4"
+    environment: *cluster-common-env
+    volumes:
+      - maguire_cluster_packages:/var/lib/maguire/packages
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5080/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  maguire-worker:
+    image: ghcr.io/maguire-framework/maguire-host:1.0.0
+    build: *maguire-host-build
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      maguire-coordinator:
+        condition: service_healthy
+    command:
       - --role
       - worker
       - --storage
       - postgres
-      - --connection
-      - "${MAGUIRE_PG_CONNECTION:?Set MAGUIRE_PG_CONNECTION}"
       - --packages-root
       - /var/lib/maguire/packages
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5080"
+      - --partitions
+      - "4"
       - --concurrency
       - "32"
     deploy:
       replicas: 2
-    environment:
-      MAGUIRE_REDIS_CONNECTION: "${MAGUIRE_REDIS_CONNECTION:-redis:6379}"
+    environment: *cluster-common-env
     volumes:
       - maguire_cluster_packages:/var/lib/maguire/packages
-    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5080/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+networks:
+  default:
+    name: maguire-cluster-net
+    driver: bridge
 
 volumes:
   maguire_cluster_pg:
+  maguire_cluster_redis:
+  maguire_cluster_rabbitmq:
+  maguire_cluster_kafka:
+  maguire_cluster_seaweedfs:
   maguire_cluster_packages:

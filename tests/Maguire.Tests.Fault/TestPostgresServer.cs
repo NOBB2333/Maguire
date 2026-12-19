@@ -1,7 +1,5 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Net;
-using System.Net.Sockets;
 using DotNet.Testcontainers.Builders;
 using Npgsql;
 using Testcontainers.PostgreSql;
@@ -202,10 +200,9 @@ public static class TestPostgresServer
 
     private static async Task<(string ContainerId, string ConnectionString)> StartContainerViaDockerCliAsync(CancellationToken ct)
     {
-        int hostPort = AllocateFreeHostLoopbackPort();
         string runOut = await RunDockerCliAsync([
             "run", "-d", "--rm",
-            "-p", string.Create(CultureInfo.InvariantCulture, $"127.0.0.1:{hostPort}:5432"),
+            "-p", "127.0.0.1:0:5432",
             "-e", $"POSTGRES_DB={ContainerDb}",
             "-e", $"POSTGRES_USER={ContainerUser}",
             "-e", $"POSTGRES_PASSWORD={ContainerPassword}",
@@ -225,6 +222,14 @@ public static class TestPostgresServer
 
         try
         {
+            string portOut = await RunDockerCliAsync(["port", containerId, "5432/tcp"]).ConfigureAwait(false);
+            string firstLine = portOut.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault() ?? string.Empty;
+            int colonIdx = firstLine.LastIndexOf(':');
+            if (colonIdx < 0 || !int.TryParse(firstLine[(colonIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int hostPort) || hostPort <= 0)
+            {
+                throw new InvalidOperationException($"Unable to parse bound port from 'docker port {containerId} 5432/tcp': '{portOut.Trim()}'.");
+            }
+
             string connStr = $"Host=127.0.0.1;Port={hostPort};Database={ContainerDb};Username={ContainerUser};Password={ContainerPassword};Pooling=true";
             string probeConnStr = $"Host=127.0.0.1;Port={hostPort};Database={ContainerDb};Username={ContainerUser};Password={ContainerPassword};Pooling=false;Timeout=5";
 
@@ -274,13 +279,6 @@ public static class TestPostgresServer
 
             throw;
         }
-    }
-
-    private static int AllocateFreeHostLoopbackPort()
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private static ProcessStartInfo CreateDockerProcessStartInfo(string[] args)

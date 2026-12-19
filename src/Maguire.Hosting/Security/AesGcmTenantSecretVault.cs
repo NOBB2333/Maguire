@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Ports;
+using Microsoft.Extensions.Logging;
 
 namespace Maguire.Hosting.Security;
 
@@ -50,14 +51,28 @@ public sealed partial class AesGcmTenantSecretVault : ITenantSecretVault
     private readonly string _keyId;
 
     /// <summary>
+    /// Gets whether this vault is using a process-ephemeral CSPRNG key (secrets will be unreadable after restart).
+    /// </summary>
+    public bool IsEphemeralKey { get; }
+
+    /// <summary>
     /// Initializes a new <see cref="AesGcmTenantSecretVault"/>.
     /// </summary>
     /// <param name="store">Authoritative encrypted envelope store.</param>
     /// <param name="masterKeyBase64">
     /// Optional Base64-encoded 256-bit master key (defaults to <c>MAGUIRE_SECRET_MASTER_KEY</c> or an
-    /// ephemeral per-host CSPRNG key when unconfigured).
+    /// ephemeral per-host CSPRNG key when unconfigured and <paramref name="requirePersistentMasterKey"/> is <see langword="false"/>).
     /// </param>
-    public AesGcmTenantSecretVault(ITenantSecretStore store, string? masterKeyBase64 = null)
+    /// <param name="requirePersistentMasterKey">
+    /// When <see langword="true"/>, fails closed with <see cref="InvalidOperationException"/> if no persistent
+    /// master key is configured via <paramref name="masterKeyBase64"/> or <c>MAGUIRE_SECRET_MASTER_KEY</c>.
+    /// </param>
+    /// <param name="logger">Optional logger receiving an explicit warning when running with an ephemeral key.</param>
+    public AesGcmTenantSecretVault(
+        ITenantSecretStore store,
+        string? masterKeyBase64 = null,
+        bool requirePersistentMasterKey = false,
+        ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         _store = store;
@@ -86,11 +101,21 @@ public sealed partial class AesGcmTenantSecretVault : ITenantSecretVault
 
             _masterKey = decoded;
             _keyId = "configured-aes256-v1";
+            IsEphemeralKey = false;
         }
         else
         {
+            if (requirePersistentMasterKey)
+            {
+                throw new InvalidOperationException(
+                    "A persistent 256-bit Base64 secret master key (--secret-master-key or MAGUIRE_SECRET_MASTER_KEY) is required when RequirePersistentMasterKey is enabled.");
+            }
+
             _masterKey = RandomNumberGenerator.GetBytes(32);
             _keyId = "ephemeral-host-v1";
+            IsEphemeralKey = true;
+            logger?.LogWarning(
+                "AesGcmTenantSecretVault initialized with an ephemeral per-host master key. Configure --secret-master-key or MAGUIRE_SECRET_MASTER_KEY for durable secret decryption across restarts.");
         }
     }
 

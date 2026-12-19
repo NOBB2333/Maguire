@@ -668,6 +668,20 @@ public static class SqliteDatabaseMigrator
                 occurred_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS cluster_placement_reservation (
+                reservation_id TEXT PRIMARY KEY,
+                operation_id TEXT NOT NULL UNIQUE,
+                worker_id TEXT NOT NULL,
+                worker_incarnation INTEGER NOT NULL,
+                reserved_slots INTEGER NOT NULL,
+                expires_at_utc TEXT NOT NULL,
+                is_bound INTEGER NOT NULL DEFAULT 0,
+                updated_at_utc TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_cluster_placement_reservation_worker
+                ON cluster_placement_reservation (worker_id, worker_incarnation, is_bound, expires_at_utc);
+
             INSERT OR IGNORE INTO runtime_schema_migrations (version, applied_at_utc)
             VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

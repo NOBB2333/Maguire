@@ -54,7 +54,7 @@ internal static class EndToEndBenchmarkRunner
         var report = new
         {
             suite = "Maguire.Benchmarks.EndToEnd",
-            machine = "macos-arm64-loopback",
+            machine = "Ben-host",
             osDescription = RuntimeInformation.OSDescription.Trim(),
             architecture = RuntimeInformation.OSArchitecture.ToString(),
             runtime = RuntimeInformation.FrameworkDescription,

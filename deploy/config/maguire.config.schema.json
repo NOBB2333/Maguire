@@ -26,7 +26,14 @@
         "Security": {
           "type": "object",
           "properties": {
-            "ApiKeysEnvVar": { "type": "string" }
+            "ApiKeysEnvVar": { "type": "string" },
+            "RequirePersistentMasterKey": { "type": "boolean" },
+            "AllowedArtifactRoots": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string", "minLength": 1 } }
+              ]
+            }
           }
         },
         "ObjectStorage": {

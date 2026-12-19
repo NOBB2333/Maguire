@@ -2,7 +2,9 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Reflection;
+using System.Security;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Maguire.Abstractions;
@@ -23,7 +25,7 @@ using Maguire.Sdk.Client;
 
 namespace Maguire.Host;
 
-internal static class CliCommands
+internal static partial class CliCommands
 {
     private static readonly JsonSerializerOptions JsonOut = new(JsonSerializerDefaults.Web)
     {
@@ -99,7 +101,7 @@ internal static class CliCommands
         string rawName = args[1];
         ParsedArgs p = ParsedArgs.Parse(args[2..]);
         string safeProjectName = SanitizeTypeIdentifier(rawName);
-        if (string.IsNullOrWhiteSpace(safeProjectName))
+        if (string.IsNullOrWhiteSpace(safeProjectName) || ObjectStoreKeyUtility.IsWindowsReservedSegment(safeProjectName))
         {
             return WriteError("Invalid spider project name.");
         }
@@ -128,6 +130,10 @@ internal static class CliCommands
         string csprojPath = Path.Combine(outputDir, $"{safeProjectName}.csproj");
         string entryType = $"Maguire.Sdk.Generated.GeneratedSpiderPackageRegistration_{SanitizeGeneratorAssemblyIdentifier(safeProjectName)}";
 
+        string absDllXml = SecurityElement.Escape(absDll) ?? absDll;
+        string sdkDllXml = SecurityElement.Escape(sdkDll) ?? sdkDll;
+        string genDllXml = SecurityElement.Escape(genDll) ?? genDll;
+
         string csprojContent = $"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
@@ -140,14 +146,14 @@ internal static class CliCommands
 
               <ItemGroup>
                 <Reference Include="Maguire.Abstractions">
-                  <HintPath>{absDll}</HintPath>
+                  <HintPath>{absDllXml}</HintPath>
                   <Private>false</Private>
                 </Reference>
                 <Reference Include="Maguire.Sdk">
-                  <HintPath>{sdkDll}</HintPath>
+                  <HintPath>{sdkDllXml}</HintPath>
                   <Private>false</Private>
                 </Reference>
-                <Analyzer Include="{genDll}" />
+                <Analyzer Include="{genDllXml}" />
               </ItemGroup>
 
               <ItemGroup>
@@ -244,19 +250,27 @@ internal static class CliCommands
             return WriteError($"Project file '{fullProject}' does not exist.");
         }
 
-        string configuration = p.Get("configuration") ?? "Release";
+        string configuration = (p.Get("configuration") ?? "Release").Trim();
+        if (!IsValidConfigurationSegment(configuration))
+        {
+            return WriteError($"Invalid --configuration value '{configuration}'. Must be a safe single segment matching [A-Za-z0-9._-].");
+        }
+
+        string projectDir = Path.GetDirectoryName(fullProject)!;
         (int exitCode, string stdout, string stderr) = await RunProcessAsync(
             "dotnet",
             ["build", fullProject, "-c", configuration, "--nologo"],
-            Path.GetDirectoryName(fullProject)!).ConfigureAwait(false);
+            projectDir).ConfigureAwait(false);
 
         if (exitCode != 0)
         {
             return WriteError($"dotnet build failed (exit {exitCode}): {stdout}\n{stderr}");
         }
 
-        string projectDir = Path.GetDirectoryName(fullProject)!;
-        string binDir = Path.Combine(projectDir, "bin", configuration, "net11.0");
+        string? resolvedTargetDir = await TryResolveMsBuildTargetDirAsync(fullProject, configuration, projectDir).ConfigureAwait(false);
+        string binDir = !string.IsNullOrWhiteSpace(resolvedTargetDir) && Directory.Exists(resolvedTargetDir)
+            ? Path.GetFullPath(resolvedTargetDir)
+            : Path.Combine(projectDir, "bin", configuration, "net11.0");
         if (!Directory.Exists(binDir))
         {
             return WriteError($"Expected compiled output directory '{binDir}' not found.");
@@ -475,8 +489,12 @@ internal static class CliCommands
             if (File.Exists(sourceFull))
             {
                 tempExtractDir = Path.Combine(Path.GetTempPath(), $"maguire_test_pkg_{Guid.NewGuid():N}");
-                System.IO.Compression.ZipFile.ExtractToDirectory(sourceFull, tempExtractDir);
-                buildDirToDeploy = tempExtractDir;
+                Directory.CreateDirectory(tempExtractDir);
+                SpiderPackageInstaller safeInstaller = new();
+                InstalledSpiderPackage extracted = await safeInstaller
+                    .InstallFromArchiveAsync(sourceFull, tempExtractDir)
+                    .ConfigureAwait(false);
+                buildDirToDeploy = extracted.StagedDirectoryPath;
             }
 
             await devHost.DeployBuildOutputAsync(buildDirToDeploy).ConfigureAwait(false);
@@ -956,6 +974,55 @@ internal static class CliCommands
 
         return sb.Length == 0 || char.IsDigit(sb[0]) ? $"_{sb}" : sb.ToString();
     }
+
+    internal static bool IsValidConfigurationSegment(string? configuration)
+    {
+        if (string.IsNullOrWhiteSpace(configuration))
+        {
+            return false;
+        }
+
+        string trimmed = configuration.Trim();
+        return trimmed != "." &&
+               trimmed != ".." &&
+               !trimmed.Contains("..", StringComparison.Ordinal) &&
+               !ObjectStoreKeyUtility.IsWindowsReservedSegment(trimmed) &&
+               SafeConfigurationRegex().IsMatch(trimmed);
+    }
+
+    private static async Task<string?> TryResolveMsBuildTargetDirAsync(
+        string fullProject,
+        string configuration,
+        string workingDirectory)
+    {
+        try
+        {
+            (int code, string stdout, _) = await RunProcessAsync(
+                "dotnet",
+                ["msbuild", fullProject, "-nologo", $"-p:Configuration={configuration}", "-getProperty:TargetDir"],
+                workingDirectory).ConfigureAwait(false);
+            if (code == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                string[] lines = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (lines.Length > 0)
+                {
+                    string candidate = lines[^1];
+                    if (Directory.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    [GeneratedRegex("^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex SafeConfigurationRegex();
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(
         string fileName,

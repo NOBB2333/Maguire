@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.IO.Hashing;
 using System.Text;
 using Maguire.Abstractions.Identifiers;
@@ -73,8 +74,18 @@ public sealed class ShardRouter
     }
 
     /// <summary>
+    /// Maps an arbitrary 64-bit unsigned integer deterministically onto the open IEEE-754 unit interval <c>(0, 1)</c>
+    /// using 52 top bits plus exact half-ULP (<c>53</c> exact significand bits, range <c>[2^-53, 1 - 2^-53]</c>)
+    /// so <c>u</c> can NEVER round to <c>0.0</c> or <c>1.0</c> under IEEE-754 round-to-even.
+    /// </summary>
+    public static double MapUInt64ToOpenUnitInterval(ulong u64) =>
+        ((u64 >> 12) + 0.5) / (1UL << 52);
+
+    /// <summary>
     /// Builds a deterministic uniform <see cref="ShardRouteManifest"/> distributing <paramref name="virtualBucketCount"/>
-    /// buckets across <paramref name="shardIds"/>.
+    /// buckets across <paramref name="shardIds"/> via Weighted Rendezvous Hashing (HRW) using <c>XxHash3</c> and exact
+    /// 53-bit open-interval mapping so scaling from <c>N</c> to <c>N + 1</c> shards moves ONLY buckets into the new shard
+    /// (zero inter-existing-shard churn).
     /// </summary>
     public static ShardRouteManifest CreateUniformManifest(
         long routeRevision,
@@ -82,19 +93,81 @@ public sealed class ShardRouter
         IReadOnlyList<string> shardIds,
         DateTimeOffset? updatedAtUtc = null)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(routeRevision);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(virtualBucketCount);
         ArgumentNullException.ThrowIfNull(shardIds);
         if (shardIds.Count == 0)
         {
             throw new ArgumentException("At least one shard ID is required.", nameof(shardIds));
         }
 
+        Dictionary<string, double> weights = new(shardIds.Count, StringComparer.Ordinal);
+        foreach (string rawId in shardIds)
+        {
+            if (string.IsNullOrWhiteSpace(rawId))
+            {
+                throw new ArgumentException("Shard IDs must be non-empty.", nameof(shardIds));
+            }
+
+            string trimmed = rawId.Trim();
+            if (!weights.TryAdd(trimmed, 1.0))
+            {
+                throw new ArgumentException($"Duplicate shard ID '{trimmed}' in manifest.", nameof(shardIds));
+            }
+        }
+
+        return CreateWeightedManifest(routeRevision, virtualBucketCount, weights, updatedAtUtc);
+    }
+
+    /// <summary>
+    /// Builds a deterministic weighted <see cref="ShardRouteManifest"/> distributing <paramref name="virtualBucketCount"/>
+    /// buckets across <paramref name="shardWeights"/> via Weighted Rendezvous Hashing (HRW) using <c>XxHash3</c>
+    /// and exact 53-bit IEEE-754 open-interval mapping.
+    /// </summary>
+    public static ShardRouteManifest CreateWeightedManifest(
+        long routeRevision,
+        int virtualBucketCount,
+        IReadOnlyDictionary<string, double> shardWeights,
+        DateTimeOffset? updatedAtUtc = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(routeRevision);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(virtualBucketCount);
+        ArgumentNullException.ThrowIfNull(shardWeights);
+        if (shardWeights.Count == 0)
+        {
+            throw new ArgumentException("At least one shard ID is required.", nameof(shardWeights));
+        }
+
+        List<(string ShardId, double Weight)> sortedShards = new(shardWeights.Count);
+        HashSet<string> seenShardIds = new(StringComparer.Ordinal);
+        foreach ((string rawId, double weight) in shardWeights)
+        {
+            if (string.IsNullOrWhiteSpace(rawId))
+            {
+                throw new ArgumentException("Shard IDs must be non-empty.", nameof(shardWeights));
+            }
+
+            if (double.IsNaN(weight) || double.IsInfinity(weight) || weight <= 0.0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(shardWeights),
+                    $"Shard '{rawId}' weight must be finite and positive.");
+            }
+
+            string normalizedId = rawId.Trim();
+            if (!seenShardIds.Add(normalizedId))
+            {
+                throw new ArgumentException($"Duplicate shard ID '{normalizedId}' after trimming.", nameof(shardWeights));
+            }
+
+            sortedShards.Add((normalizedId, weight));
+        }
+
+        sortedShards.Sort(static (a, b) => string.CompareOrdinal(a.ShardId, b.ShardId));
+
         Dictionary<int, ShardRouteEntry> buckets = new(virtualBucketCount);
         for (int b = 0; b < virtualBucketCount; b++)
         {
-            string shard = shardIds[b % shardIds.Count];
-            buckets[b] = new ShardRouteEntry(b, shard);
+            string winner = SelectWeightedRendezvousShard(b, sortedShards);
+            buckets[b] = new ShardRouteEntry(b, winner);
         }
 
         return new ShardRouteManifest(
@@ -102,6 +175,42 @@ public sealed class ShardRouter
             virtualBucketCount,
             buckets,
             (updatedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime());
+    }
+
+    private static string SelectWeightedRendezvousShard(int bucket, List<(string ShardId, double Weight)> sortedShards)
+    {
+        string bestShard = sortedShards[0].ShardId;
+        double bestScore = double.NegativeInfinity;
+        Span<byte> stackBuf = stackalloc byte[256];
+
+        foreach ((string shardId, double weight) in sortedShards)
+        {
+            string input = string.Create(CultureInfo.InvariantCulture, $"vbucket:{bucket}\u001fshard:{shardId}");
+            int byteCount = Encoding.UTF8.GetByteCount(input);
+            byte[]? rented = byteCount > stackBuf.Length ? ArrayPool<byte>.Shared.Rent(byteCount) : null;
+            Span<byte> buf = rented is not null ? rented.AsSpan(0, byteCount) : stackBuf[..byteCount];
+            try
+            {
+                int written = Encoding.UTF8.GetBytes(input.AsSpan(), buf);
+                ulong u64 = XxHash3.HashToUInt64(buf[..written]);
+                double u = MapUInt64ToOpenUnitInterval(u64);
+                double score = -weight / Math.Log(u);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestShard = shardId;
+                }
+            }
+            finally
+            {
+                if (rented is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+        }
+
+        return bestShard;
     }
 
     /// <summary>

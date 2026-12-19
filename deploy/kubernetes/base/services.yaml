@@ -10,8 +10,10 @@ spec:
     app.kubernetes.io/name: maguire-api
   ports:
     - name: http
-      port: 8080
+      port: 5080
       targetPort: http
+      protocol: TCP
     - name: grpc
-      port: 8081
+      port: 5081
       targetPort: grpc
+      protocol: TCP

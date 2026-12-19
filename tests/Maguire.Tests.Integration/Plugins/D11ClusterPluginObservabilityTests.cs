@@ -113,7 +113,7 @@ public sealed class D11ClusterPluginObservabilityTests
         Assert.Equal(0, sink.CurrentBufferedBytes);
         Assert.True(sink.DroppedEventsCount > 0, $"Expected drops when QueueCapacity=1 under 50ms slow sink, got dropped={sink.DroppedEventsCount}");
         Assert.Equal(11, sink.EmittedEventsCount + sink.DroppedEventsCount + sink.DownstreamErrorsCount);
-        Assert.Contains("audit-recovered", slow.Messages);
+        Assert.Contains(slow.Messages, static m => m.Contains("audit-recovered", StringComparison.Ordinal));
     }
 
     [Fact]

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Text.Json;
 using Maguire.Abstractions.Identifiers;
@@ -28,6 +29,8 @@ public sealed class SpiderPackageInstaller
 {
     private const string WritingMarkerFileName = ".writing";
     private const string VerifiedMarkerFileName = ".verified";
+    private static readonly TimeSpan PublishLockTimeout = TimeSpan.FromSeconds(30);
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> InProcessPublishGates = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly SpiderPackageSecurityOptions _options;
     private readonly IPluginRegistryStore? _registryStore;
@@ -95,6 +98,7 @@ public sealed class SpiderPackageInstaller
         {
             long totalBytes = 0;
             int count = 0;
+            HashSet<string> seenCaseInsensitivePaths = new(StringComparer.OrdinalIgnoreCase);
             foreach (string filePath in Directory.EnumerateFiles(srcFull, "*", SearchOption.AllDirectories))
             {
                 ct.ThrowIfCancellationRequested();
@@ -113,6 +117,11 @@ public sealed class SpiderPackageInstaller
                 }
 
                 string rel = SpiderPackagePathValidator.NormalizeAndValidateRelativePath(Path.GetRelativePath(srcFull, filePath));
+                if (!seenCaseInsensitivePaths.Add(rel))
+                {
+                    throw new SpiderPackageValidationException($"Package contains case-colliding path '{rel}'.");
+                }
+
                 if (_options.RejectFrameworkAssemblyDuplicates && SpiderPackagePathValidator.IsForbiddenFrameworkAssembly(rel))
                 {
                     throw new SpiderPackageValidationException($"Package cannot bundle shared framework assembly '{rel}'.");
@@ -180,15 +189,47 @@ public sealed class SpiderPackageInstaller
             using (FileStream fs = File.OpenRead(archivePath))
             using (ZipArchive archive = new(fs, ZipArchiveMode.Read, leaveOpen: false))
             {
+                if (archive.Entries.Count > _options.MaxEntryCount)
+                {
+                    throw new SpiderPackageValidationException($"Archive exceeds MaxEntryCount ({_options.MaxEntryCount}).");
+                }
+
                 byte[] buffer = new byte[64 * 1024];
                 long totalBytes = 0;
-                int count = 0;
+                int entryCount = 0;
+                HashSet<string> seenCaseInsensitivePaths = new(StringComparer.OrdinalIgnoreCase);
 
                 foreach (ZipArchiveEntry entry in archive.Entries)
                 {
                     ct.ThrowIfCancellationRequested();
+
+                    // Increment entry count BEFORE skipping directory entries to defeat directory-entry ZIP bombs.
+                    entryCount++;
+                    if (entryCount > _options.MaxEntryCount)
+                    {
+                        throw new SpiderPackageValidationException($"Archive exceeds MaxEntryCount ({_options.MaxEntryCount}).");
+                    }
+
+                    if (SpiderPackagePathValidator.IsUnixSymlink(entry))
+                    {
+                        throw new SpiderPackageValidationException(
+                            $"Archive entry '{entry.FullName}' is a Unix symlink, which is forbidden.");
+                    }
+
+                    if (SpiderPackagePathValidator.IsRootDirectoryEntry(entry.FullName))
+                    {
+                        throw new SpiderPackageValidationException(
+                            $"Archive contains illegal root directory entry '{entry.FullName}'.");
+                    }
+
                     if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
                     {
+                        string trimmedDir = entry.FullName.TrimEnd('/', '\\');
+                        if (!string.IsNullOrEmpty(trimmedDir))
+                        {
+                            _ = SpiderPackagePathValidator.NormalizeAndValidateRelativePath(trimmedDir);
+                        }
+
                         continue;
                     }
 
@@ -205,15 +246,15 @@ public sealed class SpiderPackageInstaller
                     }
 
                     string rel = SpiderPackagePathValidator.NormalizeAndValidateRelativePath(entry.FullName);
+                    if (!seenCaseInsensitivePaths.Add(rel))
+                    {
+                        throw new SpiderPackageValidationException(
+                            $"Archive contains case-colliding or duplicate entry '{rel}'.");
+                    }
+
                     if (_options.RejectFrameworkAssemblyDuplicates && SpiderPackagePathValidator.IsForbiddenFrameworkAssembly(rel))
                     {
                         throw new SpiderPackageValidationException($"Package cannot bundle shared framework assembly '{rel}'.");
-                    }
-
-                    count++;
-                    if (count > _options.MaxEntryCount)
-                    {
-                        throw new SpiderPackageValidationException($"Archive exceeds MaxEntryCount ({_options.MaxEntryCount}).");
                     }
 
                     string dest = SpiderPackagePathValidator.ResolveSafeDestinationPath(stagingDir, rel);
@@ -346,28 +387,44 @@ public sealed class SpiderPackageInstaller
         string verifiedMarker = Path.Combine(stagingDir, VerifiedMarkerFileName);
         await File.WriteAllTextAsync(verifiedMarker, contentHash, ct).ConfigureAwait(false);
 
-        if (Directory.Exists(targetDir))
+        string fullPackagesRoot = Path.GetFullPath(packagesRoot);
+        string lockFilePath = Path.Combine(fullPackagesRoot, ".publish.lock");
+        SemaphoreSlim inProcessGate = InProcessPublishGates.GetOrAdd(lockFilePath, static _ => new SemaphoreSlim(1, 1));
+        await inProcessGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            string existingVerified = Path.Combine(targetDir, VerifiedMarkerFileName);
-            if (!File.Exists(existingVerified) ||
-                !string.Equals(File.ReadAllText(existingVerified).Trim(), contentHash, StringComparison.Ordinal))
-            {
-                throw new SpiderPackageValidationException(
-                    $"Target immutable directory '{targetDir}' exists in an unsealed or conflicting state.");
-            }
+            using FileStream osPublishLock = await AcquireCrossProcessFileLockAsync(
+                lockFilePath,
+                PublishLockTimeout,
+                ct).ConfigureAwait(false);
 
-            TryDeleteDirectory(stagingDir);
-        }
-        else
-        {
-            try
+            if (Directory.Exists(targetDir))
             {
-                Directory.Move(stagingDir, targetDir);
-            }
-            catch (IOException) when (Directory.Exists(targetDir))
-            {
+                string existingVerified = Path.Combine(targetDir, VerifiedMarkerFileName);
+                if (!File.Exists(existingVerified) ||
+                    !string.Equals(File.ReadAllText(existingVerified).Trim(), contentHash, StringComparison.Ordinal))
+                {
+                    throw new SpiderPackageValidationException(
+                        $"Target immutable directory '{targetDir}' exists in an unsealed or conflicting state.");
+                }
+
                 TryDeleteDirectory(stagingDir);
             }
+            else
+            {
+                try
+                {
+                    Directory.Move(stagingDir, targetDir);
+                }
+                catch (IOException) when (Directory.Exists(targetDir))
+                {
+                    TryDeleteDirectory(stagingDir);
+                }
+            }
+        }
+        finally
+        {
+            inProcessGate.Release();
         }
 
         SpiderVersionId versionId = new(manifest.PackageId, manifest.Version, contentHash);
@@ -523,6 +580,38 @@ public sealed class SpiderPackageInstaller
         }
 
         return new string(chars);
+    }
+
+    private static async ValueTask<FileStream> AcquireCrossProcessFileLockAsync(
+        string lockFilePath,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        string? lockDir = Path.GetDirectoryName(lockFilePath);
+        if (!string.IsNullOrWhiteSpace(lockDir))
+        {
+            Directory.CreateDirectory(lockDir);
+        }
+
+        DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                return new FileStream(
+                    lockFilePath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    bufferSize: 1,
+                    FileOptions.None);
+            }
+            catch (IOException) when (DateTimeOffset.UtcNow < deadline)
+            {
+                await Task.Delay(10, ct).ConfigureAwait(false);
+            }
+        }
     }
 
     private static void TryDeleteDirectory(string path)

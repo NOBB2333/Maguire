@@ -385,14 +385,16 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
     }
 
     /// <summary>
-    /// Atomically commits a batch of task outcomes and derived effects over gRPC (<c>CommitBatch</c>).
+    /// Atomically commits a batch of task outcomes and derived effects over gRPC (<c>CommitBatch</c>),
+    /// optionally forwarding cross-shard outgoing task transfers alongside a valid partition fence.
     /// </summary>
     public async ValueTask<CommitBatchGrpcResult> CommitBatchAsync(
         WorkerIdentity worker,
         IReadOnlyList<CommitBatchItem> items,
         PartitionId? fencedPartitionId = null,
         OwnerEpoch? fencedOwnerEpoch = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<ShardTransferRecord>? outgoingTransfers = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(items);
@@ -409,6 +411,14 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
         foreach (CommitBatchItem item in items)
         {
             req.Items.Add(ToGrpc(item));
+        }
+
+        if (outgoingTransfers is { Count: > 0 })
+        {
+            foreach (ShardTransferRecord transfer in outgoingTransfers)
+            {
+                req.OutgoingTransfers.Add(ToGrpc(transfer));
+            }
         }
 
         CommitBatchGrpcReply reply = await _client
@@ -698,6 +708,37 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
         return grpc;
     }
 
+    private static ShardTransferGrpc ToGrpc(ShardTransferRecord transfer)
+    {
+        ulong hi = (ulong)(transfer.DedupKey.Fingerprint >> 64);
+        ulong lo = unchecked((ulong)transfer.DedupKey.Fingerprint);
+        return new ShardTransferGrpc
+        {
+            TransferId = transfer.TransferId,
+            RunId = transfer.RunId.Value,
+            SourceTaskId = transfer.SourceTaskId.Value,
+            SourceShardId = transfer.SourceShardId,
+            TargetShardId = transfer.TargetShardId,
+            TargetPartitionId = transfer.TargetPartitionId.Value,
+            Task = ToGrpc(transfer.Task),
+            DedupKey = new ExplicitDedupKeyGrpc
+            {
+                TenantId = transfer.DedupKey.Scope.TenantId.Value,
+                ScopeKind = (int)transfer.DedupKey.Scope.Kind,
+                ScopeId = transfer.DedupKey.Scope.ScopeId,
+                SourceId = transfer.DedupKey.Scope.SourceId,
+                AuthorizationScope = transfer.DedupKey.Scope.AuthorizationScope,
+                TaskKind = transfer.DedupKey.Scope.TaskKind,
+                CanonicalKeyBytes = ByteString.CopyFrom(transfer.DedupKey.CanonicalKeyBytes.Span),
+                FingerprintHigh = hi,
+                FingerprintLow = lo,
+            },
+            Status = (int)transfer.Status,
+            CreatedAtUtc = transfer.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            AcknowledgedAtUtc = transfer.AcknowledgedAtUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture) ?? string.Empty,
+        };
+    }
+
     /// <inheritdoc />
     public void Dispose()
     {
@@ -776,13 +817,11 @@ public sealed class GrpcRemoteFrontierDataPlane : IFrontierStore, IPartitionFenc
         IReadOnlyList<ShardTransferRecord>? outgoingTransfers = null,
         CancellationToken ct = default)
     {
-        if (outgoingTransfers is { Count: > 0 })
-        {
-            throw new NotSupportedException("Cross-shard outgoing transfers are not dispatched directly from a gRPC remote worker.");
-        }
-
+        WorkerIdentity effectiveWorker = expectedOwner == _workerIdentity.WorkerId
+            ? _workerIdentity
+            : new WorkerIdentity(expectedOwner, _workerIdentity.Incarnation);
         CommitBatchGrpcResult res = await _client
-            .CommitBatchAsync(_workerIdentity, items, partitionId, expectedOwnerEpoch, ct)
+            .CommitBatchAsync(effectiveWorker, items, partitionId, expectedOwnerEpoch, ct, outgoingTransfers)
             .ConfigureAwait(false);
         return res.Results;
     }

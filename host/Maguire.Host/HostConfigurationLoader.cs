@@ -273,6 +273,41 @@ internal static partial class HostConfigurationLoader
         }
 
         string? secretMasterKey = ResolveValue(p.Get("secret-master-key"), "MAGUIRE_SECRET_MASTER_KEY", "SecretMasterKeyBase64");
+        bool requirePersistentMasterKey = p.Has("allow-ephemeral-secret-key")
+            ? false
+            : ResolveBool(
+                "require-persistent-master-key",
+                "MAGUIRE_REQUIRE_PERSISTENT_MASTER_KEY",
+                "Security:RequirePersistentMasterKey",
+                defaultValue: storage == MaguireStorageProvider.Postgres);
+
+        List<string> allowedArtifactRoots = [.. p.GetMany("allowed-artifact-root")];
+        string? envArtifactRoots = ResolveValue(null, "MAGUIRE_ALLOWED_ARTIFACT_ROOTS", "Security:AllowedArtifactRoots");
+        if (!string.IsNullOrWhiteSpace(envArtifactRoots))
+        {
+            foreach (string rootEntry in envArtifactRoots.Split([';', Path.PathSeparator], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!string.IsNullOrWhiteSpace(rootEntry))
+                {
+                    allowedArtifactRoots.Add(rootEntry);
+                }
+            }
+        }
+
+        foreach (IConfigurationSection child in maguire.GetSection("Security:AllowedArtifactRoots").GetChildren())
+        {
+            if (string.IsNullOrWhiteSpace(child.Value))
+            {
+                continue;
+            }
+
+            string expanded = ExpandPlaceholders(child.Value, getEnv).Trim();
+            if (!string.IsNullOrWhiteSpace(expanded))
+            {
+                allowedArtifactRoots.Add(expanded);
+            }
+        }
+
         string? coordinatorGrpcUrl = ResolveValue(p.Get("coordinator-grpc"), "MAGUIRE_COORDINATOR_GRPC_URL", "CoordinatorGrpcUrl");
         string? coordinatorGrpcToken = ResolveValue(p.Get("coordinator-token"), "MAGUIRE_COORDINATOR_TOKEN", "CoordinatorGrpcToken");
 
@@ -311,7 +346,7 @@ internal static partial class HostConfigurationLoader
         // Object Storage (Local vs S3)
         string objProvider = ResolveValue(p.Get("object-store"), "MAGUIRE_OBJECT_STORE", "ObjectStorage:Provider") ?? "Local";
         string s3StoreId = ResolveValue(p.Get("s3-store-id"), null, "ObjectStorage:StoreId") ?? "s3-default";
-        string rawS3Kind = ResolveValue(p.Get("s3-provider-kind"), null, "ObjectStorage:S3ProviderKind") ?? "AwsS3";
+        string rawS3Kind = ResolveValue(p.Get("s3-provider-kind"), "MAGUIRE_S3_PROVIDER_KIND", "ObjectStorage:S3ProviderKind") ?? "AwsS3";
         S3StorageProviderKind s3Kind = Enum.TryParse<S3StorageProviderKind>(rawS3Kind, ignoreCase: true, out S3StorageProviderKind parsedS3Kind)
             ? parsedS3Kind
             : S3StorageProviderKind.AwsS3;
@@ -405,7 +440,9 @@ internal static partial class HostConfigurationLoader
             observability,
             objectStorage,
             redis,
-            messaging);
+            messaging,
+            allowedArtifactRoots,
+            requirePersistentMasterKey);
     }
 
     internal static string ExpandPlaceholders(string raw, Func<string, string?> getEnv)

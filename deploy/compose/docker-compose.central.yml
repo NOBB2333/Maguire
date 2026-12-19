@@ -21,7 +21,6 @@ services:
       postgres:
         condition: service_healthy
     command:
-      - serve
       - --role
       - all
       - --storage
@@ -41,6 +40,8 @@ services:
       - "8081:8081"
     environment:
       MAGUIRE_API_KEYS: "${MAGUIRE_API_KEYS:?Set MAGUIRE_API_KEYS before starting}"
+      MAGUIRE_SECRET_MASTER_KEY: "${MAGUIRE_SECRET_MASTER_KEY:?Set MAGUIRE_SECRET_MASTER_KEY before starting}"
+      MAGUIRE_REQUIRE_PERSISTENT_MASTER_KEY: "true"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     volumes:
       - maguire_central_packages:/var/lib/maguire/packages

@@ -200,6 +200,36 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
     }
 
     /// <inheritdoc />
+    public async ValueTask<Stream> OpenReadAsync(
+        string bucket,
+        string key,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        (string normalizedBucket, string normalizedKey) = NormalizeAndValidateTarget(bucket, key);
+
+        GetObjectRequest request = new()
+        {
+            BucketName = normalizedBucket,
+            Key = normalizedKey,
+        };
+
+        try
+        {
+            GetObjectResponse response = await _client.GetObjectAsync(request, ct).ConfigureAwait(false);
+            return new S3ResponseOwningStream(response);
+        }
+        catch (AmazonS3Exception ex) when (IsNotFound(ex))
+        {
+            throw new FileNotFoundException($"Object '{normalizedBucket}/{normalizedKey}' does not exist.", normalizedKey, ex);
+        }
+        catch (AmazonS3Exception ex)
+        {
+            throw MapS3Exception(ex, $"GetObject '{normalizedKey}'");
+        }
+    }
+
+    /// <inheritdoc />
     public async ValueTask<int> GetRangeAsync(
         string bucket,
         string key,
@@ -1115,6 +1145,55 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         }
 
         return null;
+    }
+
+    private sealed class S3ResponseOwningStream(GetObjectResponse response) : Stream
+    {
+        private readonly Stream _inner = response.ResponseStream;
+        private int _disposed;
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => response.ContentLength;
+        public override long Position
+        {
+            get => _inner.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => _inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => _inner.Read(buffer);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.ReadAsync(buffer, cancellationToken);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _inner.ReadAsync(buffer, offset, count, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _inner.Dispose();
+                response.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                await _inner.DisposeAsync().ConfigureAwait(false);
+                response.Dispose();
+            }
+
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     private sealed class NonClosingStream(Stream inner) : Stream

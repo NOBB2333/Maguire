@@ -373,6 +373,20 @@ public interface IObjectStore
         CancellationToken ct = default);
 
     /// <summary>
+    /// Opens a forward-only streaming read handle for the entire object so callers do not need to loop over
+    /// small byte-range requests (<c>WP09</c>). Providers override this with a single sequential read (e.g., single S3 <c>GetObject</c> or local <c>FileStream</c>).
+    /// </summary>
+    async ValueTask<Stream> OpenReadAsync(
+        string bucket,
+        string key,
+        CancellationToken ct = default)
+    {
+        ObjectMetadata? head = await HeadAsync(bucket, key, ct).ConfigureAwait(false)
+            ?? throw new FileNotFoundException($"Object '{bucket}/{key}' does not exist.");
+        return new FallbackRangeReadStream(this, bucket, key, Math.Max(0L, head.LengthBytes));
+    }
+
+    /// <summary>
     /// Retrieves metadata for an object if it exists.
     /// </summary>
     ValueTask<ObjectMetadata?> HeadAsync(
@@ -420,4 +434,51 @@ public interface IObjectStore
     ValueTask AbortMultipartAsync(
         MultipartUploadHandle handle,
         CancellationToken ct = default);
+}
+
+internal sealed class FallbackRangeReadStream(
+    IObjectStore objectStore,
+    string bucket,
+    string key,
+    long totalLength) : Stream
+{
+    private long _position;
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => totalLength;
+    public override long Position
+    {
+        get => _position;
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() { }
+
+    public override int Read(byte[] buffer, int offset, int count) =>
+        ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_position >= totalLength || buffer.IsEmpty)
+        {
+            return 0;
+        }
+
+        long remaining = totalLength - _position;
+        int maxChunk = (int)Math.Min(Math.Min(buffer.Length, 256 * 1024), remaining);
+        int read = await objectStore
+            .GetRangeAsync(bucket, key, _position, buffer[..maxChunk], cancellationToken)
+            .ConfigureAwait(false);
+        _position += read;
+        return read;
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }

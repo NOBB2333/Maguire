@@ -32,7 +32,28 @@ public static class PostgresDatabaseMigrator
         ArgumentNullException.ThrowIfNull(dataSource);
 
         await using NpgsqlConnection conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        // Lock-free fast path: when all current V11 tables and additive columns are already present,
+        // skip executing ALTER TABLE ... ADD COLUMN IF NOT EXISTS (which acquires ACCESS EXCLUSIVE
+        // locks in PostgreSQL even as a no-op and can deadlock with live workers/coordinators).
+        if (await IsSchemaUpToDateAsync(conn, tx: null, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        // Serialize concurrent cold-start migrations across processes.
+        await using (NpgsqlCommand lockCmd = new("SELECT pg_advisory_xact_lock(hashtext('maguire.schema.migrate'));", conn, tx))
+        {
+            _ = await lockCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        }
+
+        if (await IsSchemaUpToDateAsync(conn, tx, ct).ConfigureAwait(false))
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return;
+        }
 
         const string ddl = """
             CREATE SCHEMA IF NOT EXISTS runtime;
@@ -840,6 +861,21 @@ public static class PostgresDatabaseMigrator
             ALTER TABLE events.inbox
                 ADD COLUMN IF NOT EXISTS lease_until_utc TIMESTAMPTZ NULL;
 
+            -- Additive V11 Wave U4 hardening: durable multi-coordinator worker capacity reservations.
+            CREATE TABLE IF NOT EXISTS cluster.placement_reservation (
+                reservation_id TEXT PRIMARY KEY,
+                operation_id TEXT NOT NULL UNIQUE,
+                worker_id TEXT NOT NULL,
+                worker_incarnation BIGINT NOT NULL,
+                reserved_slots INT NOT NULL,
+                expires_at_utc TIMESTAMPTZ NOT NULL,
+                is_bound BOOLEAN NOT NULL DEFAULT FALSE,
+                updated_at_utc TIMESTAMPTZ NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_cluster_placement_reservation_worker
+                ON cluster.placement_reservation (worker_id, worker_incarnation, is_bound, expires_at_utc);
+
             INSERT INTO runtime.schema_migrations (version)
             VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11)
             ON CONFLICT (version) DO NOTHING;
@@ -848,5 +884,60 @@ public static class PostgresDatabaseMigrator
         await using NpgsqlCommand cmd = new(ddl, conn, tx);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<bool> IsSchemaUpToDateAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        CancellationToken ct)
+    {
+        const string probeSql = """
+            SELECT
+                to_regclass('runtime.schema_migrations') IS NOT NULL
+                AND to_regclass('cluster.placement_reservation') IS NOT NULL
+                AND to_regclass('runtime.run_partition_counters') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('assets.download_checkpoint')
+                      AND attname = 'version' AND NOT attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('frontier.segment_read_lease')
+                      AND attname = 'lease_until_utc' AND NOT attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('events.inbox')
+                      AND attname = 'processing_epoch' AND NOT attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('runtime.attempt')
+                      AND attname = 'commit_idempotency_key' AND NOT attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('cluster.resource_policy')
+                      AND attname = 'is_inherited_default' AND NOT attisdropped
+                );
+            """;
+
+        await using (NpgsqlCommand probeCmd = new(probeSql, conn, tx))
+        {
+            object? probeObj = await probeCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (probeObj is not true)
+            {
+                return false;
+            }
+        }
+
+        await using NpgsqlCommand verCmd = new(
+            "SELECT EXISTS (SELECT 1 FROM runtime.schema_migrations WHERE version = @v);",
+            conn,
+            tx);
+        verCmd.Parameters.AddWithValue("v", CurrentSchemaVersion);
+        object? verObj = await verCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return verObj is true;
     }
 }

@@ -293,6 +293,20 @@ message CommitBatchItemGrpc {
   string completed_at_utc = 14;
 }
 
+message ShardTransferGrpc {
+  int64 transfer_id = 1;
+  int64 run_id = 2;
+  int64 source_task_id = 3;
+  string source_shard_id = 4;
+  string target_shard_id = 5;
+  int32 target_partition_id = 6;
+  TaskSpecGrpc task = 7;
+  ExplicitDedupKeyGrpc dedup_key = 8;
+  int32 status = 9;
+  string created_at_utc = 10;
+  string acknowledged_at_utc = 11;
+}
+
 message CommitBatchGrpcRequest {
   string worker_id = 1;
   int64 incarnation = 2;
@@ -300,6 +314,7 @@ message CommitBatchGrpcRequest {
   int32 fenced_partition_id = 4;
   int64 fenced_owner_epoch = 5;
   repeated CommitBatchItemGrpc items = 6;
+  repeated ShardTransferGrpc outgoing_transfers = 7;
 }
 
 message CommitItemResultGrpc {

@@ -14,7 +14,7 @@ namespace Maguire.Persistence.PostgreSql;
 /// Enforces monotonic <see cref="OwnerEpoch"/> fencing, atomic partition lease acquisition/renewal,
 /// durable <c>cluster.rebalance</c> journal transitions, and versioned <c>cluster.route_manifest</c> updates.
 /// </summary>
-public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRebalanceStore, IAsyncDisposable
+public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRebalanceStore, IPlacementReservationStore, IAsyncDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -1346,6 +1346,308 @@ public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRe
             reader.GetInt64(9),
             reader.GetInt64(10),
             reader.GetInt64(11));
+
+    /// <inheritdoc />
+    public async ValueTask<PlacementReservation?> TryReserveCapacityAsync(
+        WorkerIdentity worker,
+        int workerAvailableSlots,
+        int requestedSlots,
+        TimeSpan reservationTtl,
+        string operationId,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(requestedSlots);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(reservationTtl, TimeSpan.Zero);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        string opId = operationId.Trim();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        // Serialize concurrent multi-coordinator reservations per worker identity using a transactional advisory lock.
+        await using (NpgsqlCommand lockCmd = new(
+            "SELECT pg_advisory_xact_lock(hashtext('maguire:placement:' || @worker_id || ':' || @inc::text));",
+            conn,
+            tx))
+        {
+            lockCmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+            lockCmd.Parameters.AddWithValue("@inc", worker.Incarnation);
+            await lockCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        // Sweep expired unbound reservations for this worker OR for this operation_id (e.g. expired replay on another worker).
+        await using (NpgsqlCommand sweepCmd = new("""
+            DELETE FROM cluster.placement_reservation
+            WHERE is_bound = FALSE
+              AND expires_at_utc <= clock_timestamp()
+              AND (
+                  (worker_id = @worker_id AND worker_incarnation = @inc)
+                  OR operation_id = @op_id
+              );
+            """, conn, tx))
+        {
+            sweepCmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+            sweepCmd.Parameters.AddWithValue("@inc", worker.Incarnation);
+            sweepCmd.Parameters.AddWithValue("@op_id", opId);
+            await sweepCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        // Idempotent replay check for the same operation_id.
+        await using (NpgsqlCommand existingCmd = new("""
+            SELECT reservation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound
+            FROM cluster.placement_reservation
+            WHERE operation_id = @op_id
+              AND (is_bound = TRUE OR expires_at_utc > clock_timestamp());
+            """, conn, tx))
+        {
+            existingCmd.Parameters.AddWithValue("@op_id", opId);
+            await using NpgsqlDataReader reader = await existingCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                PlacementReservation existing = new(
+                    reader.GetString(0),
+                    new WorkerIdentity(new WorkerId(reader.GetString(1)), reader.GetInt64(2)),
+                    reader.GetInt32(3),
+                    reader.GetFieldValue<DateTimeOffset>(4),
+                    reader.GetBoolean(5));
+                await reader.CloseAsync().ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return existing;
+            }
+        }
+
+        long activeReserved = 0;
+        await using (NpgsqlCommand sumCmd = new("""
+            SELECT COALESCE(SUM(reserved_slots), 0)
+            FROM cluster.placement_reservation
+            WHERE worker_id = @worker_id
+              AND worker_incarnation = @inc
+              AND (is_bound = TRUE OR expires_at_utc > clock_timestamp());
+            """, conn, tx))
+        {
+            sumCmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+            sumCmd.Parameters.AddWithValue("@inc", worker.Incarnation);
+            object? scalar = await sumCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            activeReserved = scalar is long l ? l : Convert.ToInt64(scalar ?? 0L);
+        }
+
+        if (workerAvailableSlots - activeReserved < requestedSlots)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return null;
+        }
+
+        string reservationId = $"res-{Guid.NewGuid():N}";
+        object? expObj;
+        await using (NpgsqlCommand insertCmd = new("""
+            INSERT INTO cluster.placement_reservation (
+                reservation_id, operation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound, updated_at_utc)
+            VALUES (
+                @res_id, @op_id, @worker_id, @inc, @slots, clock_timestamp() + @ttl, FALSE, clock_timestamp())
+            ON CONFLICT (operation_id) DO NOTHING
+            RETURNING expires_at_utc;
+            """, conn, tx))
+        {
+            insertCmd.Parameters.AddWithValue("@res_id", reservationId);
+            insertCmd.Parameters.AddWithValue("@op_id", opId);
+            insertCmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+            insertCmd.Parameters.AddWithValue("@inc", worker.Incarnation);
+            insertCmd.Parameters.AddWithValue("@slots", requestedSlots);
+            insertCmd.Parameters.Add(new NpgsqlParameter("@ttl", NpgsqlDbType.Interval) { Value = reservationTtl });
+            expObj = await insertCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        }
+
+        if (expObj is null or DBNull)
+        {
+            // Concurrent cross-worker reservation won the unique operation_id constraint: return it idempotently.
+            PlacementReservation? racedExisting = null;
+            await using (NpgsqlCommand reselectCmd = new("""
+                SELECT reservation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound
+                FROM cluster.placement_reservation
+                WHERE operation_id = @op_id
+                  AND (is_bound = TRUE OR expires_at_utc > clock_timestamp());
+                """, conn, tx))
+            {
+                reselectCmd.Parameters.AddWithValue("@op_id", opId);
+                await using NpgsqlDataReader reader = await reselectCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    racedExisting = new PlacementReservation(
+                        reader.GetString(0),
+                        new WorkerIdentity(new WorkerId(reader.GetString(1)), reader.GetInt64(2)),
+                        reader.GetInt32(3),
+                        reader.GetFieldValue<DateTimeOffset>(4),
+                        reader.GetBoolean(5));
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return racedExisting;
+        }
+
+        DateTimeOffset expiresAt = expObj is DateTimeOffset dto ? dto : DateTimeOffset.UtcNow + reservationTtl;
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return new PlacementReservation(reservationId, worker, requestedSlots, expiresAt, IsBound: false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PlacementReservation?> BindReservationAsync(
+        string reservationId,
+        string operationId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reservationId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        string resId = reservationId.Trim();
+        string opId = operationId.Trim();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        string? workerId = null;
+        long workerIncarnation = 0;
+        await using (NpgsqlCommand lookupCmd = new("""
+            SELECT worker_id, worker_incarnation
+            FROM cluster.placement_reservation
+            WHERE reservation_id = @res_id;
+            """, conn, tx))
+        {
+            lookupCmd.Parameters.AddWithValue("@res_id", resId);
+            await using NpgsqlDataReader lookupReader = await lookupCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (await lookupReader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                workerId = lookupReader.GetString(0);
+                workerIncarnation = lookupReader.GetInt64(1);
+            }
+        }
+
+        if (workerId is null)
+        {
+            await tx.RollbackAsync(ct).ConfigureAwait(false);
+            return null;
+        }
+
+        // Serialize Bind against concurrent TryReserveCapacityAsync on the same worker to close READ COMMITTED TOCTOU.
+        await using (NpgsqlCommand lockCmd = new(
+            "SELECT pg_advisory_xact_lock(hashtext('maguire:placement:' || @worker_id || ':' || @inc::text));",
+            conn,
+            tx))
+        {
+            lockCmd.Parameters.AddWithValue("@worker_id", workerId);
+            lockCmd.Parameters.AddWithValue("@inc", workerIncarnation);
+            await lockCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        PlacementReservation? bound = null;
+        await using (NpgsqlCommand cmd = new("""
+            UPDATE cluster.placement_reservation
+            SET is_bound = TRUE,
+                updated_at_utc = clock_timestamp()
+            WHERE reservation_id = @res_id
+              AND operation_id = @op_id
+              AND (is_bound = TRUE OR expires_at_utc > clock_timestamp())
+            RETURNING reservation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound;
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@res_id", resId);
+            cmd.Parameters.AddWithValue("@op_id", opId);
+
+            await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                bound = new PlacementReservation(
+                    reader.GetString(0),
+                    new WorkerIdentity(new WorkerId(reader.GetString(1)), reader.GetInt64(2)),
+                    reader.GetInt32(3),
+                    reader.GetFieldValue<DateTimeOffset>(4),
+                    reader.GetBoolean(5));
+            }
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return bound;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> ReleaseReservationAsync(
+        string reservationId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reservationId);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            DELETE FROM cluster.placement_reservation
+            WHERE reservation_id = @res_id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@res_id", reservationId.Trim());
+        int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return rows > 0;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<int> SweepExpiredReservationsAsync(CancellationToken ct = default)
+    {
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            DELETE FROM cluster.placement_reservation
+            WHERE is_bound = FALSE
+              AND expires_at_utc <= clock_timestamp();
+            """, conn);
+        return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyDictionary<WorkerIdentity, int>> GetActiveReservedSlotsAsync(
+        CancellationToken ct = default)
+    {
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT worker_id, worker_incarnation, COALESCE(SUM(reserved_slots), 0)
+            FROM cluster.placement_reservation
+            WHERE is_bound = TRUE OR expires_at_utc > clock_timestamp()
+            GROUP BY worker_id, worker_incarnation;
+            """, conn);
+
+        Dictionary<WorkerIdentity, int> result = [];
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            WorkerIdentity id = new(new WorkerId(reader.GetString(0)), reader.GetInt64(1));
+            result[id] = Convert.ToInt32(reader.GetInt64(2));
+        }
+
+        return result;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PlacementReservation?> GetReservationByOperationIdAsync(
+        string operationId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT reservation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound
+            FROM cluster.placement_reservation
+            WHERE operation_id = @op_id
+              AND (is_bound = TRUE OR expires_at_utc > clock_timestamp());
+            """, conn);
+        cmd.Parameters.AddWithValue("@op_id", operationId.Trim());
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return new PlacementReservation(
+            reader.GetString(0),
+            new WorkerIdentity(new WorkerId(reader.GetString(1)), reader.GetInt64(2)),
+            reader.GetInt32(3),
+            reader.GetFieldValue<DateTimeOffset>(4),
+            reader.GetBoolean(5));
+    }
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()

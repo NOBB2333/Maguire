@@ -27,6 +27,7 @@ public static class SpiderPackageHasher
 
         string rootFull = Path.GetFullPath(directoryPath);
         List<(string RelativePath, string FullPath)> entries = [];
+        HashSet<string> seenCaseInsensitivePaths = new(StringComparer.OrdinalIgnoreCase);
         long totalBytes = 0;
 
         foreach (string dir in Directory.EnumerateDirectories(rootFull, "*", SearchOption.AllDirectories))
@@ -52,6 +53,11 @@ public static class SpiderPackageHasher
 
             string relRaw = Path.GetRelativePath(rootFull, filePath);
             string normalized = SpiderPackagePathValidator.NormalizeAndValidateRelativePath(relRaw);
+            if (!seenCaseInsensitivePaths.Add(normalized))
+            {
+                throw new SpiderPackageValidationException($"Package directory contains case-colliding path '{normalized}'.");
+            }
+
             long len = new FileInfo(filePath).Length;
             if (len > opts.MaxEntryBytes)
             {
@@ -118,11 +124,42 @@ public static class SpiderPackageHasher
             using FileStream fs = File.OpenRead(archivePath);
             using ZipArchive archive = new(fs, ZipArchiveMode.Read, leaveOpen: false);
 
+            if (archive.Entries.Count > opts.MaxEntryCount)
+            {
+                throw new SpiderPackageValidationException($"Package archive exceeds MaxEntryCount ({opts.MaxEntryCount}).");
+            }
+
             List<(string RelativePath, ZipArchiveEntry Entry)> entries = [];
+            HashSet<string> seenCaseInsensitivePaths = new(StringComparer.OrdinalIgnoreCase);
+            int totalEntryCount = 0;
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
+                totalEntryCount++;
+                if (totalEntryCount > opts.MaxEntryCount)
+                {
+                    throw new SpiderPackageValidationException($"Package archive exceeds MaxEntryCount ({opts.MaxEntryCount}).");
+                }
+
+                if (SpiderPackagePathValidator.IsUnixSymlink(entry))
+                {
+                    throw new SpiderPackageValidationException(
+                        $"Package archive entry '{entry.FullName}' is a Unix symlink, which is forbidden.");
+                }
+
+                if (SpiderPackagePathValidator.IsRootDirectoryEntry(entry.FullName))
+                {
+                    throw new SpiderPackageValidationException(
+                        $"Package archive contains illegal root directory entry '{entry.FullName}'.");
+                }
+
                 if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
                 {
+                    string trimmedDir = entry.FullName.TrimEnd('/', '\\');
+                    if (!string.IsNullOrEmpty(trimmedDir))
+                    {
+                        _ = SpiderPackagePathValidator.NormalizeAndValidateRelativePath(trimmedDir);
+                    }
+
                     continue;
                 }
 
@@ -139,12 +176,13 @@ public static class SpiderPackageHasher
                 }
 
                 string normalized = SpiderPackagePathValidator.NormalizeAndValidateRelativePath(entry.FullName);
-                entries.Add((normalized, entry));
-
-                if (entries.Count > opts.MaxEntryCount)
+                if (!seenCaseInsensitivePaths.Add(normalized))
                 {
-                    throw new SpiderPackageValidationException($"Package archive exceeds MaxEntryCount ({opts.MaxEntryCount}).");
+                    throw new SpiderPackageValidationException(
+                        $"Package archive contains case-colliding or duplicate entry '{normalized}'.");
                 }
+
+                entries.Add((normalized, entry));
             }
 
             entries.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.RelativePath, b.RelativePath));

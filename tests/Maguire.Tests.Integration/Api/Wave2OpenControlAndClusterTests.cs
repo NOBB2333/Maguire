@@ -545,7 +545,11 @@ public sealed class Wave2OpenControlAndClusterTests
         RemoteResourcesSnapshot resSnap = await fixture.TenantAClient.GetResourcesSnapshotAsync(ct: ct);
         Assert.NotNull(resSnap.BrowserSessions);
         Assert.Equal(1, resSnap.BrowserSessions.ActiveSessionCount);
-        Assert.Equal(0, resSnap.TotalHttpInUse);
+        Assert.Null(resSnap.TotalHttpInUse);
+        Assert.Empty(resSnap.Stages);
+
+        RemoteResourcesSnapshot adminResSnap = await fixture.AdminClient.GetResourcesSnapshotAsync(ct: ct);
+        Assert.Equal(0, adminResSnap.TotalHttpInUse);
 
         // F05: Commit a real object in LocalObjectStore + AssetCatalogStore, read metadata (sanitized) & stream bytes.
         byte[] payload = Encoding.UTF8.GetBytes("maguire-f05-streaming-asset-bytes");

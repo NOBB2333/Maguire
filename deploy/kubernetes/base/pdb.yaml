@@ -12,6 +12,17 @@ spec:
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
+  name: maguire-coordinator-pdb
+  namespace: maguire
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: maguire-coordinator
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
   name: maguire-worker-pdb
   namespace: maguire
 spec:

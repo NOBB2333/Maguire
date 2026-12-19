@@ -10,26 +10,71 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
   CI: "true"
-  MAGUIRE_TEST_PG: "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong"
-  MAGUIRE_TEST_PG_ADMIN_CONN: "Host=127.0.0.1;Port=5432;Database=postgres;Username=wong"
+  MAGUIRE_TEST_PG: "Host=127.0.0.1;Port=5432;Database=postgres;Username=maguire"
+  MAGUIRE_TEST_PG_ADMIN_CONN: "Host=127.0.0.1;Port=5432;Database=postgres;Username=maguire"
+  MAGUIRE_TEST_REDIS: "127.0.0.1:6379"
+  MAGUIRE_TEST_RABBITMQ_HOST: "127.0.0.1"
+  MAGUIRE_TEST_RABBITMQ_PORT: "5672"
+  MAGUIRE_TEST_KAFKA_BROKERS: "127.0.0.1:9092"
 
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16.6-alpine
+        image: postgres:16-alpine
         env:
-          POSTGRES_USER: wong
+          POSTGRES_USER: maguire
           POSTGRES_DB: postgres
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U wong -d postgres"
+          --health-cmd="pg_isready -U maguire -d postgres"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      rabbitmq:
+        image: rabbitmq:4.0-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+      kafka:
+        image: apache/kafka:3.9.0
+        env:
+          KAFKA_NODE_ID: "1"
+          KAFKA_PROCESS_ROLES: "broker,controller"
+          KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+          KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://127.0.0.1:9092"
+          KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+          KAFKA_CONTROLLER_QUORUM_VOTERS: "1@127.0.0.1:9093"
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd="/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval=10s
+          --health-timeout=10s
+          --health-retries=12
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,7 +105,7 @@ jobs:
           set -euo pipefail
           PATTERN='(AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)'
           if command -v rg >/dev/null 2>&1; then
-            if rg -n --glob '!*.md' --glob '!scripts/verify-all.sh' --glob '!tests/**' --glob '!benchmarks/**' "$PATTERN" src adapters host deploy; then
+            if rg -n --glob '!*.md' --glob '!scripts/verify-all.sh' --glob '!scripts/verify.ps1' --glob '!tests/**' --glob '!benchmarks/**' "$PATTERN" src adapters host deploy; then
               echo "ERROR: Potential credential pattern detected!"
               exit 1
             fi
@@ -78,13 +123,13 @@ jobs:
           dotnet restore Maguire.Framework.slnx --locked-mode
           dotnet build Maguire.Framework.slnx -c Release --no-restore -warnaserror
 
-      - name: Framework Full Release Test Suite (Microsoft.Testing.Platform, >= 386 tests)
+      - name: Framework Full Release Test Suite (Microsoft.Testing.Platform)
         run: |
           set -euo pipefail
-          dotnet test --project tests/Maguire.Tests.Contract/Maguire.Tests.Contract.csproj -c Release --no-build --minimum-expected-tests 8
-          dotnet test --project tests/Maguire.Tests.Unit/Maguire.Tests.Unit.csproj -c Release --no-build --minimum-expected-tests 151
-          dotnet test --project tests/Maguire.Tests.Fault/Maguire.Tests.Fault.csproj -c Release --no-build --minimum-expected-tests 62 -- -maxThreads 4
-          dotnet test --project tests/Maguire.Tests.Integration/Maguire.Tests.Integration.csproj -c Release --no-build --minimum-expected-tests 165 -- -maxThreads 4
+          dotnet test --project tests/Maguire.Tests.Contract/Maguire.Tests.Contract.csproj -c Release --no-build --minimum-expected-tests 16
+          dotnet test --project tests/Maguire.Tests.Unit/Maguire.Tests.Unit.csproj -c Release --no-build --minimum-expected-tests 224
+          dotnet test --project tests/Maguire.Tests.Fault/Maguire.Tests.Fault.csproj -c Release --no-build --minimum-expected-tests 62 -- --max-threads 4
+          dotnet test --project tests/Maguire.Tests.Integration/Maguire.Tests.Integration.csproj -c Release --no-build --minimum-expected-tests 192 -- --max-threads 4
 
       - name: Maguire.Samples & Maguire.Host Smoke Check
         run: |
@@ -104,7 +149,7 @@ jobs:
           trap 'rm -rf "$TMP_COLD_DIR"' EXIT
           mkdir -p "$TMP_COLD_DIR/out-repo" "$TMP_COLD_DIR/out-nogit" "$TMP_COLD_DIR/repo-nogit/src" "$TMP_COLD_DIR/repo-nogit/scripts"
           ./scripts/pack-sdk.sh Release "$TMP_COLD_DIR/out-repo"
-          for root_file in Directory.Build.props Directory.Build.targets Directory.Packages.props NuGet.config global.json; do
+          for root_file in .editorconfig Directory.Build.props Directory.Build.targets Directory.Packages.props NuGet.config global.json; do
             cp "$root_file" "$TMP_COLD_DIR/repo-nogit/"
           done
           cp scripts/pack-sdk.sh "$TMP_COLD_DIR/repo-nogit/scripts/"
@@ -132,7 +177,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq postgresql-client
           fi
-          LEFTOVER_DBS="$(psql -h 127.0.0.1 -p 5432 -U wong -d postgres -v ON_ERROR_STOP=1 -tAc "SELECT datname FROM pg_database WHERE datname LIKE 'maguire_%';")"
+          LEFTOVER_DBS="$(psql -h 127.0.0.1 -p 5432 -U maguire -d postgres -v ON_ERROR_STOP=1 -tAc "SELECT datname FROM pg_database WHERE datname LIKE 'maguire_%';")"
           if [ -n "$LEFTOVER_DBS" ]; then
             echo "ERROR: Leftover ephemeral PostgreSQL databases detected:"
             echo "$LEFTOVER_DBS"

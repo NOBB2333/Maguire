@@ -1,7 +1,19 @@
+using System.IO.Compression;
+
 namespace Maguire.Hosting.Plugins.Packaging;
 
 internal static class SpiderPackagePathValidator
 {
+    private const int UnixFileTypeMask = 0xF000;
+    private const int UnixSymlinkMode = 0xA000;
+
+    private static readonly HashSet<string> WindowsReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
     private static readonly HashSet<string> ForbiddenFrameworkDlls = new(StringComparer.OrdinalIgnoreCase)
     {
         "Maguire.Abstractions.dll",
@@ -38,6 +50,36 @@ internal static class SpiderPackagePathValidator
         return ForbiddenFrameworkDlls.Contains(fileName);
     }
 
+    public static bool IsUnixSymlink(ZipArchiveEntry entry)
+    {
+        int unixMode = (entry.ExternalAttributes >> 16) & UnixFileTypeMask;
+        return unixMode == UnixSymlinkMode;
+    }
+
+    public static bool IsRootDirectoryEntry(string rawPath)
+    {
+        if (string.IsNullOrEmpty(rawPath))
+        {
+            return false;
+        }
+
+        string replaced = rawPath.Replace('\\', '/');
+        return replaced.StartsWith('/') && replaced.Trim('/').Length == 0;
+    }
+
+    public static bool IsWindowsReservedName(string segment)
+    {
+        if (string.IsNullOrWhiteSpace(segment))
+        {
+            return false;
+        }
+
+        string trimmed = segment.TrimEnd(' ', '.');
+        int dotIdx = trimmed.IndexOf('.');
+        string baseName = (dotIdx >= 0 ? trimmed[..dotIdx] : trimmed).TrimEnd(' ');
+        return WindowsReservedDeviceNames.Contains(baseName);
+    }
+
     public static string NormalizeAndValidateRelativePath(string rawPath)
     {
         if (string.IsNullOrWhiteSpace(rawPath))
@@ -45,9 +87,12 @@ internal static class SpiderPackagePathValidator
             throw new SpiderPackageValidationException("Package entry path cannot be empty.");
         }
 
-        if (rawPath.IndexOf('\0') >= 0)
+        foreach (char c in rawPath)
         {
-            throw new SpiderPackageValidationException("Package entry path contains illegal NUL character.");
+            if (c < 0x20)
+            {
+                throw new SpiderPackageValidationException("Package entry path contains illegal control character.");
+            }
         }
 
         string replaced = rawPath.Replace('\\', '/');
@@ -71,6 +116,21 @@ internal static class SpiderPackagePathValidator
             {
                 throw new SpiderPackageValidationException($"Path traversal segment '{seg}' rejected in '{rawPath}'.");
             }
+
+            if (seg.EndsWith(' ') || seg.EndsWith('.'))
+            {
+                throw new SpiderPackageValidationException($"Illegal trailing space or dot in package path segment '{seg}'.");
+            }
+
+            if (seg.IndexOf(':') >= 0)
+            {
+                throw new SpiderPackageValidationException($"Illegal drive/stream colon in package path segment '{seg}'.");
+            }
+
+            if (IsWindowsReservedName(seg))
+            {
+                throw new SpiderPackageValidationException($"Windows reserved device name '{seg}' rejected in package path '{rawPath}'.");
+            }
         }
 
         return string.Join('/', segments);
@@ -81,7 +141,10 @@ internal static class SpiderPackagePathValidator
         string rootFull = EnsureTrailingSeparator(Path.GetFullPath(rootDirectory));
         string candidate = Path.GetFullPath(Path.Combine(rootFull, normalizedRelativePath.Replace('/', Path.DirectorySeparatorChar)));
 
-        if (!candidate.StartsWith(rootFull, StringComparison.Ordinal))
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (!candidate.StartsWith(rootFull, comparison))
         {
             throw new SpiderPackageValidationException($"Resolved path '{normalizedRelativePath}' escapes staging root.");
         }
@@ -94,7 +157,7 @@ internal static class SpiderPackagePathValidator
         string rootFull = EnsureTrailingSeparator(Path.GetFullPath(rootDirectory));
         FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
 
-        if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+        if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
         {
             FileSystemInfo? target = info.ResolveLinkTarget(returnFinalTarget: true);
             if (target is null)
@@ -103,10 +166,48 @@ internal static class SpiderPackagePathValidator
             }
 
             string targetFull = Path.GetFullPath(target.FullName);
-            if (!targetFull.StartsWith(rootFull, StringComparison.Ordinal))
+            StringComparison comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (!targetFull.StartsWith(rootFull, comparison))
             {
                 throw new SpiderPackageValidationException($"Symlink escaping package root rejected: '{path}' -> '{targetFull}'.");
             }
+        }
+    }
+
+    public static void RejectAnySymlinkOrReparsePoint(string path)
+    {
+        try
+        {
+            FileAttributes attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new SpiderPackageValidationException($"Symlink or reparse point rejected in package: '{path}'.");
+            }
+        }
+        catch (SpiderPackageValidationException)
+        {
+            throw;
+        }
+        catch (FileNotFoundException)
+        {
+            // May be a dangling symlink on Unix where stat fails but lstat / LinkTarget sees it.
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+
+        FileInfo fileInfo = new(path);
+        if (fileInfo.LinkTarget is not null)
+        {
+            throw new SpiderPackageValidationException($"Symlink rejected in package: '{path}'.");
+        }
+
+        DirectoryInfo dirInfo = new(path);
+        if (dirInfo.LinkTarget is not null)
+        {
+            throw new SpiderPackageValidationException($"Directory symlink rejected in package: '{path}'.");
         }
     }
 

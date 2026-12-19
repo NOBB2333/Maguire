@@ -47,12 +47,12 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         RegisterWorkerRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "worker_id and positive incarnation are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
 
         List<SpiderVersionId> versions = [];
         foreach (string raw in request.PluginVersions)
@@ -79,12 +79,12 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         HeartbeatRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "worker_id and positive incarnation are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
 
         bool accepted = await _coordinator.HeartbeatAsync(
             new WorkerIdentity(new WorkerId(request.WorkerId.Trim()), request.Incarnation),
@@ -98,12 +98,12 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         ReportWorkerTelemetryRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.TelemetrySequence <= 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "worker_id, positive incarnation, and positive telemetry_sequence are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
 
         if (string.IsNullOrWhiteSpace(request.ActivityJson) || request.ActivityJson.Length > 1024 * 1024)
         {
@@ -144,12 +144,12 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         AcquirePartitionRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.PartitionId < 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id, positive incarnation, and non-negative partition_id are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
 
         TimeSpan lease = request.LeaseDurationMs > 0
             ? TimeSpan.FromMilliseconds(request.LeaseDurationMs)
@@ -185,12 +185,12 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         RenewPartitionRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.ExpectedEpoch <= 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id, incarnation, and expected_epoch are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
 
         TimeSpan ext = request.LeaseExtensionMs > 0
             ? TimeSpan.FromMilliseconds(request.LeaseExtensionMs)
@@ -260,6 +260,14 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             throw new RpcException(new Status(StatusCode.PermissionDenied, "Access to another tenant's run stream is forbidden."));
         }
 
+        if (!caller.IsOperatorAdmin &&
+            caller.Scopes.Count > 0 &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Caller lacks runs:read permission for WatchRun."));
+        }
+
         long cursor = Math.Max(0L, request.AfterEventSeq);
         while (!context.CancellationToken.IsCancellationRequested)
         {
@@ -288,13 +296,13 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         PullTasksGrpcRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-        IFrontierStore frontier = RequireFrontierStore();
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.PartitionId < 0 || request.MaxBatch <= 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id, positive incarnation, non-negative partition_id, and positive max_batch are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
+        IFrontierStore frontier = RequireFrontierStore();
 
         RunId? runId = null;
         if (!string.IsNullOrWhiteSpace(request.RunId))
@@ -356,11 +364,13 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             : TimeSpan.FromSeconds(30);
 
         IReadOnlyList<LeasedTask> leased;
-        if (request.HasPartitionFence && frontier is IPartitionFencedFrontierStore fencedStore)
+        if (frontier is IPartitionFencedFrontierStore fencedStore)
         {
-            if (request.FencedOwnerEpoch <= 0)
+            if (!request.HasPartitionFence || request.FencedPartitionId < 0 || request.FencedOwnerEpoch <= 0)
             {
-                throw new RpcException(new Status(StatusCode.InvalidArgument, "fenced_owner_epoch must be positive when has_partition_fence is true."));
+                throw new RpcException(new Status(
+                    StatusCode.FailedPrecondition,
+                    "Partition fence (has_partition_fence, non-negative fenced_partition_id, positive fenced_owner_epoch) is required by this partitioned frontier store."));
             }
 
             leased = await fencedStore.ClaimFencedAsync(
@@ -369,6 +379,22 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
                 new OwnerEpoch(request.FencedOwnerEpoch),
                 leaseDuration,
                 context.CancellationToken).ConfigureAwait(false);
+        }
+        else if (request.HasPartitionFence)
+        {
+            if (request.FencedPartitionId < 0 || request.FencedOwnerEpoch <= 0)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "Non-negative fenced_partition_id and positive fenced_owner_epoch are required."));
+            }
+
+            bool fenceValid = await VerifyCoordinatorPartitionFenceAsync(
+                new PartitionId(request.FencedPartitionId),
+                worker.WorkerId,
+                new OwnerEpoch(request.FencedOwnerEpoch),
+                context.CancellationToken).ConfigureAwait(false);
+            leased = fenceValid
+                ? await frontier.ClaimAsync(claimRequest, leaseDuration, context.CancellationToken).ConfigureAwait(false)
+                : [];
         }
         else
         {
@@ -388,13 +414,13 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         RenewLeasesGrpcRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-        IFrontierStore frontier = RequireFrontierStore();
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id and positive incarnation are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
+        IFrontierStore frontier = RequireFrontierStore();
 
         List<LeaseRenewItem> items = new(request.Leases.Count);
         foreach (LeaseRenewItemGrpc item in request.Leases)
@@ -436,13 +462,13 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         ReleaseTaskGrpcRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-        IFrontierStore frontier = RequireFrontierStore();
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0 || request.TaskId <= 0 || request.AttemptEpoch <= 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id, positive incarnation, task_id, and attempt_epoch are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
+        IFrontierStore frontier = RequireFrontierStore();
 
         AttemptOutcomeKind outcomeKind = (AttemptOutcomeKind)request.OutcomeKind;
         if (!Enum.IsDefined(outcomeKind))
@@ -471,13 +497,13 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         CommitBatchGrpcRequest request,
         ServerCallContext context)
     {
-        AuthenticateCaller(context, requireClusterWrite: true);
-        IFrontierStore frontier = RequireFrontierStore();
-
         if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Valid worker_id and positive incarnation are required."));
         }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
+        IFrontierStore frontier = RequireFrontierStore();
 
         List<CommitBatchItem> items = new(request.Items.Count);
         foreach (CommitBatchItemGrpc item in request.Items)
@@ -485,12 +511,24 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             items.Add(FromGrpc(item));
         }
 
-        IReadOnlyList<CommitItemResult> results;
-        if (request.HasPartitionFence && frontier is IPartitionFencedFrontierStore fencedStore)
+        List<ShardTransferRecord>? outgoingTransfers = null;
+        if (request.OutgoingTransfers.Count > 0)
         {
-            if (request.FencedPartitionId < 0 || request.FencedOwnerEpoch <= 0)
+            outgoingTransfers = new List<ShardTransferRecord>(request.OutgoingTransfers.Count);
+            foreach (ShardTransferGrpc transfer in request.OutgoingTransfers)
             {
-                throw new RpcException(new Status(StatusCode.InvalidArgument, "Non-negative fenced_partition_id and positive fenced_owner_epoch are required."));
+                outgoingTransfers.Add(FromGrpc(transfer));
+            }
+        }
+
+        IReadOnlyList<CommitItemResult> results;
+        if (frontier is IPartitionFencedFrontierStore fencedStore)
+        {
+            if (!request.HasPartitionFence || request.FencedPartitionId < 0 || request.FencedOwnerEpoch <= 0)
+            {
+                throw new RpcException(new Status(
+                    StatusCode.FailedPrecondition,
+                    "Partition fence (has_partition_fence, non-negative fenced_partition_id, positive fenced_owner_epoch) is required by this partitioned frontier store."));
             }
 
             results = await fencedStore.CommitBatchFencedAsync(
@@ -498,12 +536,43 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
                 new WorkerId(request.WorkerId.Trim()),
                 new OwnerEpoch(request.FencedOwnerEpoch),
                 items,
-                outgoingTransfers: null,
+                outgoingTransfers,
                 context.CancellationToken).ConfigureAwait(false);
         }
         else
         {
-            results = await frontier.CommitBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+            if (outgoingTransfers is { Count: > 0 })
+            {
+                throw new RpcException(new Status(
+                    StatusCode.FailedPrecondition,
+                    "Outgoing cross-shard transfers cannot be durably fenced on a non-partitioned frontier store."));
+            }
+
+            if (request.HasPartitionFence)
+            {
+                if (request.FencedPartitionId < 0 || request.FencedOwnerEpoch <= 0)
+                {
+                    throw new RpcException(new Status(StatusCode.InvalidArgument, "Non-negative fenced_partition_id and positive fenced_owner_epoch are required."));
+                }
+
+                bool fenceValid = await VerifyCoordinatorPartitionFenceAsync(
+                    new PartitionId(request.FencedPartitionId),
+                    new WorkerId(request.WorkerId.Trim()),
+                    new OwnerEpoch(request.FencedOwnerEpoch),
+                    context.CancellationToken).ConfigureAwait(false);
+                if (!fenceValid)
+                {
+                    results = items.Select(static i => new CommitItemResult(i.TaskId, i.AttemptEpoch, false, "partition_fence_rejected")).ToArray();
+                }
+                else
+                {
+                    results = await frontier.CommitBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                results = await frontier.CommitBatchAsync(items, context.CancellationToken).ConfigureAwait(false);
+            }
         }
 
         CommitBatchGrpcReply reply = new();
@@ -810,7 +879,76 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             grpc.ParentTaskId > 0 ? new GlobalTaskId(grpc.ParentTaskId) : null);
     }
 
-    private CallerPrincipal AuthenticateCaller(ServerCallContext context, bool requireClusterWrite)
+    private async ValueTask<bool> VerifyCoordinatorPartitionFenceAsync(
+        PartitionId partitionId,
+        WorkerId expectedOwner,
+        OwnerEpoch expectedEpoch,
+        CancellationToken ct)
+    {
+        IReadOnlyList<PartitionOwnership> partitions = await _coordinator.GetPartitionsAsync(ct).ConfigureAwait(false);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (PartitionOwnership p in partitions)
+        {
+            if (p.PartitionId == partitionId)
+            {
+                return p.OwnerWorkerId == expectedOwner &&
+                       p.OwnerEpoch == expectedEpoch &&
+                       p.LeaseExpiresAtUtc > now &&
+                       p.Phase == RebalancePhase.Active;
+            }
+        }
+
+        return false;
+    }
+
+    private static ShardTransferRecord FromGrpc(ShardTransferGrpc transfer)
+    {
+        if (transfer.RunId <= 0 ||
+            transfer.SourceTaskId <= 0 ||
+            string.IsNullOrWhiteSpace(transfer.SourceShardId) ||
+            string.IsNullOrWhiteSpace(transfer.TargetShardId) ||
+            transfer.TargetPartitionId < 0 ||
+            transfer.Task is null ||
+            transfer.DedupKey is null ||
+            string.IsNullOrWhiteSpace(transfer.DedupKey.TenantId))
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid outgoing shard transfer payload."));
+        }
+
+        TaskSpec taskSpec = FromGrpc(transfer.Task);
+        DedupScope scope = new(
+            new TenantId(transfer.DedupKey.TenantId),
+            (DedupScopeKind)transfer.DedupKey.ScopeKind,
+            transfer.DedupKey.ScopeId,
+            transfer.DedupKey.SourceId,
+            transfer.DedupKey.AuthorizationScope,
+            transfer.DedupKey.TaskKind);
+        DedupKey dedupKey = new(
+            scope,
+            transfer.DedupKey.CanonicalKeyBytes.ToByteArray(),
+            new UInt128(transfer.DedupKey.FingerprintHigh, transfer.DedupKey.FingerprintLow));
+        DateTimeOffset createdAt = string.IsNullOrWhiteSpace(transfer.CreatedAtUtc)
+            ? DateTimeOffset.UtcNow
+            : DateTimeOffset.Parse(transfer.CreatedAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        DateTimeOffset? ackAt = string.IsNullOrWhiteSpace(transfer.AcknowledgedAtUtc)
+            ? null
+            : DateTimeOffset.Parse(transfer.AcknowledgedAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+
+        return new ShardTransferRecord(
+            transfer.TransferId,
+            new RunId(transfer.RunId),
+            new GlobalTaskId(transfer.SourceTaskId),
+            transfer.SourceShardId.Trim(),
+            transfer.TargetShardId.Trim(),
+            new PartitionId(transfer.TargetPartitionId),
+            taskSpec,
+            dedupKey,
+            (ShardTransferStatus)transfer.Status,
+            createdAt,
+            ackAt);
+    }
+
+    private CallerPrincipal AuthenticateCaller(ServerCallContext context, bool requireClusterWrite, string? requiredWorkerId = null)
     {
         if (_securityOptions.ApiKeys.Count == 0)
         {
@@ -842,6 +980,13 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         if (requireClusterWrite && !principal.HasScope("cluster:write"))
         {
             throw new RpcException(new Status(StatusCode.PermissionDenied, "Caller lacks cluster:write permission."));
+        }
+
+        if (!string.IsNullOrWhiteSpace(requiredWorkerId) && !principal.CanActAsWorker(requiredWorkerId))
+        {
+            throw new RpcException(new Status(
+                StatusCode.PermissionDenied,
+                $"Caller is not authorized to act as worker '{requiredWorkerId}'."));
         }
 
         return principal;

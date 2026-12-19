@@ -702,28 +702,29 @@ public sealed class HostMultiPartitionTransferIntegrationTests
             string hostDll = FindMaguireHostDll();
             const string token = "cli-mp-token";
             const string apiKeys = $"{token}=tenant-cli-mp:true:spiders:write,runs:write,policies:write";
+            string masterKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
 
             (Process apiProc, string apiUrl) = await StartHostCliProcessAsync(
                 hostDll,
-                ["serve", "--role", "api", "--storage", "postgres", "--connection", dbConn, "--packages-root", packagesRoot, "--port", "0", "--partitions", "4", "--api-keys", apiKeys, "--print-ready-json"],
+                ["serve", "--role", "api", "--storage", "postgres", "--connection", dbConn, "--packages-root", packagesRoot, "--port", "0", "--partitions", "4", "--api-keys", apiKeys, "--secret-master-key", masterKey, "--print-ready-json"],
                 ct);
             spawned.Add(apiProc);
 
             (Process coordProc, _) = await StartHostCliProcessAsync(
                 hostDll,
-                ["serve", "--role", "coordinator", "--storage", "postgres", "--connection", dbConn, "--packages-root", packagesRoot, "--port", "0", "--partitions", "4", "--print-ready-json"],
+                ["serve", "--role", "coordinator", "--storage", "postgres", "--connection", dbConn, "--packages-root", packagesRoot, "--port", "0", "--partitions", "4", "--secret-master-key", masterKey, "--print-ready-json"],
                 ct);
             spawned.Add(coordProc);
 
             (Process w1Proc, _) = await StartHostCliProcessAsync(
                 hostDll,
-                ["serve", "--role", "worker", "--storage", "postgres", "--connection", dbConn, "--packages-root", packagesRoot, "--port", "0", "--partitions", "4", "--worker-id", "cli-mp-w1", "--incarnation", "1", "--print-ready-json"],
+                ["serve", "--role", "worker", "--storage", "postgres", "--connection", dbConn, "--packages-root", packagesRoot, "--port", "0", "--partitions", "4", "--worker-id", "cli-mp-w1", "--incarnation", "1", "--secret-master-key", masterKey, "--print-ready-json"],
                 ct);
             spawned.Add(w1Proc);
 
             (Process w2Proc, _) = await StartHostCliProcessAsync(
                 hostDll,
-                ["serve", "--role", "worker", "--storage", "postgres", "--connection", dbConn, "--packages-root", packagesRoot, "--port", "0", "--partitions", "4", "--worker-id", "cli-mp-w2", "--incarnation", "1", "--print-ready-json"],
+                ["serve", "--role", "worker", "--storage", "postgres", "--connection", dbConn, "--packages-root", packagesRoot, "--port", "0", "--partitions", "4", "--worker-id", "cli-mp-w2", "--incarnation", "1", "--secret-master-key", masterKey, "--print-ready-json"],
                 ct);
             spawned.Add(w2Proc);
 
@@ -949,14 +950,25 @@ public sealed class HostMultiPartitionTransferIntegrationTests
         }
 
         Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start Maguire.Host CLI process.");
-        _ = proc.StandardError.ReadToEndAsync(ct);
+        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(ct);
 
         using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
         string? readyLine = await proc.StandardOutput.ReadLineAsync(timeoutCts.Token);
         if (string.IsNullOrWhiteSpace(readyLine))
         {
-            throw new InvalidOperationException("Maguire.Host CLI exited before emitting ready JSON.");
+            string stderr = string.Empty;
+            try
+            {
+                stderr = await stderrTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+            }
+            catch
+            {
+            }
+
+            string exitInfo = proc.HasExited ? $"exitCode={proc.ExitCode}" : "stillRunning";
+            throw new InvalidOperationException(
+                $"Maguire.Host CLI exited before emitting ready JSON ({exitInfo}). stderr: {stderr}");
         }
 
         using JsonDocument doc = JsonDocument.Parse(readyLine);

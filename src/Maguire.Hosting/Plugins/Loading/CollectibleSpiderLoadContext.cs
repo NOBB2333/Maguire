@@ -43,6 +43,17 @@ internal sealed class CollectibleSpiderLoadContext : AssemblyLoadContext
 
     public string EntryAssemblyPath { get; }
 
+    /// <summary>
+    /// Loads the plugin entry assembly (and optional matching portable PDB) via <see cref="AssemblyLoadContext.LoadFromStream(Stream, Stream?)"/>
+    /// so the OS never retains memory-mapped disk file locks on Windows during unload and directory cleanup.
+    /// </summary>
+    public Assembly LoadEntryAssembly(string entryAssemblyPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(entryAssemblyPath);
+        string fullPath = Path.GetFullPath(entryAssemblyPath);
+        return LoadAssemblyFromDiskStream(fullPath);
+    }
+
     protected override Assembly? Load(AssemblyName assemblyName)
     {
         string? name = assemblyName.Name;
@@ -69,11 +80,27 @@ internal sealed class CollectibleSpiderLoadContext : AssemblyLoadContext
 
         if (resolvedPath is not null)
         {
-            return LoadFromAssemblyPath(resolvedPath);
+            return LoadAssemblyFromDiskStream(resolvedPath);
         }
 
         // Delegate remaining BCL/shared runtime assemblies to AssemblyLoadContext.Default.
         return null;
+    }
+
+    private Assembly LoadAssemblyFromDiskStream(string assemblyPath)
+    {
+        byte[] peBytes = File.ReadAllBytes(assemblyPath);
+        using MemoryStream peStream = new(peBytes, writable: false);
+
+        string pdbPath = Path.ChangeExtension(assemblyPath, ".pdb");
+        if (File.Exists(pdbPath))
+        {
+            byte[] pdbBytes = File.ReadAllBytes(pdbPath);
+            using MemoryStream pdbStream = new(pdbBytes, writable: false);
+            return LoadFromStream(peStream, pdbStream);
+        }
+
+        return LoadFromStream(peStream);
     }
 
     protected override nint LoadUnmanagedDll(string unmanagedDllName)

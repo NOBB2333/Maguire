@@ -14,7 +14,7 @@ namespace Maguire.Persistence.Sqlite;
 /// and <c>cluster_partition</c> (<c>F04</c>). Enables multi-process parity across separate API and Worker processes
 /// sharing a SQLite file, matching <c>PostgresClusterCoordinator</c> fencing semantics.
 /// </summary>
-public sealed class SqliteClusterCoordinator : IClusterCoordinator, IAsyncDisposable
+public sealed class SqliteClusterCoordinator : IClusterCoordinator, IPlacementReservationStore, IAsyncDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -263,15 +263,14 @@ public sealed class SqliteClusterCoordinator : IClusterCoordinator, IAsyncDispos
         CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(leaseDuration, TimeSpan.Zero);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        string nowIso = FormatIso(now);
-        string leaseUntilIso = FormatIso(now.Add(leaseDuration));
 
         await _writeGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
             await using SqliteTransaction tx = await BeginImmediateTransactionAsync(conn, ct).ConfigureAwait(false);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string leaseUntilIso = FormatIso(now.Add(leaseDuration));
 
             bool workerValid = false;
             await using (SqliteCommand workerCmd = conn.CreateCommand())
@@ -388,14 +387,14 @@ public sealed class SqliteClusterCoordinator : IClusterCoordinator, IAsyncDispos
         CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(leaseExtension, TimeSpan.Zero);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        string leaseUntilIso = FormatIso(now.Add(leaseExtension));
 
         await _writeGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
             await using SqliteTransaction tx = await BeginImmediateTransactionAsync(conn, ct).ConfigureAwait(false);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string leaseUntilIso = FormatIso(now.Add(leaseExtension));
 
             bool workerValid = false;
             await using (SqliteCommand workerCmd = conn.CreateCommand())
@@ -530,6 +529,286 @@ public sealed class SqliteClusterCoordinator : IClusterCoordinator, IAsyncDispos
         }
 
         return list;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PlacementReservation?> TryReserveCapacityAsync(
+        WorkerIdentity worker,
+        int workerAvailableSlots,
+        int requestedSlots,
+        TimeSpan reservationTtl,
+        string operationId,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(requestedSlots);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(reservationTtl, TimeSpan.Zero);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        string opId = operationId.Trim();
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = await BeginImmediateTransactionAsync(conn, ct).ConfigureAwait(false);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string nowIso = FormatIso(now);
+            DateTimeOffset expiresAt = now + reservationTtl;
+            string expiresIso = FormatIso(expiresAt);
+
+            await using (SqliteCommand sweepCmd = conn.CreateCommand())
+            {
+                sweepCmd.Transaction = tx;
+                sweepCmd.CommandText = """
+                    DELETE FROM cluster_placement_reservation
+                    WHERE is_bound = 0
+                      AND expires_at_utc <= @now;
+                    """;
+                sweepCmd.Parameters.AddWithValue("@now", nowIso);
+                await sweepCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await using (SqliteCommand existingCmd = conn.CreateCommand())
+            {
+                existingCmd.Transaction = tx;
+                existingCmd.CommandText = """
+                    SELECT reservation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound
+                    FROM cluster_placement_reservation
+                    WHERE operation_id = @op_id;
+                    """;
+                existingCmd.Parameters.AddWithValue("@op_id", opId);
+                await using SqliteDataReader reader = await existingCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    PlacementReservation existing = new(
+                        reader.GetString(0),
+                        new WorkerIdentity(new WorkerId(reader.GetString(1)), reader.GetInt64(2)),
+                        reader.GetInt32(3),
+                        ParseIso(reader.GetString(4)),
+                        reader.GetInt32(5) != 0);
+                    await reader.CloseAsync().ConfigureAwait(false);
+                    await tx.CommitAsync(ct).ConfigureAwait(false);
+                    return existing;
+                }
+            }
+
+            long activeReserved = 0;
+            await using (SqliteCommand sumCmd = conn.CreateCommand())
+            {
+                sumCmd.Transaction = tx;
+                sumCmd.CommandText = """
+                    SELECT COALESCE(SUM(reserved_slots), 0)
+                    FROM cluster_placement_reservation
+                    WHERE worker_id = @worker_id
+                      AND worker_incarnation = @inc
+                      AND (is_bound = 1 OR expires_at_utc > @now);
+                    """;
+                sumCmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+                sumCmd.Parameters.AddWithValue("@inc", worker.Incarnation);
+                sumCmd.Parameters.AddWithValue("@now", nowIso);
+                object? scalar = await sumCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                activeReserved = scalar is long l ? l : Convert.ToInt64(scalar ?? 0L, CultureInfo.InvariantCulture);
+            }
+
+            if (workerAvailableSlots - activeReserved < requestedSlots)
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+
+            string reservationId = $"res-{Guid.NewGuid():N}";
+            await using (SqliteCommand insertCmd = conn.CreateCommand())
+            {
+                insertCmd.Transaction = tx;
+                insertCmd.CommandText = """
+                    INSERT INTO cluster_placement_reservation (
+                        reservation_id, operation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound, updated_at_utc)
+                    VALUES (
+                        @res_id, @op_id, @worker_id, @inc, @slots, @expires, 0, @now);
+                    """;
+                insertCmd.Parameters.AddWithValue("@res_id", reservationId);
+                insertCmd.Parameters.AddWithValue("@op_id", opId);
+                insertCmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
+                insertCmd.Parameters.AddWithValue("@inc", worker.Incarnation);
+                insertCmd.Parameters.AddWithValue("@slots", requestedSlots);
+                insertCmd.Parameters.AddWithValue("@expires", expiresIso);
+                insertCmd.Parameters.AddWithValue("@now", nowIso);
+                await insertCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return new PlacementReservation(reservationId, worker, requestedSlots, expiresAt, IsBound: false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PlacementReservation?> BindReservationAsync(
+        string reservationId,
+        string operationId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reservationId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = await BeginImmediateTransactionAsync(conn, ct).ConfigureAwait(false);
+            string nowIso = FormatIso(DateTimeOffset.UtcNow);
+
+            PlacementReservation? bound = null;
+            await using (SqliteCommand cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE cluster_placement_reservation
+                    SET is_bound = 1,
+                        updated_at_utc = @now
+                    WHERE reservation_id = @res_id
+                      AND operation_id = @op_id
+                      AND (is_bound = 1 OR expires_at_utc > @now)
+                    RETURNING reservation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound;
+                    """;
+                cmd.Parameters.AddWithValue("@now", nowIso);
+                cmd.Parameters.AddWithValue("@res_id", reservationId.Trim());
+                cmd.Parameters.AddWithValue("@op_id", operationId.Trim());
+
+                await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    bound = new PlacementReservation(
+                        reader.GetString(0),
+                        new WorkerIdentity(new WorkerId(reader.GetString(1)), reader.GetInt64(2)),
+                        reader.GetInt32(3),
+                        ParseIso(reader.GetString(4)),
+                        reader.GetInt32(5) != 0);
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return bound;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> ReleaseReservationAsync(
+        string reservationId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reservationId);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM cluster_placement_reservation WHERE reservation_id = @res_id;";
+            cmd.Parameters.AddWithValue("@res_id", reservationId.Trim());
+            int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return rows > 0;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<int> SweepExpiredReservationsAsync(CancellationToken ct = default)
+    {
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = await BeginImmediateTransactionAsync(conn, ct).ConfigureAwait(false);
+            string nowIso = FormatIso(DateTimeOffset.UtcNow);
+
+            int swept;
+            await using (SqliteCommand cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    DELETE FROM cluster_placement_reservation
+                    WHERE is_bound = 0
+                      AND expires_at_utc <= @now;
+                    """;
+                cmd.Parameters.AddWithValue("@now", nowIso);
+                swept = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return swept;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyDictionary<WorkerIdentity, int>> GetActiveReservedSlotsAsync(
+        CancellationToken ct = default)
+    {
+        string nowIso = FormatIso(DateTimeOffset.UtcNow);
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT worker_id, worker_incarnation, COALESCE(SUM(reserved_slots), 0)
+            FROM cluster_placement_reservation
+            WHERE is_bound = 1 OR expires_at_utc > @now
+            GROUP BY worker_id, worker_incarnation;
+            """;
+        cmd.Parameters.AddWithValue("@now", nowIso);
+
+        Dictionary<WorkerIdentity, int> result = [];
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            WorkerIdentity id = new(new WorkerId(reader.GetString(0)), reader.GetInt64(1));
+            result[id] = Convert.ToInt32(reader.GetInt64(2), CultureInfo.InvariantCulture);
+        }
+
+        return result;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<PlacementReservation?> GetReservationByOperationIdAsync(
+        string operationId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        string nowIso = FormatIso(DateTimeOffset.UtcNow);
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT reservation_id, worker_id, worker_incarnation, reserved_slots, expires_at_utc, is_bound
+            FROM cluster_placement_reservation
+            WHERE operation_id = @op_id
+              AND (is_bound = 1 OR expires_at_utc > @now);
+            """;
+        cmd.Parameters.AddWithValue("@op_id", operationId.Trim());
+        cmd.Parameters.AddWithValue("@now", nowIso);
+
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return new PlacementReservation(
+            reader.GetString(0),
+            new WorkerIdentity(new WorkerId(reader.GetString(1)), reader.GetInt64(2)),
+            reader.GetInt32(3),
+            ParseIso(reader.GetString(4)),
+            reader.GetInt32(5) != 0);
     }
 
     /// <inheritdoc />
