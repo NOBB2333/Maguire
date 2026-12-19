@@ -124,6 +124,11 @@ public sealed class ExecutorBackedSpiderClient : ISpiderClient
                 destination.WithHeader(name, values[^1]);
             }
         }
+
+        if (source.IsSigned && source.SignedHeaderNames.Count > 0)
+        {
+            destination.MarkSignedHeaders([.. source.SignedHeaderNames]);
+        }
     }
 }
 

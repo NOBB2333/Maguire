@@ -117,6 +117,8 @@ public static class RunStateMachine
 
             (RunState.Pausing, RunState.Paused) => true,
             (RunState.Pausing, RunState.Cancelling) => true,
+            (RunState.Pausing, RunState.Succeeded) => true,
+            (RunState.Pausing, RunState.CompletedWithErrors) => true,
             (RunState.Pausing, RunState.Failed) => true,
 
             (RunState.Paused, RunState.Running) => true,

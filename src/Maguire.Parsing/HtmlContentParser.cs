@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Globalization;
 using AngleSharp;
 using AngleSharp.Dom;
 using AngleSharp.Html.Dom;
@@ -5,6 +7,22 @@ using AngleSharp.Html.Parser;
 using Maguire.Abstractions.Ownership;
 
 namespace Maguire.Parsing;
+
+/// <summary>
+/// Options controlling HTML document size and CSS selector length limits.
+/// </summary>
+public sealed class HtmlParserOptions
+{
+    /// <summary>
+    /// Gets the maximum permitted HTML document payload size in bytes (defaults to 16 MiB).
+    /// </summary>
+    public long MaxDocumentBytes { get; init; } = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Gets the maximum permitted CSS selector length in characters (defaults to 1024).
+    /// </summary>
+    public int MaxSelectorLength { get; init; } = 1024;
+}
 
 /// <summary>
 /// Extension interface for evaluating read-only HTML fast-path extractors (e.g., <c>FastHtmlParser</c>)
@@ -24,23 +42,33 @@ public interface IHtmlFastReadOnlyExtractor
 }
 
 /// <summary>
-/// Parsed AngleSharp HTML5 DOM document wrapper providing strict CSS selector extraction and relative URI resolution.
+/// Parsed AngleSharp HTML5 DOM document wrapper providing strict CSS selector extraction,
+/// hardened <c>&lt;base href&gt;</c> handling, and strict <c>http</c>/<c>https</c> relative URI resolution.
 /// </summary>
 public sealed class HtmlDocumentResult : IDisposable
 {
     private readonly IHtmlDocument _document;
+    private readonly int _maxSelectorLength;
+    private readonly Uri? _effectiveBaseUri;
     private int _disposed;
 
-    internal HtmlDocumentResult(IHtmlDocument document, Uri? baseUri)
+    internal HtmlDocumentResult(IHtmlDocument document, Uri? baseUri, int maxSelectorLength = 1024)
     {
         _document = document;
+        _maxSelectorLength = maxSelectorLength;
         BaseUri = baseUri;
+        _effectiveBaseUri = ResolveEffectiveBaseUri(document, baseUri);
     }
 
     /// <summary>
-    /// Gets the optional base URI used to resolve relative links.
+    /// Gets the caller-supplied base URI when present.
     /// </summary>
     public Uri? BaseUri { get; }
+
+    /// <summary>
+    /// Gets the effective safe <c>http</c>/<c>https</c> base URI after applying any valid <c>&lt;base href&gt;</c> element.
+    /// </summary>
+    public Uri? EffectiveBaseUri => _effectiveBaseUri;
 
     /// <summary>
     /// Gets the document title when present.
@@ -49,7 +77,7 @@ public sealed class HtmlDocumentResult : IDisposable
 
     /// <summary>
     /// Selects the normalized text content of the first element matching <paramref name="cssSelector"/>,
-    /// or <see langword="null"/> if no element matches. Throws <see cref="FormatException"/> for invalid CSS syntax.
+    /// or <see langword="null"/> if no element matches. Throws <see cref="FormatException"/> for invalid or oversized CSS selectors.
     /// </summary>
     public string? SelectText(string cssSelector)
     {
@@ -59,7 +87,7 @@ public sealed class HtmlDocumentResult : IDisposable
 
     /// <summary>
     /// Selects the normalized text content of all elements matching <paramref name="cssSelector"/>.
-    /// Throws <see cref="FormatException"/> for invalid CSS syntax.
+    /// Throws <see cref="FormatException"/> for invalid or oversized CSS selectors.
     /// </summary>
     public IReadOnlyList<string> SelectAllText(string cssSelector)
     {
@@ -114,7 +142,8 @@ public sealed class HtmlDocumentResult : IDisposable
     }
 
     /// <summary>
-    /// Extracts link attributes and resolves relative URLs against <see cref="BaseUri"/>.
+    /// Extracts link attributes and resolves relative URLs against <see cref="EffectiveBaseUri"/>,
+    /// strictly allowing ONLY <c>http</c> and <c>https</c> resolved URIs.
     /// </summary>
     public IReadOnlyList<Uri> SelectResolvedLinks(string cssSelector = "a[href]", string attributeName = "href")
     {
@@ -127,42 +156,18 @@ public sealed class HtmlDocumentResult : IDisposable
         List<Uri> resolved = new(rawLinks.Count);
         foreach (string raw in rawLinks)
         {
-            string trimmed = raw.Trim();
-            if (string.IsNullOrEmpty(trimmed))
+            Uri? candidate = ResolveLink(_effectiveBaseUri, raw);
+            if (candidate is not null)
             {
-                continue;
-            }
-
-            if (BaseUri is not null)
-            {
-                if (Uri.TryCreate(BaseUri, trimmed, out Uri? combined) &&
-                    combined.IsAbsoluteUri &&
-                    IsAllowedLinkScheme(combined))
-                {
-                    resolved.Add(combined);
-                }
-            }
-            else if (!trimmed.StartsWith('/') &&
-                     Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? abs) &&
-                     IsAllowedLinkScheme(abs))
-            {
-                resolved.Add(abs);
+                resolved.Add(candidate);
             }
         }
 
         return resolved;
     }
 
-    private static bool IsAllowedLinkScheme(Uri uri) =>
-        !uri.IsFile &&
-        !uri.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase) &&
-        !uri.Scheme.Equals("javascript", StringComparison.OrdinalIgnoreCase) &&
-        !uri.Scheme.Equals("vbscript", StringComparison.OrdinalIgnoreCase) &&
-        !uri.Scheme.Equals("data", StringComparison.OrdinalIgnoreCase) &&
-        !uri.Scheme.Equals("mailto", StringComparison.OrdinalIgnoreCase);
-
     /// <summary>
-    /// Extracts multiple named fields using CSS selectors, failing explicitly on invalid selectors.
+    /// Extracts multiple named fields using CSS selectors, failing explicitly on invalid or oversized selectors.
     /// </summary>
     public IReadOnlyDictionary<string, string?> ExtractFields(IReadOnlyDictionary<string, string> fieldSelectors)
     {
@@ -189,7 +194,7 @@ public sealed class HtmlDocumentResult : IDisposable
     private IElement? QueryFirst(string cssSelector)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        ArgumentException.ThrowIfNullOrWhiteSpace(cssSelector);
+        ValidateSelector(cssSelector);
         try
         {
             return _document.QuerySelector(cssSelector);
@@ -203,7 +208,7 @@ public sealed class HtmlDocumentResult : IDisposable
     private IHtmlCollection<IElement> QueryAll(string cssSelector)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        ArgumentException.ThrowIfNullOrWhiteSpace(cssSelector);
+        ValidateSelector(cssSelector);
         try
         {
             return _document.QuerySelectorAll(cssSelector);
@@ -214,14 +219,139 @@ public sealed class HtmlDocumentResult : IDisposable
         }
     }
 
+    private void ValidateSelector(string cssSelector)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(cssSelector);
+        if (cssSelector.Length > _maxSelectorLength)
+        {
+            throw new FormatException(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"CSS selector length ({cssSelector.Length}) exceeds MaxSelectorLength ({_maxSelectorLength})."));
+        }
+    }
+
+    private static Uri? ResolveLink(Uri? effectiveBase, string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+
+        // Cross-platform handling for protocol-relative URLs (prevents Windows UNC file:// parsing).
+        if (trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            if (effectiveBase is null || !IsHttpOrHttps(effectiveBase))
+            {
+                return null;
+            }
+
+            string withScheme = string.Concat(effectiveBase.Scheme, ":", trimmed);
+            return Uri.TryCreate(withScheme, UriKind.Absolute, out Uri? protocolRelative) && IsHttpOrHttps(protocolRelative)
+                ? protocolRelative
+                : null;
+        }
+
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
+            trimmed.StartsWith(@"/\", StringComparison.Ordinal) ||
+            trimmed.StartsWith(@"\/", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.RelativeOrAbsolute, out Uri? parsed))
+        {
+            return null;
+        }
+
+        if (parsed.IsAbsoluteUri)
+        {
+            return IsHttpOrHttps(parsed) ? parsed : null;
+        }
+
+        if (effectiveBase is null || !IsHttpOrHttps(effectiveBase))
+        {
+            return null;
+        }
+
+        return Uri.TryCreate(effectiveBase, parsed, out Uri? combined) && IsHttpOrHttps(combined)
+            ? combined
+            : null;
+    }
+
+    private static Uri? ResolveEffectiveBaseUri(IHtmlDocument document, Uri? fallbackBaseUri)
+    {
+        Uri? safeFallback = fallbackBaseUri is not null && IsHttpOrHttps(fallbackBaseUri)
+            ? fallbackBaseUri
+            : null;
+
+        IElement? baseElement = document.QuerySelector("base[href]");
+        string? baseHref = baseElement?.GetAttribute("href");
+        if (string.IsNullOrWhiteSpace(baseHref))
+        {
+            return safeFallback;
+        }
+
+        string trimmed = baseHref.Trim();
+
+        // Cross-platform protocol-relative <base href="//cdn.example.com/dir/"> handling.
+        if (trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            if (safeFallback is null)
+            {
+                return null;
+            }
+
+            string withScheme = string.Concat(safeFallback.Scheme, ":", trimmed);
+            return Uri.TryCreate(withScheme, UriKind.Absolute, out Uri? protocolRelative) && IsHttpOrHttps(protocolRelative)
+                ? protocolRelative
+                : safeFallback;
+        }
+
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
+            trimmed.StartsWith(@"/\", StringComparison.Ordinal) ||
+            trimmed.StartsWith(@"\/", StringComparison.Ordinal))
+        {
+            return safeFallback;
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.RelativeOrAbsolute, out Uri? parsed))
+        {
+            if (parsed.IsAbsoluteUri)
+            {
+                // Reject non-HTTP(S) <base href> such as file:///etc/, javascript:..., ftp://...
+                return IsHttpOrHttps(parsed) ? parsed : safeFallback;
+            }
+
+            if (safeFallback is not null &&
+                Uri.TryCreate(safeFallback, parsed, out Uri? resolved) &&
+                IsHttpOrHttps(resolved))
+            {
+                return resolved;
+            }
+        }
+
+        return safeFallback;
+    }
+
+    private static bool IsHttpOrHttps(Uri uri) =>
+        uri.IsAbsoluteUri &&
+        !uri.IsFile &&
+        (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ||
+         uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase));
+
     private static string NormalizeText(string raw) => raw.Trim();
 }
 
 /// <summary>
 /// Standard HTML5 DOM parser backed by <c>AngleSharp</c> (<c>TECHNICAL-SPEC.md</c> §10.2, §10.4).
+/// Executes strictly offline (no default resource loader) with bounded document size and selector length guards.
 /// </summary>
 public sealed class HtmlContentParser : IDisposable
 {
+    private readonly HtmlParserOptions _options;
     private readonly IBrowsingContext _browsingContext;
     private readonly IHtmlParser _parser;
     private int _disposed;
@@ -229,8 +359,12 @@ public sealed class HtmlContentParser : IDisposable
     /// <summary>
     /// Initializes a new <see cref="HtmlContentParser"/>.
     /// </summary>
-    public HtmlContentParser()
+    public HtmlContentParser(HtmlParserOptions? options = null)
     {
+        _options = options ?? new HtmlParserOptions();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxDocumentBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxSelectorLength);
+
         _browsingContext = BrowsingContext.New(Configuration.Default);
         _parser = _browsingContext.GetService<IHtmlParser>()
             ?? throw new InvalidOperationException("AngleSharp IHtmlParser service is unavailable.");
@@ -264,13 +398,25 @@ public sealed class HtmlContentParser : IDisposable
         Uri? baseUri = null,
         CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ct.ThrowIfCancellationRequested();
+
+        if (utf8Bytes.Length > _options.MaxDocumentBytes)
+        {
+            throw new InvalidOperationException(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"HTML document size ({utf8Bytes.Length} bytes) exceeds MaxDocumentBytes ceiling ({_options.MaxDocumentBytes})."));
+        }
+
         using MemoryStream stream = new(utf8Bytes.ToArray(), writable: false);
-        return await ParseAsync(stream, baseUri, ct).ConfigureAwait(false);
+        IHtmlDocument document = await _parser.ParseDocumentAsync(stream, ct).ConfigureAwait(false);
+        return new HtmlDocumentResult(document, baseUri, _options.MaxSelectorLength);
     }
 
     /// <summary>
-    /// Parses a readable UTF-8 HTML <see cref="Stream"/> directly into an <see cref="HtmlDocumentResult"/>.
+    /// Parses a readable UTF-8 HTML <see cref="Stream"/> directly into an <see cref="HtmlDocumentResult"/>,
+    /// enforcing <see cref="HtmlParserOptions.MaxDocumentBytes"/> incrementally.
     /// </summary>
     public async ValueTask<HtmlDocumentResult> ParseAsync(
         Stream utf8Stream,
@@ -281,8 +427,17 @@ public sealed class HtmlContentParser : IDisposable
         ArgumentNullException.ThrowIfNull(utf8Stream);
         ct.ThrowIfCancellationRequested();
 
-        IHtmlDocument document = await _parser.ParseDocumentAsync(utf8Stream, ct).ConfigureAwait(false);
-        return new HtmlDocumentResult(document, baseUri);
+        if (utf8Stream.CanSeek && utf8Stream.Length > _options.MaxDocumentBytes)
+        {
+            throw new InvalidOperationException(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"HTML stream size ({utf8Stream.Length} bytes) exceeds MaxDocumentBytes ceiling ({_options.MaxDocumentBytes})."));
+        }
+
+        using BoundedHtmlReadStream bounded = new(utf8Stream, _options.MaxDocumentBytes);
+        IHtmlDocument document = await _parser.ParseDocumentAsync(bounded, ct).ConfigureAwait(false);
+        return new HtmlDocumentResult(document, baseUri, _options.MaxSelectorLength);
     }
 
     /// <inheritdoc />
@@ -291,6 +446,63 @@ public sealed class HtmlContentParser : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             _browsingContext.Dispose();
+        }
+    }
+
+    private sealed class BoundedHtmlReadStream(Stream inner, long maxBytes) : Stream
+    {
+        private long _totalRead;
+
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _totalRead; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int read = inner.Read(buffer, offset, count);
+            Account(read);
+            return read;
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            int read = inner.Read(buffer);
+            Account(read);
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            Account(read);
+            return read;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private void Account(int read)
+        {
+            if (read <= 0)
+            {
+                return;
+            }
+
+            _totalRead += read;
+            if (_totalRead > maxBytes)
+            {
+                throw new InvalidOperationException(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"HTML document stream exceeded MaxDocumentBytes ceiling ({maxBytes})."));
+            }
         }
     }
 }

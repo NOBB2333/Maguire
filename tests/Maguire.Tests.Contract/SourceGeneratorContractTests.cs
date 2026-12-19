@@ -311,6 +311,173 @@ public sealed class SourceGeneratorContractTests
         Assert.Contains(result.GeneratedFiles, static f => f.Contains("GeneratedSpiderPackageRegistration", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void Generator_Reports_MAG0004_On_Recursive_Forbidden_Operation_Input_Types()
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            using System.IO;
+            using System.Net.Http;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using Maguire.Sdk;
+            namespace TestAssembly;
+
+            public sealed class InnerWithClient
+            {
+                public HttpClient? Client { get; init; }
+            }
+
+            public sealed record NestedBadInput(InnerWithClient Nested);
+
+            public sealed class CyclicSafeNode
+            {
+                public string Name { get; init; } = string.Empty;
+                public CyclicSafeNode? Next { get; init; }
+            }
+
+            public sealed class PrimaryCtorCaptureBadInput(HttpClient client)
+            {
+                public string Describe() => client.BaseAddress?.Host ?? string.Empty;
+            }
+
+            [Spider("forbidden-inputs")]
+            public sealed class ForbiddenInputSpider : Spider
+            {
+                [SpiderOperation("op.stream.list")]
+                public ValueTask OpStreamList(List<Stream> input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+
+                [SpiderOperation("op.delegate.arr")]
+                public ValueTask OpDelegateArray(Action[] input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+
+                [SpiderOperation("op.nested.client")]
+                public ValueTask OpNestedClient(NestedBadInput input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+
+                [SpiderOperation("op.async.enum")]
+                public ValueTask OpAsyncEnum(IAsyncEnumerable<string> input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+
+                [SpiderOperation("op.task.input")]
+                public ValueTask OpTaskInput(Task<int> input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+
+                [SpiderOperation("op.dynamic.input")]
+                public ValueTask OpDynamicInput(dynamic input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+
+                [SpiderOperation("op.primaryctor.capture")]
+                public ValueTask OpPrimaryCtorCapture(PrimaryCtorCaptureBadInput input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+
+                [SpiderOperation("op.bad.return.stream")]
+                public ValueTask<Stream> OpBadReturnStream(SpiderContext ctx, CancellationToken ct) => ValueTask.FromResult<Stream>(Stream.Null);
+
+                [SpiderOperation("op.bad.return.nested")]
+                public Task<List<HttpClient>> OpBadReturnNested(SpiderContext ctx, CancellationToken ct) => Task.FromResult(new List<HttpClient>());
+
+                [SpiderOperation("op.cyclic.safe")]
+                public ValueTask OpCyclicSafe(CyclicSafeNode input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+            }
+            """;
+
+        GeneratorRunSummary result = RunGenerator(source);
+        Diagnostic[] mag0004 = result.GeneratorDiagnostics
+            .Where(static d => d.Id == "MAG0004" && d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+
+        // All 9 forbidden inputs/returns/primary-ctor captures rejected; CyclicSafeNode does NOT infinite-loop or falsely trigger!
+        Assert.Equal(9, mag0004.Length);
+        Assert.DoesNotContain(result.GeneratedFiles, static f => f.Contains("GeneratedSpiderPackageRegistration", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Generator_Incremental_Codegen_Pipeline_Caches_Across_Comment_And_Whitespace_Edits()
+    {
+        const string sourceV1 = """
+            using System.Threading;
+            using System.Threading.Tasks;
+            using Maguire.Sdk;
+            namespace TestAssembly;
+
+            public sealed record CacheInput(string Key);
+
+            [Spider("cache-spider")]
+            public sealed class CacheSpider : Spider
+            {
+                [SpiderOperation("cache.op")]
+                public ValueTask RunAsync(CacheInput input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+            }
+            """;
+
+        const string sourceV2 = """
+            // Added leading comment shifting every single line number down!
+
+
+            using System.Threading;
+            using System.Threading.Tasks;
+            using Maguire.Sdk;
+            namespace TestAssembly;
+
+            public sealed record CacheInput(string Key);
+
+            // Another comment right above the Spider attribute
+            [Spider("cache-spider")]
+            public sealed class CacheSpider : Spider
+            {
+                [SpiderOperation("cache.op")]
+                public ValueTask RunAsync(CacheInput input, SpiderContext ctx, CancellationToken ct) => ValueTask.CompletedTask;
+            }
+            """;
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<MetadataReference> references = BuildGeneratorReferences();
+        SyntaxTree tree1 = CSharpSyntaxTree.ParseText(sourceV1, path: "CacheSpider.cs", cancellationToken: ct);
+        CSharpCompilation compilation1 = CSharpCompilation.Create(
+            "Maguire.IncrementalCacheTest",
+            [tree1],
+            references,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+
+        ISourceGenerator generator = new MaguireRegistrationGenerator().AsSourceGenerator();
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            generators: [generator],
+            driverOptions: new GeneratorDriverOptions(IncrementalGeneratorOutputKind.None, trackIncrementalGeneratorSteps: true));
+
+        driver = driver.RunGenerators(compilation1, ct);
+
+        SyntaxTree tree2 = CSharpSyntaxTree.ParseText(sourceV2, path: "CacheSpider.cs", cancellationToken: ct);
+        CSharpCompilation compilation2 = compilation1.ReplaceSyntaxTree(tree1, tree2);
+        driver = driver.RunGenerators(compilation2, ct);
+
+        GeneratorDriverRunResult runResult2 = driver.GetRunResult();
+        GeneratorRunResult genResult2 = Assert.Single(runResult2.Results);
+
+        Assert.True(genResult2.TrackedSteps.TryGetValue("MaguireSpiderCodegenModel", out ImmutableArray<IncrementalGeneratorRunStep> modelSteps));
+        Assert.NotEmpty(modelSteps);
+        Assert.All(
+            modelSteps.SelectMany(static s => s.Outputs),
+            static output => Assert.True(
+                output.Reason is IncrementalStepRunReason.Cached or IncrementalStepRunReason.Unchanged,
+                $"Expected Cached/Unchanged on comment-only line shift, got {output.Reason}."));
+    }
+
+    private static List<MetadataReference> BuildGeneratorReferences()
+    {
+        HashSet<string> referencePaths = new(StringComparer.OrdinalIgnoreCase);
+        if (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") is string tpa)
+        {
+            foreach (string path in tpa.Split(Path.PathSeparator))
+            {
+                if (!string.IsNullOrWhiteSpace(path) &&
+                    !Path.GetFileName(path).StartsWith("Maguire.", StringComparison.OrdinalIgnoreCase))
+                {
+                    referencePaths.Add(path);
+                }
+            }
+        }
+
+        referencePaths.Add(typeof(RequestSpec).Assembly.Location);
+        referencePaths.Add(typeof(Spider).Assembly.Location);
+        return referencePaths.Select(static p => (MetadataReference)MetadataReference.CreateFromFile(p)).ToList();
+    }
+
     private static GeneratorRunSummary RunGenerator(string source)
     {
         SyntaxTree syntaxTree = CSharpSyntaxTree.ParseText(source);

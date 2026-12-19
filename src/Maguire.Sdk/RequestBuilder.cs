@@ -54,7 +54,7 @@ public static class Request
         JsonSerializerOptions? jsonOptions = null)
     {
         PersistenceContractValidator.ValidateOrThrow(jsonBody);
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(jsonBody, jsonOptions ?? SpiderJsonDefaults.Options);
+        byte[] bytes = SpiderJsonDefaults.SerializeToUtf8Bytes(jsonBody, jsonOptions);
         return Create(
             "POST",
             uri,
@@ -87,7 +87,7 @@ public static class Request
         JsonSerializerOptions? jsonOptions = null)
     {
         PersistenceContractValidator.ValidateOrThrow(jsonBody);
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(jsonBody, jsonOptions ?? SpiderJsonDefaults.Options);
+        byte[] bytes = SpiderJsonDefaults.SerializeToUtf8Bytes(jsonBody, jsonOptions);
         return Create(
             "PUT",
             uri,
@@ -155,7 +155,10 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
 {
     private readonly RequestTarget _target;
     private readonly Dictionary<string, IReadOnlyList<string>> _headers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ReadOnlyDictionary<string, IReadOnlyList<string>> _readOnlyHeaders;
     private readonly List<KeyValuePair<string, string>> _queryParams = [];
+    private readonly HashSet<string> _signedHeaders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ReadOnlySet<string> _readOnlySignedHeaders;
     private string _method = "GET";
     private string _pathOrUri;
     private RequestBodySpec _body = RequestBodySpec.Empty;
@@ -165,6 +168,7 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     private RetryPolicy _retryPolicy = RetryPolicy.Default;
     private DedupPolicy _dedupPolicy = DedupPolicy.Default;
     private string? _sessionAffinityKey;
+    private bool _isSigned;
 
     /// <summary>
     /// Initializes a new <see cref="RequestBuilder"/> bound to an already-admitted <see cref="RequestTarget"/>.
@@ -174,6 +178,8 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     {
         ArgumentNullException.ThrowIfNull(target);
         _target = target;
+        _readOnlyHeaders = new ReadOnlyDictionary<string, IReadOnlyList<string>>(_headers);
+        _readOnlySignedHeaders = new ReadOnlySet<string>(_signedHeaders);
         _pathOrUri = target.TargetPathOrUri ?? "/";
         _sessionAffinityKey = target.SessionId;
     }
@@ -194,9 +200,9 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     public string PathOrUri => _pathOrUri;
 
     /// <summary>
-    /// Gets the currently configured headers.
+    /// Gets a read-only view of the currently configured headers.
     /// </summary>
-    public IReadOnlyDictionary<string, IReadOnlyList<string>> Headers => _headers;
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> Headers => _readOnlyHeaders;
 
     /// <summary>
     /// Gets the currently configured body specification.
@@ -204,29 +210,50 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     public RequestBodySpec Body => _body;
 
     /// <summary>
-    /// Sets the HTTP method (e.g., <c>GET</c>, <c>POST</c>).
+    /// Gets a value indicating whether signed headers have been sealed on this builder.
+    /// </summary>
+    public bool IsSigned => _isSigned;
+
+    /// <summary>
+    /// Gets the read-only set of header names covered by the business signature.
+    /// </summary>
+    public IReadOnlyCollection<string> SignedHeaderNames => _readOnlySignedHeaders;
+
+    /// <summary>
+    /// Sets and validates the HTTP method token (RFC 9110; rejects CR/LF, whitespace, and control characters).
     /// </summary>
     public RequestBuilder WithMethod(string method)
     {
+        ThrowIfAlreadySigned("Cannot change HTTP method after marking request signed.");
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
-        _method = method.Trim().ToUpperInvariant();
+        _method = ValidateAndNormalizeMethod(method);
         return this;
     }
 
     /// <summary>
-    /// Sets the target relative path or URI (must satisfy <see cref="RequestTarget.AllowedOrigin"/>).
+    /// Sets the target relative path or URI (must satisfy <see cref="RequestTarget.AllowedOrigin"/> and must not
+    /// use protocol-relative or backslash-prefixed smuggling prefixes).
     /// </summary>
     public RequestBuilder WithUri(string pathOrUri)
     {
+        ThrowIfAlreadySigned("Cannot change request URI after marking request signed.");
         ArgumentException.ThrowIfNullOrWhiteSpace(pathOrUri);
-        Uri candidate = new(pathOrUri, UriKind.RelativeOrAbsolute);
+
+        string trimmed = pathOrUri.Trim();
+        if (IsSmugglingPrefix(trimmed))
+        {
+            throw new UnauthorizedAccessException(
+                "Protocol-relative or backslash-prefixed URI is forbidden post-admission because it can escape the admitted RequestTarget origin.");
+        }
+
+        Uri candidate = new(trimmed, UriKind.RelativeOrAbsolute);
         if (!_target.MatchesOrigin(candidate))
         {
             throw new UnauthorizedAccessException(
-                $"URI '{pathOrUri}' violates pre-admitted RequestTarget origin '{_target.AllowedOrigin}'.");
+                $"URI '{SanitizeUriForError(candidate)}' violates pre-admitted RequestTarget origin '{FormatOriginForError(_target.AllowedOrigin)}'.");
         }
 
-        _pathOrUri = pathOrUri.Trim();
+        _pathOrUri = trimmed;
         return this;
     }
 
@@ -237,7 +264,15 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(value);
-        _headers[name.Trim()] = [value];
+
+        string normalizedName = name.Trim();
+        if (ContainsCrLf(normalizedName) || ContainsCrLf(value))
+        {
+            throw new ArgumentException("HTTP header name and value must not contain CR or LF characters.");
+        }
+
+        ThrowIfHeaderSigned(normalizedName);
+        _headers[normalizedName] = [value];
         return this;
     }
 
@@ -246,6 +281,7 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     /// </summary>
     public RequestBuilder WithQuery(string name, string value)
     {
+        ThrowIfAlreadySigned("Cannot add query parameters after marking request signed.");
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(value);
         _queryParams.Add(new KeyValuePair<string, string>(name.Trim(), value));
@@ -253,11 +289,12 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     }
 
     /// <summary>
-    /// Sets a UTF-8 JSON body serialized with <see cref="SpiderJsonDefaults.Options"/>.
+    /// Sets a UTF-8 JSON body serialized with ALC-safe <see cref="SpiderJsonDefaults"/> options.
     /// </summary>
     public RequestBuilder WithJsonBody<T>(T payload, JsonSerializerOptions? jsonOptions = null)
     {
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload, jsonOptions ?? SpiderJsonDefaults.Options);
+        ThrowIfAlreadySigned("Cannot modify request body after marking request signed.");
+        byte[] bytes = SpiderJsonDefaults.SerializeToUtf8Bytes(payload, jsonOptions);
         _body = RequestBodySpec.FromUtf8Json(bytes);
         return this;
     }
@@ -267,6 +304,7 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     /// </summary>
     public RequestBuilder WithFormBody(IEnumerable<KeyValuePair<string, string>> fields)
     {
+        ThrowIfAlreadySigned("Cannot modify request body after marking request signed.");
         _body = RequestBodySpec.FromForm(fields);
         return this;
     }
@@ -276,6 +314,7 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     /// </summary>
     public RequestBuilder WithBytesBody(ReadOnlyMemory<byte> bytes, string contentType = "application/octet-stream")
     {
+        ThrowIfAlreadySigned("Cannot modify request body after marking request signed.");
         _body = RequestBodySpec.FromBytes(bytes, contentType);
         return this;
     }
@@ -285,6 +324,7 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     /// </summary>
     public RequestBuilder WithBody(RequestBodySpec body)
     {
+        ThrowIfAlreadySigned("Cannot modify request body after marking request signed.");
         ArgumentNullException.ThrowIfNull(body);
         _body = body;
         return this;
@@ -348,11 +388,43 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     }
 
     /// <summary>
+    /// Marks the specified header names as covered by the business signature and freezes method, URI, query,
+    /// body, and signed headers against further mutation (<c>02-DOWNLOADER.md</c> §3, D04).
+    /// </summary>
+    public RequestBuilder MarkSignedHeaders(params string[] headerNames)
+    {
+        ArgumentNullException.ThrowIfNull(headerNames);
+        if (headerNames.Length == 0)
+        {
+            throw new ArgumentException("At least one signed header name must be specified.", nameof(headerNames));
+        }
+
+        for (int i = 0; i < headerNames.Length; i++)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(headerNames[i], nameof(headerNames));
+            _signedHeaders.Add(headerNames[i].Trim());
+        }
+
+        _isSigned = true;
+        return this;
+    }
+
+    /// <summary>
     /// Builds an immutable <see cref="RequestSpec"/> snapshot from this builder.
     /// </summary>
     public RequestSpec BuildSpec()
     {
         Uri finalUri = BuildFinalUri();
+        if (!_target.MatchesOrigin(finalUri))
+        {
+            throw new UnauthorizedAccessException(
+                $"URI '{SanitizeUriForError(finalUri)}' violates pre-admitted RequestTarget origin '{FormatOriginForError(_target.AllowedOrigin)}'.");
+        }
+
+        IReadOnlyCollection<string> signedSnapshot = _signedHeaders.Count == 0
+            ? Array.Empty<string>()
+            : Array.AsReadOnly(_signedHeaders.ToArray());
+
         return new RequestSpec(
             method: _method,
             requestUri: finalUri,
@@ -364,7 +436,11 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
             timeout: _timeout,
             retryPolicy: _retryPolicy,
             dedupPolicy: _dedupPolicy,
-            sessionAffinityKey: _sessionAffinityKey);
+            sessionAffinityKey: _sessionAffinityKey)
+        {
+            IsSigned = _isSigned,
+            SignedHeaderNames = signedSnapshot,
+        };
     }
 
     /// <summary>
@@ -382,14 +458,23 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
         if (!_target.MatchesOrigin(resolved))
         {
             throw new UnauthorizedAccessException(
-                $"Resolved URI '{resolved}' violates pre-admitted RequestTarget origin '{_target.AllowedOrigin}'.");
+                $"Resolved URI '{SanitizeUriForError(resolved)}' violates pre-admitted RequestTarget origin '{FormatOriginForError(_target.AllowedOrigin)}'.");
+        }
+
+        Dictionary<string, IReadOnlyList<string>> copiedHeaders = new(_headers.Count, StringComparer.OrdinalIgnoreCase);
+        foreach ((string key, IReadOnlyList<string> values) in _headers)
+        {
+            copiedHeaders[key] = Array.AsReadOnly(values.ToArray());
         }
 
         IReadOnlyDictionary<string, IReadOnlyList<string>> frozenHeaders =
-            new ReadOnlyDictionary<string, IReadOnlyList<string>>(
-                new Dictionary<string, IReadOnlyList<string>>(_headers, StringComparer.OrdinalIgnoreCase));
+            new ReadOnlyDictionary<string, IReadOnlyList<string>>(copiedHeaders);
 
-        return new PreparedRequest(spec, _target, resolved, frozenHeaders, _body, preparedAtUtc);
+        return new PreparedRequest(spec, _target, resolved, frozenHeaders, _body, preparedAtUtc)
+        {
+            IsSigned = spec.IsSigned,
+            SignedHeaderNames = spec.SignedHeaderNames,
+        };
     }
 
     private Uri BuildFinalUri()
@@ -403,15 +488,28 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
         string basePart = fragmentIndex >= 0 ? _pathOrUri[..fragmentIndex] : _pathOrUri;
         string fragmentPart = fragmentIndex >= 0 ? _pathOrUri[fragmentIndex..] : string.Empty;
 
-        StringBuilder sb = new(basePart);
-        char separator = basePart.Contains('?', StringComparison.Ordinal) ? '&' : '?';
+        StringBuilder sb = new(basePart.Length + (_queryParams.Count * 24) + fragmentPart.Length);
+        sb.Append(basePart);
+
+        bool hasQuery = basePart.Contains('?', StringComparison.Ordinal);
+        bool endsWithSeparator = basePart.Length > 0 && (basePart[^1] == '?' || basePart[^1] == '&');
+
         foreach ((string key, string value) in _queryParams)
         {
-            sb.Append(separator);
+            if (!hasQuery)
+            {
+                sb.Append('?');
+                hasQuery = true;
+            }
+            else if (!endsWithSeparator)
+            {
+                sb.Append('&');
+            }
+
+            endsWithSeparator = false;
             sb.Append(Uri.EscapeDataString(key));
             sb.Append('=');
             sb.Append(Uri.EscapeDataString(value));
-            separator = '&';
         }
 
         if (fragmentPart.Length > 0)
@@ -420,6 +518,73 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
         }
 
         return new Uri(sb.ToString(), UriKind.RelativeOrAbsolute);
+    }
+
+    private void ThrowIfHeaderSigned(string headerName)
+    {
+        if (_signedHeaders.Contains(headerName))
+        {
+            throw new InvalidOperationException(
+                $"Cannot modify signed header '{headerName}' after MarkSignedHeaders has been called.");
+        }
+    }
+
+    private void ThrowIfAlreadySigned(string message)
+    {
+        if (_isSigned)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+
+    private static string ValidateAndNormalizeMethod(string method)
+    {
+        for (int i = 0; i < method.Length; i++)
+        {
+            char c = method[i];
+            if (!IsHttpTokenChar(c))
+            {
+                throw new ArgumentException("Invalid HTTP method token.", nameof(method));
+            }
+        }
+
+        return method.ToUpperInvariant();
+    }
+
+    private static bool IsHttpTokenChar(char c) =>
+        (c is >= 'A' and <= 'Z') ||
+        (c is >= 'a' and <= 'z') ||
+        (c is >= '0' and <= '9') ||
+        c is '!' or '#' or '$' or '%' or '&' or '\'' or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~';
+
+    private static bool ContainsCrLf(string text) =>
+        text.IndexOfAny(['\r', '\n']) >= 0;
+
+    private static bool IsSmugglingPrefix(string raw) =>
+        raw.StartsWith("//", StringComparison.Ordinal) ||
+        raw.StartsWith(@"\\", StringComparison.Ordinal) ||
+        raw.StartsWith(@"/\", StringComparison.Ordinal) ||
+        raw.StartsWith(@"\/", StringComparison.Ordinal);
+
+    private static string FormatOriginForError(Uri? origin) =>
+        origin is null ? "<none>" : $"{origin.Scheme}://{origin.IdnHost}:{origin.Port}";
+
+    private static string SanitizeUriForError(Uri uri)
+    {
+        if (!uri.IsAbsoluteUri)
+        {
+            string raw = uri.OriginalString;
+            int cut = raw.IndexOfAny(['?', '#']);
+            return cut >= 0 ? raw[..cut] : raw;
+        }
+
+        if (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{uri.Scheme}://{uri.IdnHost}:{uri.Port}{uri.AbsolutePath}";
+        }
+
+        return $"{uri.Scheme}:<redacted>";
     }
 
     IPostAdmissionRequestBuilder IPostAdmissionRequestBuilder.WithMethod(string method) => WithMethod(method);
@@ -433,4 +598,5 @@ public sealed class RequestBuilder : IPostAdmissionRequestBuilder
     IPostAdmissionRequestBuilder IPostAdmissionRequestBuilder.WithRetryPolicy(RetryPolicy retryPolicy) => WithRetryPolicy(retryPolicy);
     IPostAdmissionRequestBuilder IPostAdmissionRequestBuilder.WithDedupPolicy(DedupPolicy dedupPolicy) => WithDedupPolicy(dedupPolicy);
     IPostAdmissionRequestBuilder IPostAdmissionRequestBuilder.WithSessionAffinity(string? sessionAffinityKey) => WithSessionAffinity(sessionAffinityKey);
+    IPostAdmissionRequestBuilder IPostAdmissionRequestBuilder.MarkSignedHeaders(params string[] headerNames) => MarkSignedHeaders(headerNames);
 }

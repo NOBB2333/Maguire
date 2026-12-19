@@ -110,9 +110,13 @@ public sealed class LifecycleStateMachineTests
         p = PluginStateMachine.Transition(p, PluginLifecycleState.UnloadFailed);
         p = PluginStateMachine.Transition(p, PluginLifecycleState.Unloading);
         p = PluginStateMachine.Transition(p, PluginLifecycleState.Unloaded);
-        Assert.True(PluginStateMachine.IsTerminal(p));
+        Assert.False(PluginStateMachine.IsTerminal(p));
+        Assert.True(PluginStateMachine.IsTerminal(PluginLifecycleState.ValidationFailed));
+        Assert.True(PluginStateMachine.IsTerminal(PluginLifecycleState.LoadFailed));
         Assert.Throws<InvalidStateTransitionException>(() =>
             PluginStateMachine.Transition(PluginLifecycleState.Unloaded, PluginLifecycleState.Active));
+        p = PluginStateMachine.Transition(p, PluginLifecycleState.Loaded);
+        Assert.Equal(PluginLifecycleState.Loaded, p);
 
         // RebalanceStateMachine (TECHNICAL-SPEC.md §12.4)
         RebalancePhase g = RebalancePhase.Active;

@@ -71,6 +71,55 @@ public sealed class RuntimeTelemetry : IDisposable
     public long ObserverErrorCount => Interlocked.Read(ref _observerErrorCount);
 
     /// <summary>
+    /// Starts a W3C <see cref="Activity"/> span on <see cref="ActivitySource"/> for the observed execution stage
+    /// using strictly low-cardinality tags (<c>maguire.stage</c>). Returns <see langword="null"/> when no listener is sampling.
+    /// </summary>
+    public Activity? StartActivity(in ExecutionInfo info)
+    {
+        ActivityKind kind = info.Stage == ExecutionStage.PhysicalRequest
+            ? ActivityKind.Client
+            : ActivityKind.Internal;
+        Activity? activity = _activitySource.StartActivity(GetActivityName(info.Stage), kind);
+        if (activity is not null)
+        {
+            activity.SetTag("maguire.stage", ToStageTag(info.Stage));
+        }
+
+        return activity;
+    }
+
+    /// <summary>
+    /// Completes and disposes a previously started W3C <see cref="Activity"/> span using strictly low-cardinality
+    /// completion tags (<c>maguire.outcome</c>, <c>maguire.wait_reason</c>).
+    /// </summary>
+    public void StopActivity(Activity? activity, in ExecutionOutcome outcome)
+    {
+        if (activity is null)
+        {
+            return;
+        }
+
+        try
+        {
+            activity.SetTag("maguire.outcome", ToOutcomeTag(outcome.Outcome));
+            activity.SetTag("maguire.wait_reason", ToWaitReasonTag(outcome.WaitReason));
+
+            if (outcome.Outcome is ExecutionOutcomeKind.Failed or ExecutionOutcomeKind.Rejected or ExecutionOutcomeKind.LeaseLost)
+            {
+                activity.SetStatus(ActivityStatusCode.Error, outcome.ErrorCategory);
+            }
+            else
+            {
+                activity.SetStatus(ActivityStatusCode.Ok);
+            }
+        }
+        finally
+        {
+            activity.Dispose();
+        }
+    }
+
+    /// <summary>
     /// Records the start of an observed execution stage using only the low-cardinality <c>stage</c> tag.
     /// </summary>
     public void RecordStarted(ExecutionStage stage)
@@ -122,6 +171,14 @@ public sealed class RuntimeTelemetry : IDisposable
         _activitySource.Dispose();
         _meter.Dispose();
     }
+
+    internal static string GetActivityName(ExecutionStage stage) => stage switch
+    {
+        ExecutionStage.Run => "maguire.run",
+        ExecutionStage.TaskAttempt => "maguire.task_attempt",
+        ExecutionStage.PhysicalRequest => "maguire.physical_request",
+        _ => "maguire.unknown",
+    };
 
     private static string ToStageTag(ExecutionStage stage) => stage switch
     {

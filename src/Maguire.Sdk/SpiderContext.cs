@@ -72,7 +72,7 @@ public sealed class SpiderSeedContext
     public T? ReadInput<T>(JsonSerializerOptions? jsonOptions = null) =>
         SeedInputUtf8Json.IsEmpty
             ? default
-            : JsonSerializer.Deserialize<T>(SeedInputUtf8Json.Span, jsonOptions ?? SpiderJsonDefaults.Options);
+            : JsonSerializer.Deserialize<T>(SeedInputUtf8Json.Span, jsonOptions ?? SpiderJsonDefaults.ForType<T>());
 
     /// <summary>
     /// Streams typed seed input elements from a JSON array payload.
@@ -85,7 +85,7 @@ public sealed class SpiderSeedContext
             yield break;
         }
 
-        T[]? items = JsonSerializer.Deserialize<T[]>(SeedInputUtf8Json.Span, SpiderJsonDefaults.Options);
+        T[]? items = JsonSerializer.Deserialize<T[]>(SeedInputUtf8Json.Span, SpiderJsonDefaults.ForType<T[]>());
         if (items is null)
         {
             yield break;
@@ -240,7 +240,7 @@ public sealed class SpiderContext
         cancellationToken.ThrowIfCancellationRequested();
         PersistenceContractValidator.ValidateOrThrow(result);
 
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(result, SpiderJsonDefaults.ForType<T>());
+        byte[] payload = SpiderJsonDefaults.SerializeToUtf8Bytes(result);
         string schemaId = typeof(T).FullName ?? typeof(T).Name;
         _effectsBuilder.AddResult(new ResultEffect(schemaId, payload, businessKey, idempotencyKey));
         return ValueTask.CompletedTask;
@@ -297,7 +297,7 @@ public sealed class SpiderContext
         ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
         PersistenceContractValidator.ValidateOrThrow(input);
 
-        byte[] inputBytes = JsonSerializer.SerializeToUtf8Bytes(input, SpiderJsonDefaults.ForType<TInput>());
+        byte[] inputBytes = SpiderJsonDefaults.SerializeToUtf8Bytes(input);
         string schemaId = typeof(TInput).FullName ?? typeof(TInput).Name;
 
         string trimmedOpId = operationId.Trim();
@@ -422,7 +422,7 @@ public sealed class SpiderContext
         ArgumentException.ThrowIfNullOrWhiteSpace(eventType);
         PersistenceContractValidator.ValidateOrThrow(payload);
 
-        byte[] payloadBytes = JsonSerializer.SerializeToUtf8Bytes(payload, SpiderJsonDefaults.ForType<TPayload>());
+        byte[] payloadBytes = SpiderJsonDefaults.SerializeToUtf8Bytes(payload);
         EventId eventId = new(_nextEventId());
         _effectsBuilder.AddDomainEvent(new DomainEventEffect(eventId, eventType.Trim(), payloadBytes, DateTimeOffset.UtcNow));
         return ValueTask.CompletedTask;
@@ -442,7 +442,7 @@ public sealed class SpiderContext
         ArgumentOutOfRangeException.ThrowIfNegative(sequenceNumber);
         PersistenceContractValidator.ValidateOrThrow(state);
 
-        byte[] stateBytes = JsonSerializer.SerializeToUtf8Bytes(state, SpiderJsonDefaults.ForType<TState>());
+        byte[] stateBytes = SpiderJsonDefaults.SerializeToUtf8Bytes(state);
         _effectsBuilder.AddCheckpoint(new CheckpointEffect(cursorName.Trim(), stateBytes, sequenceNumber));
         return ValueTask.CompletedTask;
     }

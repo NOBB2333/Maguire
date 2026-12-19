@@ -42,6 +42,7 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
     private readonly StoredObjectRef? _storedRef;
     private readonly Action<long>? _onBytesReleased;
     private readonly long _reservedBytes;
+    private readonly bool _clearOnDispose;
     private int _consumed;
     private int _disposed;
     private int _releaseInvoked;
@@ -54,7 +55,8 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
         long? knownLength,
         StoredObjectRef? storedRef,
         Action<long>? onBytesReleased,
-        long reservedBytes)
+        long reservedBytes,
+        bool clearOnDispose = false)
     {
         Kind = kind;
         _memoryOwner = memoryOwner;
@@ -64,6 +66,7 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
         _storedRef = storedRef;
         _onBytesReleased = onBytesReleased;
         _reservedBytes = reservedBytes;
+        _clearOnDispose = clearOnDispose;
     }
 
     /// <summary>
@@ -80,6 +83,11 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
     /// Gets the reserved byte-budget amount tracked for release on disposal.
     /// </summary>
     public long ReservedBytes => _reservedBytes;
+
+    /// <summary>
+    /// Gets a value indicating whether the underlying owned memory buffer is zeroed before disposal.
+    /// </summary>
+    public bool ClearOnDispose => _clearOnDispose;
 
     /// <summary>
     /// Gets a value indicating whether ownership of the body payload has already been consumed or transferred.
@@ -152,20 +160,44 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
     /// <param name="owner">Pooled or owned memory buffer.</param>
     /// <param name="length">Actual valid payload length within <paramref name="owner"/>.</param>
     /// <param name="onBytesReleased">Optional byte-credit release callback invoked once on disposal.</param>
-    /// <param name="reservedBytes">Optional reserved byte count (defaults to rented capacity).</param>
+    /// <param name="reservedBytes">Optional reserved byte count (defaults to rented capacity; must be at least <paramref name="owner"/> capacity).</param>
     /// <returns>A buffered <see cref="ResponseBody"/>.</returns>
     public static ResponseBody FromMemoryOwner(
         IMemoryOwner<byte> owner,
         int length,
         Action<long>? onBytesReleased = null,
-        long? reservedBytes = null)
+        long? reservedBytes = null) =>
+        FromMemoryOwner(owner, length, onBytesReleased, reservedBytes, clearOnDispose: false);
+
+    /// <summary>
+    /// Creates a buffered <see cref="ResponseBody"/> taking ownership of an <see cref="IMemoryOwner{T}"/>,
+    /// optionally zeroing the underlying buffer before disposing <paramref name="owner"/>.
+    /// </summary>
+    /// <param name="owner">Pooled or owned memory buffer.</param>
+    /// <param name="length">Actual valid payload length within <paramref name="owner"/>.</param>
+    /// <param name="onBytesReleased">Optional byte-credit release callback invoked once on disposal.</param>
+    /// <param name="reservedBytes">Optional reserved byte count (defaults to rented capacity; must be at least <paramref name="owner"/> capacity).</param>
+    /// <param name="clearOnDispose">Whether to zero the underlying buffer before disposing <paramref name="owner"/>.</param>
+    /// <returns>A buffered <see cref="ResponseBody"/>.</returns>
+    public static ResponseBody FromMemoryOwner(
+        IMemoryOwner<byte> owner,
+        int length,
+        Action<long>? onBytesReleased,
+        long? reservedBytes,
+        bool clearOnDispose)
     {
         ArgumentNullException.ThrowIfNull(owner);
-        long bytesToRelease = reservedBytes ?? owner.Memory.Length;
-        if (length < 0 || length > owner.Memory.Length)
+        int ownerCapacity = owner.Memory.Length;
+        long bytesToRelease = reservedBytes ?? ownerCapacity;
+        if (length < 0 || length > ownerCapacity)
         {
             try
             {
+                if (clearOnDispose)
+                {
+                    owner.Memory.Span.Clear();
+                }
+
                 owner.Dispose();
             }
             finally
@@ -176,18 +208,26 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
             throw new ArgumentOutOfRangeException(nameof(length), "Payload length must be within owner memory capacity.");
         }
 
-        if (bytesToRelease < 0)
+        if (bytesToRelease < ownerCapacity)
         {
             try
             {
+                if (clearOnDispose)
+                {
+                    owner.Memory.Span.Clear();
+                }
+
                 owner.Dispose();
             }
             finally
             {
-                onBytesReleased?.Invoke(0);
+                onBytesReleased?.Invoke(Math.Max(0, bytesToRelease));
             }
 
-            throw new ArgumentOutOfRangeException(nameof(reservedBytes));
+            throw new ArgumentOutOfRangeException(
+                nameof(reservedBytes),
+                reservedBytes,
+                $"ReservedBytes ({bytesToRelease}) must be at least owner memory capacity ({ownerCapacity}).");
         }
 
         return new ResponseBody(
@@ -198,7 +238,8 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
             knownLength: length,
             storedRef: null,
             onBytesReleased: onBytesReleased,
-            reservedBytes: bytesToRelease);
+            reservedBytes: bytesToRelease,
+            clearOnDispose: clearOnDispose);
     }
 
     /// <summary>
@@ -346,8 +387,7 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
 
         try
         {
-            _memoryOwner?.Dispose();
-            _memoryOwner = null;
+            DisposeMemoryOwner();
             _bufferedSlice = ReadOnlyMemory<byte>.Empty;
 
             _stream?.Dispose();
@@ -369,8 +409,7 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
 
         try
         {
-            _memoryOwner?.Dispose();
-            _memoryOwner = null;
+            DisposeMemoryOwner();
             _bufferedSlice = ReadOnlyMemory<byte>.Empty;
 
             if (_stream is not null)
@@ -397,6 +436,28 @@ public sealed class ResponseBody : IAsyncDisposable, IDisposable
         if (Interlocked.CompareExchange(ref _consumed, 1, 0) != 0)
         {
             throw new InvalidOperationException("ResponseBody ownership has already been consumed or transferred.");
+        }
+    }
+
+    private void DisposeMemoryOwner()
+    {
+        IMemoryOwner<byte>? owner = _memoryOwner;
+        _memoryOwner = null;
+        if (owner is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_clearOnDispose)
+            {
+                owner.Memory.Span.Clear();
+            }
+        }
+        finally
+        {
+            owner.Dispose();
         }
     }
 

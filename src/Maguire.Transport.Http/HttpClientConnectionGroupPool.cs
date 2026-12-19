@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 
@@ -56,14 +56,38 @@ public sealed class HttpTransportOptions
     public TimeSpan ReadIdleTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// Gets the automatic decompression methods applied by <see cref="SocketsHttpHandler"/>.
+    /// Gets the automatic decompression setting for <see cref="SocketsHttpHandler"/>.
+    /// Defaults to <see cref="DecompressionMethods.None"/> because <see cref="HttpTransport"/> applies
+    /// bounded decompression (<see cref="MaxDecompressedBytes"/> and <see cref="MaxDecompressionRatio"/>)
+    /// to prevent zip-bomb memory exhaustion.
     /// </summary>
-    public DecompressionMethods AutomaticDecompression { get; init; } =
-        DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli;
+    public DecompressionMethods AutomaticDecompression { get; init; } = DecompressionMethods.None;
+
+    /// <summary>
+    /// Gets the hard upper bound on decompressed bytes produced from a compressed HTTP response (defaults to 64 MiB).
+    /// </summary>
+    public long MaxDecompressedBytes { get; init; } = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// Gets the maximum allowed decompressed-to-compressed expansion ratio before aborting as a decompression bomb (defaults to 20x).
+    /// </summary>
+    public double MaxDecompressionRatio { get; init; } = 20.0;
+
+    /// <summary>
+    /// Gets the minimum decompressed byte threshold before enforcing <see cref="MaxDecompressionRatio"/> so tiny legitimate
+    /// responses are not false-flagged (defaults to 16 KiB).
+    /// </summary>
+    public long MinDecompressionRatioCheckBytes { get; init; } = 16 * 1024;
+
+    /// <summary>
+    /// Gets a value indicating whether rented pooled buffers should be zeroed on return/disposal (defaults to <see langword="true"/>).
+    /// </summary>
+    public bool ClearSensitiveBuffersOnDispose { get; init; } = true;
 }
 
 /// <summary>
-/// Isolation key partitioning pooled <see cref="SocketsHttpHandler"/> instances (<c>02-DOWNLOADER.md</c> §4).
+/// Isolation key partitioning pooled <see cref="SocketsHttpHandler"/> instances across origin, tenant,
+/// authorization scope, session, proxy, and TLS profile (<c>02-DOWNLOADER.md</c> §4).
 /// </summary>
 public readonly record struct ConnectionGroupKey(
     string Scheme,
@@ -71,16 +95,21 @@ public readonly record struct ConnectionGroupKey(
     int Port,
     string AuthorizationScope,
     string ProxyUri,
-    string TlsProfileId)
+    string TlsProfileId,
+    string TenantId = "",
+    string SessionId = "")
 {
     /// <summary>
-    /// Creates a normalized <see cref="ConnectionGroupKey"/>.
+    /// Creates a normalized <see cref="ConnectionGroupKey"/> isolating connection pools by origin,
+    /// authorization scope, tenant, session, proxy, and TLS profile.
     /// </summary>
     public static ConnectionGroupKey Create(
         Uri uri,
         string authorizationScope,
         Uri? proxyUri = null,
-        string tlsProfileId = "default")
+        string tlsProfileId = "default",
+        string? tenantId = null,
+        string? sessionId = null)
     {
         ArgumentNullException.ThrowIfNull(uri);
         ArgumentException.ThrowIfNullOrWhiteSpace(authorizationScope);
@@ -88,11 +117,13 @@ public readonly record struct ConnectionGroupKey(
 
         return new ConnectionGroupKey(
             uri.Scheme.ToLowerInvariant(),
-            uri.Host.Trim('[', ']').ToLowerInvariant(),
+            uri.IdnHost.Trim('[', ']').ToLowerInvariant(),
             uri.Port,
             authorizationScope.Trim().ToLowerInvariant(),
             proxyUri?.AbsoluteUri.ToLowerInvariant() ?? string.Empty,
-            tlsProfileId.Trim().ToLowerInvariant());
+            tlsProfileId.Trim().ToLowerInvariant(),
+            string.IsNullOrWhiteSpace(tenantId) ? string.Empty : tenantId.Trim().ToLowerInvariant(),
+            string.IsNullOrWhiteSpace(sessionId) ? string.Empty : sessionId.Trim());
     }
 }
 
@@ -101,92 +132,146 @@ public readonly record struct ConnectionGroupKey(
 /// </summary>
 public sealed class ConnectionGroupLease : IDisposable
 {
-    private readonly HttpClientConnectionGroupPool.PooledInvokerEntry _entry;
+    private readonly Action _onRelease;
     private int _disposed;
 
-    internal ConnectionGroupLease(HttpClientConnectionGroupPool.PooledInvokerEntry entry)
+    internal ConnectionGroupLease(HttpMessageInvoker invoker, Action onRelease)
     {
-        _entry = entry;
+        Invoker = invoker;
+        _onRelease = onRelease;
     }
 
     /// <summary>
     /// Gets the leased <see cref="HttpMessageInvoker"/>.
     /// </summary>
-    public HttpMessageInvoker Invoker => _entry.Invoker;
+    public HttpMessageInvoker Invoker { get; }
 
     /// <inheritdoc />
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _entry.Release();
+            _onRelease();
         }
     }
 }
 
 /// <summary>
-/// Bounded pool of <see cref="HttpMessageInvoker"/> / <see cref="SocketsHttpHandler"/> connection groups
-/// enforcing <c>UseCookies = false</c>, <c>AllowAutoRedirect = false</c>, idle eviction, and SSRF-safe TCP connect validation.
+/// Bounded O(1) LRU pool of <see cref="HttpMessageInvoker"/> / <see cref="SocketsHttpHandler"/> connection groups
+/// enforcing <c>UseCookies = false</c>, <c>AllowAutoRedirect = false</c>, <c>AutomaticDecompression = None</c>,
+/// idle/LRU eviction with ref-counted safe disposal, and multi-IP SSRF-safe TCP connect validation.
 /// </summary>
 public sealed class HttpClientConnectionGroupPool : IDisposable
 {
     private readonly HttpTransportOptions _options;
     private readonly EndpointSecurityValidator _securityValidator;
-    private readonly ConcurrentDictionary<ConnectionGroupKey, Lazy<PooledInvokerEntry>> _groups = new();
-    private readonly Lock _evictionGate = new();
-    private int _disposed;
+    private readonly Func<string, CancellationToken, ValueTask<IPAddress[]>>? _dnsResolver;
+    private readonly Lock _gate = new();
+    private readonly Dictionary<ConnectionGroupKey, LinkedListNode<PooledInvokerEntry>> _entries = new();
+    private readonly LinkedList<PooledInvokerEntry> _lru = new();
+    private bool _disposed;
 
     /// <summary>
     /// Initializes a new <see cref="HttpClientConnectionGroupPool"/>.
     /// </summary>
     public HttpClientConnectionGroupPool(
         HttpTransportOptions? options = null,
-        EndpointSecurityValidator? securityValidator = null)
+        EndpointSecurityValidator? securityValidator = null,
+        Func<string, CancellationToken, ValueTask<IPAddress[]>>? dnsResolver = null)
     {
         _options = options ?? new HttpTransportOptions();
-        _securityValidator = securityValidator ?? new EndpointSecurityValidator();
+        _securityValidator = securityValidator ?? new EndpointSecurityValidator(dnsResolver: dnsResolver);
+        _dnsResolver = dnsResolver;
 
         if (_options.MaxConnectionGroups <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "MaxConnectionGroups must be positive.");
+        }
+
+        if (_options.MaxDecompressedBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxDecompressedBytes must be positive.");
+        }
+
+        if (double.IsNaN(_options.MaxDecompressionRatio) ||
+            double.IsInfinity(_options.MaxDecompressionRatio) ||
+            _options.MaxDecompressionRatio < 1.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxDecompressionRatio must be finite and at least 1.0.");
         }
     }
 
     /// <summary>
     /// Gets the current number of active connection groups in the pool.
     /// </summary>
-    public int GroupCount => _groups.Count;
+    public int GroupCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _entries.Count;
+            }
+        }
+    }
 
     /// <summary>
-    /// Acquires a refcounted <see cref="ConnectionGroupLease"/> for <paramref name="key"/>.
+    /// Acquires a ref-counted <see cref="ConnectionGroupLease"/> for <paramref name="key"/> in O(1) amortized time.
     /// </summary>
     public ConnectionGroupLease AcquireLease(ConnectionGroupKey key)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        List<PooledInvokerEntry>? toDispose = null;
+        PooledInvokerEntry entry;
 
-        while (true)
+        lock (_gate)
         {
-            Lazy<PooledInvokerEntry> lazyEntry = _groups.GetOrAdd(
-                key,
-                static (k, self) => new Lazy<PooledInvokerEntry>(
-                    () => self.CreateEntry(k),
-                    LazyThreadSafetyMode.ExecutionAndPublication),
-                this);
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
-            PooledInvokerEntry entry = lazyEntry.Value;
-            if (entry.TryAcquire())
+            long nowTicks = Stopwatch.GetTimestamp();
+            EvictIdleTailLocked(nowTicks, _options.GroupIdleTimeout, ref toDispose);
+
+            if (_entries.TryGetValue(key, out LinkedListNode<PooledInvokerEntry>? existingNode))
             {
-                if (_groups.Count > _options.MaxConnectionGroups)
-                {
-                    EvictIdleGroups();
-                }
-
-                return new ConnectionGroupLease(entry);
+                entry = existingNode.Value;
+                entry.LastUsedTimestamp = nowTicks;
+                entry.ActiveLeases++;
+                _lru.Remove(existingNode);
+                _lru.AddFirst(existingNode);
             }
+            else
+            {
+                entry = CreateEntry(key, nowTicks);
+                entry.ActiveLeases = 1;
+                LinkedListNode<PooledInvokerEntry> node = new(entry);
+                entry.Node = node;
+                _lru.AddFirst(node);
+                _entries.Add(key, node);
 
-            // Entry was evicted concurrently; remove stale reference if still present and retry.
-            _groups.TryRemove(new KeyValuePair<ConnectionGroupKey, Lazy<PooledInvokerEntry>>(key, lazyEntry));
+                while (_entries.Count > _options.MaxConnectionGroups && _lru.Last is not null)
+                {
+                    LinkedListNode<PooledInvokerEntry> tailNode = _lru.Last;
+                    PooledInvokerEntry tailEntry = tailNode.Value;
+                    if (ReferenceEquals(tailEntry, entry))
+                    {
+                        break;
+                    }
+
+                    _lru.RemoveLast();
+                    tailEntry.Node = null;
+                    _entries.Remove(tailEntry.Key);
+                    tailEntry.Retired = true;
+
+                    if (tailEntry.ActiveLeases == 0)
+                    {
+                        toDispose ??= [];
+                        toDispose.Add(tailEntry);
+                    }
+                }
+            }
         }
+
+        DisposeEntries(toDispose);
+        return new ConnectionGroupLease(entry.Invoker, () => Release(entry));
     }
 
     /// <summary>
@@ -194,77 +279,133 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
     /// </summary>
     public int EvictIdleGroups()
     {
-        using (_evictionGate.EnterScope())
+        List<PooledInvokerEntry>? toDispose = null;
+        int evicted;
+
+        lock (_gate)
         {
+            if (_disposed)
+            {
+                return 0;
+            }
+
             long nowTicks = Stopwatch.GetTimestamp();
-            double idleTimeoutSeconds = _options.GroupIdleTimeout.TotalSeconds;
-            int evicted = 0;
+            evicted = EvictIdleTailLocked(nowTicks, _options.GroupIdleTimeout, ref toDispose);
 
-            List<KeyValuePair<ConnectionGroupKey, Lazy<PooledInvokerEntry>>> snapshot = [.. _groups];
-            foreach ((ConnectionGroupKey key, Lazy<PooledInvokerEntry> lazyEntry) in snapshot)
+            LinkedListNode<PooledInvokerEntry>? node = _lru.Last;
+            while (_entries.Count > _options.MaxConnectionGroups && node is not null)
             {
-                if (!lazyEntry.IsValueCreated)
+                LinkedListNode<PooledInvokerEntry>? prev = node.Previous;
+                PooledInvokerEntry candidate = node.Value;
+                if (candidate.ActiveLeases == 0)
                 {
-                    continue;
+                    _lru.Remove(node);
+                    candidate.Node = null;
+                    _entries.Remove(candidate.Key);
+                    candidate.Retired = true;
+                    toDispose ??= [];
+                    toDispose.Add(candidate);
+                    evicted++;
                 }
 
-                PooledInvokerEntry entry = lazyEntry.Value;
-                double idleSeconds = Stopwatch.GetElapsedTime(entry.LastUsedTimestamp, nowTicks).TotalSeconds;
-                if (idleSeconds >= idleTimeoutSeconds && entry.ActiveLeases == 0)
-                {
-                    if (_groups.TryRemove(new KeyValuePair<ConnectionGroupKey, Lazy<PooledInvokerEntry>>(key, lazyEntry)))
-                    {
-                        entry.MarkRetired();
-                        evicted++;
-                    }
-                }
+                node = prev;
             }
-
-            if (_groups.Count > _options.MaxConnectionGroups)
-            {
-                IOrderedEnumerable<KeyValuePair<ConnectionGroupKey, Lazy<PooledInvokerEntry>>> lruCandidates = _groups
-                    .Where(static kvp => kvp.Value.IsValueCreated && kvp.Value.Value.ActiveLeases == 0)
-                    .OrderBy(static kvp => kvp.Value.Value.LastUsedTimestamp);
-
-                foreach ((ConnectionGroupKey key, Lazy<PooledInvokerEntry> lazyEntry) in lruCandidates)
-                {
-                    if (_groups.Count <= _options.MaxConnectionGroups)
-                    {
-                        break;
-                    }
-
-                    if (_groups.TryRemove(new KeyValuePair<ConnectionGroupKey, Lazy<PooledInvokerEntry>>(key, lazyEntry)))
-                    {
-                        lazyEntry.Value.MarkRetired();
-                        evicted++;
-                    }
-                }
-            }
-
-            return evicted;
         }
+
+        DisposeEntries(toDispose);
+        return evicted;
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        List<PooledInvokerEntry>? toDispose = null;
+
+        lock (_gate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            for (LinkedListNode<PooledInvokerEntry>? node = _lru.First; node is not null; node = node.Next)
+            {
+                PooledInvokerEntry entry = node.Value;
+                entry.Retired = true;
+                entry.Node = null;
+                if (entry.ActiveLeases == 0)
+                {
+                    toDispose ??= [];
+                    toDispose.Add(entry);
+                }
+            }
+
+            _entries.Clear();
+            _lru.Clear();
         }
 
-        foreach ((_, Lazy<PooledInvokerEntry> lazyEntry) in _groups)
+        DisposeEntries(toDispose);
+    }
+
+    private void Release(PooledInvokerEntry entry)
+    {
+        bool shouldDispose = false;
+        lock (_gate)
         {
-            if (lazyEntry.IsValueCreated)
+            entry.ActiveLeases--;
+            entry.LastUsedTimestamp = Stopwatch.GetTimestamp();
+            if (entry.ActiveLeases == 0 && entry.Retired)
             {
-                lazyEntry.Value.MarkRetired();
+                shouldDispose = true;
+            }
+            else if (!entry.Retired && entry.Node is not null)
+            {
+                // Maintain monotonic LastUsedTimestamp order from head (newest) to tail (oldest).
+                _lru.Remove(entry.Node);
+                _lru.AddFirst(entry.Node);
             }
         }
 
-        _groups.Clear();
+        if (shouldDispose)
+        {
+            entry.Invoker.Dispose();
+        }
     }
 
-    private PooledInvokerEntry CreateEntry(ConnectionGroupKey key)
+    private int EvictIdleTailLocked(long nowTicks, TimeSpan idleTimeout, ref List<PooledInvokerEntry>? toDispose)
+    {
+        int evicted = 0;
+        LinkedListNode<PooledInvokerEntry>? node = _lru.Last;
+
+        while (node is not null)
+        {
+            LinkedListNode<PooledInvokerEntry>? prev = node.Previous;
+            PooledInvokerEntry candidate = node.Value;
+            TimeSpan elapsed = Stopwatch.GetElapsedTime(candidate.LastUsedTimestamp, nowTicks);
+            if (elapsed < idleTimeout)
+            {
+                break;
+            }
+
+            if (candidate.ActiveLeases == 0)
+            {
+                _lru.Remove(node);
+                candidate.Node = null;
+                _entries.Remove(candidate.Key);
+                candidate.Retired = true;
+                toDispose ??= [];
+                toDispose.Add(candidate);
+                evicted++;
+            }
+
+            node = prev;
+        }
+
+        return evicted;
+    }
+
+    private PooledInvokerEntry CreateEntry(ConnectionGroupKey key, long nowTicks)
     {
         SocketsHttpHandler handler = new()
         {
@@ -273,7 +414,8 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
             PooledConnectionLifetime = _options.PooledConnectionLifetime,
             PooledConnectionIdleTimeout = _options.PooledConnectionIdleTimeout,
             MaxConnectionsPerServer = _options.MaxConnectionsPerServer,
-            AutomaticDecompression = _options.AutomaticDecompression,
+            // NEVER enable unbounded automatic decompression on SocketsHttpHandler; HttpTransport enforces BoundedDecompressionStream.
+            AutomaticDecompression = DecompressionMethods.None,
             ConnectCallback = ConnectValidatedAsync,
         };
 
@@ -288,7 +430,7 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
         }
 
         HttpMessageInvoker invoker = new(handler, disposeHandler: true);
-        return new PooledInvokerEntry(invoker);
+        return new PooledInvokerEntry(key, invoker, nowTicks);
     }
 
     private async ValueTask<Stream> ConnectValidatedAsync(
@@ -305,97 +447,79 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
         }
         else
         {
-            addresses = await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
+            addresses = _dnsResolver is not null
+                ? await _dnsResolver(host, cancellationToken).ConfigureAwait(false)
+                : await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
         }
 
-        if (addresses.Length == 0)
+        if (addresses is null || addresses.Length == 0)
         {
             throw new HttpRequestException($"DNS resolution returned no addresses for '{host}'.");
         }
 
-        IPAddress? selected = null;
-        foreach (IPAddress addr in addresses)
+        // Validate EVERY resolved IP before opening ANY socket (eliminates mixed-record DNS rebinding).
+        for (int i = 0; i < addresses.Length; i++)
         {
-            EndpointValidationResult validation = _securityValidator.ValidateAddress(addr, port, host);
+            EndpointValidationResult validation = _securityValidator.ValidateAddress(addresses[i], port, host);
             if (!validation.IsAllowed)
             {
                 throw new UnauthorizedAccessException(
-                    validation.RejectionReason ?? $"Address '{addr}' for '{host}:{port}' is blocked by EndpointSecurityPolicy.");
+                    validation.RejectionReason ?? $"Address '{addresses[i]}' for '{host}:{port}' is blocked by EndpointSecurityPolicy.");
             }
-
-            selected ??= addr;
         }
 
-        Socket socket = new(selected!.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+        // Iterate all validated safe IPs with multi-IP fallback.
+        Exception? lastFailure = null;
+        for (int i = 0; i < addresses.Length; i++)
         {
-            NoDelay = true,
-        };
+            IPAddress candidate = addresses[i];
+            Socket socket = new(candidate.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            {
+                NoDelay = true,
+            };
 
-        try
-        {
-            await socket.ConnectAsync(selected, port, cancellationToken).ConfigureAwait(false);
-            return new NetworkStream(socket, ownsSocket: true);
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(candidate, port), cancellationToken).ConfigureAwait(false);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (OperationCanceledException)
+            {
+                socket.Dispose();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                socket.Dispose();
+                lastFailure = ex;
+            }
         }
-        catch
+
+        throw new HttpRequestException(
+            string.Create(CultureInfo.InvariantCulture, $"Failed to connect to any validated address for '{host}:{port}'."),
+            lastFailure);
+    }
+
+    private static void DisposeEntries(List<PooledInvokerEntry>? entries)
+    {
+        if (entries is null)
         {
-            socket.Dispose();
-            throw;
+            return;
+        }
+
+        for (int i = 0; i < entries.Count; i++)
+        {
+            entries[i].Invoker.Dispose();
         }
     }
 
-    internal sealed class PooledInvokerEntry
+    private sealed class PooledInvokerEntry(ConnectionGroupKey key, HttpMessageInvoker invoker, long lastUsedTimestamp)
     {
-        private int _refCount = 1; // 1 represents pool ownership; drops when retired.
-        private int _retired;
-        private long _lastUsedTimestamp = Stopwatch.GetTimestamp();
-
-        public PooledInvokerEntry(HttpMessageInvoker invoker)
-        {
-            Invoker = invoker;
-        }
-
-        public HttpMessageInvoker Invoker { get; }
-
-        public int ActiveLeases => Math.Max(0, Volatile.Read(ref _refCount) - (Volatile.Read(ref _retired) == 0 ? 1 : 0));
-
-        public long LastUsedTimestamp => Volatile.Read(ref _lastUsedTimestamp);
-
-        public bool TryAcquire()
-        {
-            while (true)
-            {
-                int current = Volatile.Read(ref _refCount);
-                if (current <= 0 || Volatile.Read(ref _retired) != 0)
-                {
-                    return false;
-                }
-
-                if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
-                {
-                    Volatile.Write(ref _lastUsedTimestamp, Stopwatch.GetTimestamp());
-                    return true;
-                }
-            }
-        }
-
-        public void Release()
-        {
-            Volatile.Write(ref _lastUsedTimestamp, Stopwatch.GetTimestamp());
-            if (Interlocked.Decrement(ref _refCount) == 0)
-            {
-                Invoker.Dispose();
-            }
-        }
-
-        public void MarkRetired()
-        {
-            if (Interlocked.Exchange(ref _retired, 1) == 0)
-            {
-                if (Interlocked.Decrement(ref _refCount) == 0)
-                {
-                    Invoker.Dispose();
-                }
-            }
-        }
+        public ConnectionGroupKey Key { get; } = key;
+        public HttpMessageInvoker Invoker { get; } = invoker;
+        public LinkedListNode<PooledInvokerEntry>? Node { get; set; }
+        public long LastUsedTimestamp { get; set; } = lastUsedTimestamp;
+        public int ActiveLeases { get; set; }
+        public bool Retired { get; set; }
     }
 }

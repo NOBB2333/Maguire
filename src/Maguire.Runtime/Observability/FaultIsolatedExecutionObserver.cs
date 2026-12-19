@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Maguire.Abstractions.Observability;
 using Microsoft.Extensions.Logging;
@@ -6,15 +7,19 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Maguire.Runtime.Observability;
 
 /// <summary>
-/// Passive <see cref="IExecutionObserver"/> that isolates inner observer faults, records <see cref="RuntimeTelemetry"/>,
+/// Passive <see cref="IExecutionObserver"/> that isolates inner observer faults, starts/stops W3C <see cref="Activity"/>
+/// spans on <see cref="RuntimeTelemetry.ActivitySource"/>, records low-cardinality <see cref="RuntimeTelemetry"/> metrics,
 /// and rate-limits warning logs without ever modifying business execution outcomes (<c>11-OBSERVABILITY.md</c> §2, <c>D11</c>).
 /// </summary>
 public sealed class FaultIsolatedExecutionObserver : IExecutionObserver
 {
+    private const int MaxTrackedActivities = 4096;
+
     private readonly IReadOnlyList<IExecutionObserver> _innerObservers;
     private readonly RuntimeTelemetry _telemetry;
     private readonly ILogger _logger;
     private readonly TimeSpan _warningCooldown;
+    private readonly ConcurrentDictionary<ActivityCorrelationKey, Activity> _activeActivities = new();
     private long _lastWarningTimestamp;
 
     /// <summary>
@@ -42,6 +47,29 @@ public sealed class FaultIsolatedExecutionObserver : IExecutionObserver
     {
         try
         {
+            Activity? activity = _telemetry.StartActivity(in info);
+            if (activity is not null)
+            {
+                ActivityCorrelationKey key = CreateCorrelationKey(
+                    info.Stage,
+                    info.RunId?.Value,
+                    info.TaskId?.Value,
+                    info.Attempt?.Value,
+                    info.RequestId);
+
+                if (_activeActivities.Count >= MaxTrackedActivities)
+                {
+                    PruneOrphanedActivities();
+                }
+
+                if (_activeActivities.TryRemove(key, out Activity? stale))
+                {
+                    stale.Dispose();
+                }
+
+                _activeActivities[key] = activity;
+            }
+
             _telemetry.RecordStarted(info.Stage);
             if (_logger.IsEnabled(LogLevel.Debug))
             {
@@ -79,6 +107,25 @@ public sealed class FaultIsolatedExecutionObserver : IExecutionObserver
     {
         try
         {
+            ActivityCorrelationKey key = CreateCorrelationKey(
+                outcome.Stage,
+                outcome.RunId?.Value,
+                outcome.TaskId?.Value,
+                outcome.Attempt?.Value,
+                outcome.RequestId);
+
+            if (!_activeActivities.TryRemove(key, out Activity? activity))
+            {
+                Activity? current = Activity.Current;
+                if (current is not null &&
+                    string.Equals(current.Source.Name, RuntimeTelemetry.InstrumentationName, StringComparison.Ordinal) &&
+                    string.Equals(current.OperationName, RuntimeTelemetry.GetActivityName(outcome.Stage), StringComparison.Ordinal))
+                {
+                    activity = current;
+                }
+            }
+
+            _telemetry.StopActivity(activity, in outcome);
             _telemetry.RecordCompleted(in outcome);
             if (_logger.IsEnabled(LogLevel.Information))
             {
@@ -116,6 +163,30 @@ public sealed class FaultIsolatedExecutionObserver : IExecutionObserver
         }
     }
 
+    private void PruneOrphanedActivities()
+    {
+        int removed = 0;
+        foreach (KeyValuePair<ActivityCorrelationKey, Activity> kvp in _activeActivities)
+        {
+            if (_activeActivities.TryRemove(kvp.Key, out Activity? orphaned))
+            {
+                orphaned.Dispose();
+                if (++removed >= 256)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    private static ActivityCorrelationKey CreateCorrelationKey(
+        ExecutionStage stage,
+        long? runId,
+        long? taskId,
+        long? attempt,
+        long? requestId) =>
+        new(stage, runId ?? 0L, taskId ?? 0L, attempt ?? 0L, requestId ?? 0L);
+
     private void HandleObserverException(ExecutionStage stage, Exception ex)
     {
         try
@@ -144,4 +215,11 @@ public sealed class FaultIsolatedExecutionObserver : IExecutionObserver
             // Never allow observer diagnostics to throw back into execution hot paths.
         }
     }
+
+    private readonly record struct ActivityCorrelationKey(
+        ExecutionStage Stage,
+        long RunId,
+        long TaskId,
+        long Attempt,
+        long RequestId);
 }

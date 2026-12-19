@@ -4,8 +4,8 @@ using System.Text.RegularExpressions;
 namespace Maguire.Runtime.Observability;
 
 /// <summary>
-/// Sanitizes and truncates log strings, headers, URLs, connection strings, SQL statements,
-/// and exception details before emitting diagnostics
+/// Linear-time (O(n), ReDoS-safe) sanitizer for log strings, headers, URLs, connection strings,
+/// quoted/JSON secrets, SQL statements, and exception summaries
 /// (<c>11-OBSERVABILITY.md</c> §3–4, <c>TECHNICAL-SPEC.md</c> §13.3).
 /// </summary>
 public static partial class LogRedactor
@@ -25,6 +25,7 @@ public static partial class LogRedactor
         "Cookie",
         "Set-Cookie",
         "X-Api-Key",
+        "X-Maguire-Api-Key",
         "X-Auth-Token",
         "X-Signature",
         "X-Sign-V1",
@@ -32,6 +33,43 @@ public static partial class LogRedactor
         "X-Sign-V3",
         "X-Download-Grant",
     };
+
+    // Connection-string and key-value attribute names scrubbed in O(n) single pass.
+    // Ordered longest-first for multi-word keys so prefix checks stay deterministic.
+    private static readonly string[] ConnectionStringKeys =
+    [
+        "SharedAccessSignature",
+        "SharedAccessKey",
+        "Initial Catalog",
+        "ConnectionString",
+        "Data Source",
+        "Access-Token",
+        "Access_Token",
+        "Refresh-Token",
+        "Refresh_Token",
+        "ClientSecret",
+        "AccountKey",
+        "Passphrase",
+        "PrivateKey",
+        "SecretKey",
+        "AccessKey",
+        "Api-Key",
+        "Api_Key",
+        "ApiKey",
+        "User Id",
+        "Username",
+        "Password",
+        "Database",
+        "Signature",
+        "Secret",
+        "Server",
+        "Token",
+        "Host",
+        "Auth",
+        "Pwd",
+        "Uid",
+        "Sig",
+    ];
 
     /// <summary>
     /// Determines whether a header or property name represents sensitive credentials.
@@ -43,32 +81,37 @@ public static partial class LogRedactor
             return false;
         }
 
-        if (SensitiveHeaderNames.Contains(key.Trim()))
+        string trimmed = key.Trim();
+        if (SensitiveHeaderNames.Contains(trimmed))
         {
             return true;
         }
 
-        return key.Contains("authorization", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("cookie", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("password", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("pwd", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("token", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("api_key", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("apikey", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("accountkey", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("sharedaccesskey", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("sharedaccesssignature", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("connectionstring", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("passphrase", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("privatekey", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("x-sign", StringComparison.OrdinalIgnoreCase) ||
-               key.Contains("signature", StringComparison.OrdinalIgnoreCase);
+        return trimmed.Contains("authorization", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("cookie", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("password", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("passwd", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("pwd", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("api_key", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("api-key", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("apikey", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("accountkey", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("sharedaccesskey", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("sharedaccesssignature", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("connectionstring", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("passphrase", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("privatekey", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("credential", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("x-sign", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("signature", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
-    /// Scrubs sensitive credentials, bearer tokens, query parameters, connection strings, URI credentials,
-    /// and raw SQL statements from <paramref name="input"/> and truncates the output to <paramref name="maxLength"/> characters.
+    /// Scrubs sensitive credentials, bearer/basic/digest tokens, single-token &amp; user:pass URI credentials,
+    /// query parameters, connection strings, mid-line sensitive headers, JSON/quoted secrets, CR/LF log-injection
+    /// control characters, and raw SQL statements in strictly linear O(n) time, truncating to <paramref name="maxLength"/>.
     /// </summary>
     public static string Sanitize(string? input, int maxLength = DefaultMaxLength)
     {
@@ -79,12 +122,27 @@ public static partial class LogRedactor
 
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxLength);
 
-        string scrubbed = UriCredentialsRegex().Replace(input, "$1" + RedactedPlaceholder + "@");
-        scrubbed = BearerTokenRegex().Replace(scrubbed, "$1" + RedactedPlaceholder);
-        scrubbed = ConnectionStringAttributeRegex().Replace(scrubbed, "$1$2" + RedactedPlaceholder);
-        scrubbed = KeyValueSecretRegex().Replace(scrubbed, "$1" + RedactedPlaceholder);
-        scrubbed = HeaderSecretRegex().Replace(scrubbed, "$1: " + RedactedPlaceholder);
-        scrubbed = SqlStatementRegex().Replace(scrubbed, SqlRedactedPlaceholder);
+        // 1. Strip CR/LF and control characters first to prevent log injection and normalize multiline SQL/headers.
+        string scrubbed = CollapseControlChars(input);
+
+        // 2. Scrub URI userinfo credentials — BOTH user:pass@host and single-token token@host!
+        scrubbed = UriCredentialsRegex().Replace(scrubbed, static m => m.Groups[1].Value + RedactedPlaceholder + "@");
+
+        // 3. Scrub Authorization scheme tokens (Bearer / Basic / Digest).
+        scrubbed = AuthSchemeTokenRegex().Replace(scrubbed, static m => m.Groups[1].Value + " " + RedactedPlaceholder);
+
+        // 4. Scrub mid-line and start-of-line sensitive HTTP headers (full multi-cookie pairs + Authorization/X-Api-Key/X-Maguire-Api-Key/X-Sign*/X-*Signature).
+        scrubbed = CookieHeaderSecretRegex().Replace(scrubbed, static m => m.Groups[1].Value + ": " + RedactedPlaceholder);
+        scrubbed = InlineHeaderSecretRegex().Replace(scrubbed, static m => m.Groups[1].Value + ": " + RedactedPlaceholder);
+
+        // 5. Scrub JSON / quoted key-value secrets in O(n) time without backtracking.
+        scrubbed = ScrubQuotedSecretsLinear(scrubbed);
+
+        // 6. Scrub connection-string attributes & key=value query/inline secrets in O(n) single pass.
+        scrubbed = ScrubKeyValueAttributesLinear(scrubbed);
+
+        // 7. Scrub raw SQL statements in O(n) single pass (zero ReDoS backtracking!).
+        scrubbed = ScrubSqlStatementsLinear(scrubbed);
 
         if (scrubbed.Length <= maxLength)
         {
@@ -136,21 +194,646 @@ public static partial class LogRedactor
     public static string SummarizeException(Exception exception, int maxLength = DefaultMaxLength) =>
         SanitizeException(exception, maxLength);
 
-    [GeneratedRegex(@"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", RegexOptions.CultureInvariant)]
-    private static partial Regex BearerTokenRegex();
+    // Strictly linear NonBacktracking regexes with bounded timeout:
 
-    [GeneratedRegex(@"(?i)([a-z][a-z0-9+.\-]*://)[^:/@\s]+:[^@\s/]+@", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(
+        @"(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9\-._~+/]+=*",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+        matchTimeoutMilliseconds: 250)]
+    private static partial Regex AuthSchemeTokenRegex();
+
+    // Matches BOTH scheme://user:pass@host and single-token scheme://token@host without backtracking.
+    [GeneratedRegex(
+        @"(?i)([a-z][a-z0-9+.\-]*://)[^/@\s""'<>]+@",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+        matchTimeoutMilliseconds: 250)]
     private static partial Regex UriCredentialsRegex();
 
-    [GeneratedRegex(@"(?i)(^|[?&\s,;""'])((?:Host|Server|Data\s+Source|Database|Initial\s+Catalog|User\s+Id|Uid|Username|Password|Pwd|AccountKey|SharedAccessKey|SharedAccessSignature|ApiKey|Api[-_]?Key|Secret|Token|Access[-_]?Token|Passphrase)\s*=\s*)(?:""[^""]*""|'[^']*'|[^;\r\n""'&]+)", RegexOptions.CultureInvariant)]
-    private static partial Regex ConnectionStringAttributeRegex();
+    // Matches full semicolon-delimited Cookie / Set-Cookie pair lists (e.g. Cookie: pref=light; maguire_sid=SECRET)
+    // in strictly linear O(n) NonBacktracking time so no trailing cookie values leak.
+    [GeneratedRegex(
+        @"(?i)\b(Set-Cookie|Cookie)\s*:\s*[^\s,;""'}\]]+(?:\s*;\s*[^\s,;""'}\]]+)*;?",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+        matchTimeoutMilliseconds: 250)]
+    private static partial Regex CookieHeaderSecretRegex();
 
-    [GeneratedRegex(@"(?i)((?:^|[?&\s,;])(?:token|access_token|sig|signature|secret|api_key|apikey|password|pwd|auth)=)[^&\s,;]+", RegexOptions.CultureInvariant)]
-    private static partial Regex KeyValueSecretRegex();
+    // Matches start-of-line OR mid-line sensitive HTTP headers (Authorization, X-Api-Key, X-Maguire-Api-Key, X-Sign*, X-*Signature, etc.)
+    // with optional scheme prefix and non-whitespace token value.
+    [GeneratedRegex(
+        @"(?i)\b(Authorization|Proxy-Authorization|X-Maguire-Api-Key|X-Api-Key|X-Auth-Token|X-Download-Grant|X-[A-Za-z0-9-]*Signature|X-Sign(?:-[A-Za-z0-9]+)*)\s*:\s*(?:(?:Bearer|Basic|Digest)\s+)?[^\s,;""'}\]]+",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+        matchTimeoutMilliseconds: 250)]
+    private static partial Regex InlineHeaderSecretRegex();
 
-    [GeneratedRegex(@"(?im)^(Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-Api-Key|X-Auth-Token|X-Sign(?:-[A-Za-z0-9]+)?)\s*:\s*[^\r\n]+", RegexOptions.CultureInvariant)]
-    private static partial Regex HeaderSecretRegex();
+    private static string CollapseControlChars(string input)
+    {
+        bool needsCleaning = false;
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (char.IsControl(input[i]))
+            {
+                needsCleaning = true;
+                break;
+            }
+        }
 
-    [GeneratedRegex(@"(?is)\b(?:SELECT\s+(?:DISTINCT\s+)?(?:[\s\S]*?\bFROM\s+[a-zA-Z_][\w\.""]*(?:(?!\s--->\s)[^;])*|(?:(?:'[^']*'|\""[^\""]*\""|\*|\d+|[a-zA-Z_][\w\.""]*\([^)]*\))(?:\s*(?:AS\s+[a-zA-Z_]\w*|,\s*(?:'[^']*'|\""[^\""]*\""|\*|\d+|[a-zA-Z_][\w\.""]*\([^)]*\))))*))|INSERT\s+INTO\s+[a-zA-Z_][\w\.""]*(?:(?!\s--->\s)[^;])*|UPDATE\s+[a-zA-Z_][\w\.""]*\s+SET\s+(?:(?!\s--->\s)[^;])*|DELETE\s+FROM\s+[a-zA-Z_][\w\.""]*(?:(?!\s--->\s)[^;])*|VALUES\s*\([^)]*\)|RETURNING\s+(?:(?!\s--->\s)[^;])*|(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX|SCHEMA|VIEW|DATABASE)\b(?:(?!\s--->\s)[^;])*)", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant)]
-    private static partial Regex SqlStatementRegex();
+        if (!needsCleaning)
+        {
+            return input;
+        }
+
+        StringBuilder sb = new(input.Length);
+        for (int i = 0; i < input.Length; i++)
+        {
+            char ch = input[i];
+            if (ch is '\r' or '\n' or '\t')
+            {
+                sb.Append(' ');
+            }
+            else if (!char.IsControl(ch))
+            {
+                sb.Append(ch);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Strictly O(n) single-pass scanner scrubbing JSON/quoted secret assignments such as
+    /// <c>"token": "secret"</c>, <c>'password': 'hunter2'</c>, or <c>"X-Maguire-Api-Key":"abc"</c>.
+    /// </summary>
+    private static string ScrubQuotedSecretsLinear(string text)
+    {
+        if (text.IndexOfAny(['"', '\'']) < 0)
+        {
+            return text;
+        }
+
+        StringBuilder? sb = null;
+        int len = text.Length;
+        int i = 0;
+
+        while (i < len)
+        {
+            char quote = text[i];
+            if (quote is not ('"' or '\''))
+            {
+                sb?.Append(quote);
+                i++;
+                continue;
+            }
+
+            // Read quoted key name up to matching closing quote, strictly bounded to 64 chars so
+            // adversarial inputs like "\"" + Repeat("\\\"", 25_000) stay strictly O(n).
+            int keyStart = i + 1;
+            int keyEnd = keyStart;
+            while (keyEnd < len && text[keyEnd] != quote && (keyEnd - keyStart) <= 64)
+            {
+                if (text[keyEnd] == '\\' && keyEnd + 1 < len)
+                {
+                    keyEnd += 2;
+                }
+                else
+                {
+                    keyEnd++;
+                }
+            }
+
+            if (keyEnd >= len || text[keyEnd] != quote || keyEnd == keyStart || (keyEnd - keyStart) > 64)
+            {
+                sb?.Append(quote);
+                i++;
+                continue;
+            }
+
+            string keyName = text[keyStart..keyEnd];
+            if (!IsSensitiveKey(keyName))
+            {
+                sb?.Append(text, i, (keyEnd - i) + 1);
+                i = keyEnd + 1;
+                continue;
+            }
+
+            int pos = keyEnd + 1;
+            while (pos < len && text[pos] == ' ')
+            {
+                pos++;
+            }
+
+            if (pos >= len || text[pos] is not (':' or '='))
+            {
+                sb?.Append(text, i, (keyEnd - i) + 1);
+                i = keyEnd + 1;
+                continue;
+            }
+
+            char sep = text[pos];
+            pos++;
+            while (pos < len && text[pos] == ' ')
+            {
+                pos++;
+            }
+
+            if (pos >= len)
+            {
+                sb?.Append(text, i, len - i);
+                break;
+            }
+
+            if (text[pos] is '"' or '\'')
+            {
+                char valQuote = text[pos];
+                int valEnd = pos + 1;
+                while (valEnd < len && text[valEnd] != valQuote)
+                {
+                    if (text[valEnd] == '\\' && valEnd + 1 < len)
+                    {
+                        valEnd += 2;
+                    }
+                    else
+                    {
+                        valEnd++;
+                    }
+                }
+
+                // Redact sensitive quoted values even when unclosed/truncated (valEnd == len).
+                sb ??= new StringBuilder(len).Append(text, 0, i);
+                sb.Append(quote).Append(keyName).Append(quote).Append(sep).Append(valQuote)
+                  .Append(RedactedPlaceholder);
+                if (valEnd < len)
+                {
+                    sb.Append(valQuote);
+                    i = valEnd + 1;
+                }
+                else
+                {
+                    i = len;
+                }
+
+                continue;
+            }
+
+            sb?.Append(text, i, (keyEnd - i) + 1);
+            i = keyEnd + 1;
+        }
+
+        return sb is null ? text : sb.ToString();
+    }
+
+    /// <summary>
+    /// Strictly O(n) single-pass scanner scrubbing connection-string attributes (<c>Host=</c>, <c>Server=</c>,
+    /// <c>Database=</c>, <c>User Id=</c>, <c>Username=</c>, <c>Password=</c>, <c>Pwd=</c>, <c>AccountKey=</c>,
+    /// <c>SharedAccessSignature=</c>, etc.) and query/inline <c>key=value</c> secrets.
+    /// </summary>
+    private static string ScrubKeyValueAttributesLinear(string text)
+    {
+        if (text.IndexOf('=') < 0)
+        {
+            return text;
+        }
+
+        StringBuilder? sb = null;
+        int len = text.Length;
+        int i = 0;
+
+        while (i < len)
+        {
+            bool atBoundary = i == 0 || text[i - 1] is '?' or '&' or ' ' or ';' or ',' or '"' or '\'' or '(' or '[' or '{';
+            if (atBoundary && TryMatchConnectionKey(text, i, out string matchedKey))
+            {
+                int pos = i + matchedKey.Length;
+                while (pos < len && text[pos] == ' ')
+                {
+                    pos++;
+                }
+
+                if (pos < len && text[pos] == '=')
+                {
+                    int eqEnd = pos + 1;
+                    while (eqEnd < len && text[eqEnd] == ' ')
+                    {
+                        eqEnd++;
+                    }
+
+                    if (eqEnd < len)
+                    {
+                        bool isSas = string.Equals(matchedKey, "SharedAccessSignature", StringComparison.OrdinalIgnoreCase);
+                        int valEnd = ScanAttributeValueEnd(text, eqEnd, allowAmpersand: isSas);
+                        if (valEnd > eqEnd)
+                        {
+                            sb ??= new StringBuilder(len).Append(text, 0, i);
+                            sb.Append(text, i, eqEnd - i);
+                            sb.Append(RedactedPlaceholder);
+                            i = valEnd;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            sb?.Append(text[i]);
+            i++;
+        }
+
+        return sb is null ? text : sb.ToString();
+    }
+
+    private static bool TryMatchConnectionKey(string text, int index, out string matchedKey)
+    {
+        for (int k = 0; k < ConnectionStringKeys.Length; k++)
+        {
+            string candidate = ConnectionStringKeys[k];
+            if (index + candidate.Length < text.Length &&
+                text.AsSpan(index, candidate.Length).Equals(candidate.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                char after = text[index + candidate.Length];
+                if (after is '=' or ' ')
+                {
+                    matchedKey = candidate;
+                    return true;
+                }
+            }
+        }
+
+        matchedKey = string.Empty;
+        return false;
+    }
+
+    private static int ScanAttributeValueEnd(string text, int start, bool allowAmpersand)
+    {
+        int len = text.Length;
+        if (start >= len)
+        {
+            return start;
+        }
+
+        char first = text[start];
+        if (first is '"' or '\'')
+        {
+            int pos = start + 1;
+            while (pos < len && text[pos] != first)
+            {
+                pos++;
+            }
+
+            return pos < len ? pos + 1 : len;
+        }
+
+        int end = start;
+        while (end < len)
+        {
+            char c = text[end];
+            if (c is ';' or ' ' or ',' or '"' or '\'' or ')' or ']' or '}' || (!allowAmpersand && c == '&'))
+            {
+                break;
+            }
+
+            end++;
+        }
+
+        return end;
+    }
+
+    /// <summary>
+    /// Strictly O(n) single-pass SQL statement redactor replacing <c>SELECT ... FROM ...</c>, standalone
+    /// <c>SELECT 'literal'</c>, <c>INSERT INTO ...</c>, <c>UPDATE ... SET ...</c>, <c>DELETE FROM ...</c>,
+    /// <c>VALUES (...)</c>, <c>RETURNING ...</c>, and DDL (<c>CREATE/ALTER/DROP TABLE|INDEX|SCHEMA|VIEW|DATABASE</c>)
+    /// with <c>[SQL_REDACTED]</c> without any backtracking regexes.
+    /// </summary>
+    private static string ScrubSqlStatementsLinear(string text)
+    {
+        StringBuilder? sb = null;
+        int len = text.Length;
+        int i = 0;
+        int noFromUntil = -1;
+
+        while (i < len)
+        {
+            if (IsWordBoundaryBefore(text, i) && TryMatchSqlStatementEnd(text, i, ref noFromUntil, out int sqlEnd))
+            {
+                sb ??= new StringBuilder(len).Append(text, 0, i);
+                sb.Append(SqlRedactedPlaceholder);
+                i = sqlEnd;
+                continue;
+            }
+
+            sb?.Append(text[i]);
+            i++;
+        }
+
+        return sb is null ? text : sb.ToString();
+    }
+
+    private static bool TryMatchSqlStatementEnd(string text, int start, ref int noFromUntil, out int sqlEnd)
+    {
+        sqlEnd = start;
+        ReadOnlySpan<char> span = text.AsSpan(start);
+
+        if (StartsWithKeyword(span, "SELECT"))
+        {
+            int afterSelect = SkipSpaces(text, start + 6);
+            if (afterSelect <= start + 6 || afterSelect >= text.Length)
+            {
+                return false;
+            }
+
+            int clauseLimit;
+            if (afterSelect < noFromUntil)
+            {
+                // Already verified there is no FROM <ident> up to noFromUntil -> strictly O(1) skip!
+                clauseLimit = noFromUntil;
+            }
+            else
+            {
+                clauseLimit = FindSqlClauseBoundary(text, afterSelect);
+
+                // Check whether FROM <ident> appears within this single clause (O(clauseLength), never revisited!).
+                if (ContainsKeywordWithFollowingIdent(text, afterSelect, clauseLimit, "FROM"))
+                {
+                    sqlEnd = clauseLimit;
+                    return true;
+                }
+
+                noFromUntil = clauseLimit;
+            }
+
+            // Standalone SELECT literal / star / number / function (e.g. SELECT 'MARKER003', SELECT 1, SELECT *)
+            int exprPos = afterSelect;
+            if (StartsWithKeyword(text.AsSpan(exprPos), "DISTINCT"))
+            {
+                exprPos = SkipSpaces(text, exprPos + 8);
+            }
+
+            if (exprPos < clauseLimit &&
+                (text[exprPos] is '\'' or '"' or '*' || char.IsDigit(text[exprPos])))
+            {
+                sqlEnd = clauseLimit;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (StartsWithKeyword(span, "INSERT"))
+        {
+            int pos = SkipSpaces(text, start + 6);
+            if (pos > start + 6 && StartsWithKeyword(text.AsSpan(pos), "INTO"))
+            {
+                sqlEnd = FindSqlClauseBoundary(text, pos + 4);
+                return true;
+            }
+
+            return false;
+        }
+
+        if (StartsWithKeyword(span, "DELETE"))
+        {
+            int pos = SkipSpaces(text, start + 6);
+            if (pos > start + 6 && StartsWithKeyword(text.AsSpan(pos), "FROM"))
+            {
+                sqlEnd = FindSqlClauseBoundary(text, pos + 4);
+                return true;
+            }
+
+            return false;
+        }
+
+        if (StartsWithKeyword(span, "UPDATE"))
+        {
+            int pos = SkipSpaces(text, start + 6);
+            int identEnd = ScanSqlIdentifierEnd(text, pos);
+            if (identEnd > pos)
+            {
+                int afterIdent = SkipSpaces(text, identEnd);
+                if (afterIdent > identEnd && StartsWithKeyword(text.AsSpan(afterIdent), "SET"))
+                {
+                    sqlEnd = FindSqlClauseBoundary(text, afterIdent + 3);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (StartsWithKeyword(span, "VALUES"))
+        {
+            int pos = SkipSpaces(text, start + 6);
+            if (pos < text.Length && text[pos] == '(')
+            {
+                int closeIdx = ScanBalancedParensOrClauseBoundary(text, pos);
+                sqlEnd = closeIdx;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (StartsWithKeyword(span, "RETURNING"))
+        {
+            int pos = SkipSpaces(text, start + 9);
+            if (pos > start + 9 && pos < text.Length)
+            {
+                sqlEnd = FindSqlClauseBoundary(text, pos);
+                return true;
+            }
+
+            return false;
+        }
+
+        if (StartsWithKeyword(span, "CREATE") || StartsWithKeyword(span, "ALTER") || StartsWithKeyword(span, "DROP"))
+        {
+            int kwLen = StartsWithKeyword(span, "CREATE") ? 6 : StartsWithKeyword(span, "ALTER") ? 5 : 4;
+            int pos = SkipSpaces(text, start + kwLen);
+            if (pos > start + kwLen)
+            {
+                ReadOnlySpan<char> next = text.AsSpan(pos);
+                if (StartsWithKeyword(next, "TABLE") ||
+                    StartsWithKeyword(next, "INDEX") ||
+                    StartsWithKeyword(next, "SCHEMA") ||
+                    StartsWithKeyword(next, "VIEW") ||
+                    StartsWithKeyword(next, "DATABASE"))
+                {
+                    sqlEnd = FindSqlClauseBoundary(text, pos);
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsKeywordWithFollowingIdent(string text, int start, int limit, string keyword)
+    {
+        int i = start;
+        while (i < limit)
+        {
+            char c = text[i];
+            if (c is '\'' or '"')
+            {
+                i = SkipQuoted(text, i, limit);
+                continue;
+            }
+
+            if (IsWordBoundaryBefore(text, i) &&
+                i + keyword.Length <= limit &&
+                StartsWithKeyword(text.AsSpan(i, limit - i), keyword))
+            {
+                int after = SkipSpaces(text, i + keyword.Length);
+                if (after > i + keyword.Length && after < limit && ScanSqlIdentifierEnd(text, after) > after)
+                {
+                    return true;
+                }
+            }
+
+            i++;
+        }
+
+        return false;
+    }
+
+    private static int FindSqlClauseBoundary(string text, int start)
+    {
+        int len = text.Length;
+        int i = start;
+        while (i < len)
+        {
+            char c = text[i];
+            if (c is '\'' or '"')
+            {
+                i = SkipQuoted(text, i, len);
+                continue;
+            }
+
+            if (c == ';')
+            {
+                return i;
+            }
+
+            if (c == ' ' && i + 6 <= len && text.AsSpan(i, 6).Equals(" ---> ", StringComparison.Ordinal))
+            {
+                return i;
+            }
+
+            i++;
+        }
+
+        return len;
+    }
+
+    private static int ScanBalancedParensOrClauseBoundary(string text, int openParenIndex)
+    {
+        int len = text.Length;
+        int depth = 0;
+        int i = openParenIndex;
+        while (i < len)
+        {
+            char c = text[i];
+            if (c is '\'' or '"')
+            {
+                i = SkipQuoted(text, i, len);
+                continue;
+            }
+
+            if (c == '(')
+            {
+                depth++;
+            }
+            else if (c == ')')
+            {
+                depth--;
+                if (depth <= 0)
+                {
+                    return i + 1;
+                }
+            }
+            else if (c == ';')
+            {
+                return i;
+            }
+            else if (c == ' ' && i + 6 <= len && text.AsSpan(i, 6).Equals(" ---> ", StringComparison.Ordinal))
+            {
+                return i;
+            }
+
+            i++;
+        }
+
+        return len;
+    }
+
+    private static int SkipQuoted(string text, int quoteStart, int limit)
+    {
+        char q = text[quoteStart];
+        int i = quoteStart + 1;
+        while (i < limit)
+        {
+            if (text[i] == q)
+            {
+                if (i + 1 < limit && text[i + 1] == q)
+                {
+                    i += 2;
+                    continue;
+                }
+
+                return i + 1;
+            }
+
+            i++;
+        }
+
+        return limit;
+    }
+
+    private static int ScanSqlIdentifierEnd(string text, int start)
+    {
+        int len = text.Length;
+        if (start >= len)
+        {
+            return start;
+        }
+
+        char first = text[start];
+        if (!(char.IsLetter(first) || first is '_' or '"'))
+        {
+            return start;
+        }
+
+        int i = start + 1;
+        while (i < len && (char.IsLetterOrDigit(text[i]) || text[i] is '_' or '.' or '"'))
+        {
+            i++;
+        }
+
+        return i;
+    }
+
+    private static int SkipSpaces(string text, int index)
+    {
+        int i = index;
+        while (i < text.Length && text[i] == ' ')
+        {
+            i++;
+        }
+
+        return i;
+    }
+
+    private static bool IsWordBoundaryBefore(string text, int index) =>
+        index == 0 || !(char.IsLetterOrDigit(text[index - 1]) || text[index - 1] == '_');
+
+    private static bool StartsWithKeyword(ReadOnlySpan<char> span, string keyword)
+    {
+        if (span.Length < keyword.Length)
+        {
+            return false;
+        }
+
+        if (!span[..keyword.Length].Equals(keyword.AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return span.Length == keyword.Length || !(char.IsLetterOrDigit(span[keyword.Length]) || span[keyword.Length] == '_');
+    }
 }

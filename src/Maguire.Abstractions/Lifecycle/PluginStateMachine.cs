@@ -51,7 +51,7 @@ public enum PluginLifecycleState
     Unloading = 8,
 
     /// <summary>
-    /// Collectible ALC reclaimed cleanly (terminal).
+    /// Collectible ALC reclaimed cleanly; retained disk artifact may be reloaded on demand (<c>06-PLUGIN-RUNTIME.md</c> §2).
     /// </summary>
     Unloaded = 9,
 
@@ -68,11 +68,12 @@ public static class PluginStateMachine
 {
     /// <summary>
     /// Determines whether <paramref name="state"/> is a terminal plugin lifecycle state.
+    /// <see cref="PluginLifecycleState.Unloaded"/> is not terminal because retained artifacts may be reloaded on demand (<c>06-PLUGIN-RUNTIME.md</c> §2).
     /// </summary>
     /// <param name="state">The state to check.</param>
     /// <returns><see langword="true"/> if terminal; otherwise <see langword="false"/>.</returns>
     public static bool IsTerminal(PluginLifecycleState state) =>
-        state is PluginLifecycleState.ValidationFailed or PluginLifecycleState.LoadFailed or PluginLifecycleState.Unloaded;
+        state is PluginLifecycleState.ValidationFailed or PluginLifecycleState.LoadFailed;
 
     /// <summary>
     /// Determines whether transitioning from <paramref name="from"/> to <paramref name="to"/> is legal.
@@ -105,6 +106,9 @@ public static class PluginStateMachine
             (PluginLifecycleState.Unloading, PluginLifecycleState.UnloadFailed) => true,
 
             (PluginLifecycleState.UnloadFailed, PluginLifecycleState.Unloading) => true,
+
+            (PluginLifecycleState.Unloaded, PluginLifecycleState.Loaded) => true,
+            (PluginLifecycleState.Unloaded, PluginLifecycleState.LoadFailed) => true,
 
             _ => false,
         };

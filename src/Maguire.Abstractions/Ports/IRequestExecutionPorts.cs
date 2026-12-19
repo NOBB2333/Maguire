@@ -112,6 +112,23 @@ public interface IPostAdmissionRequestBuilder
     /// <param name="sessionAffinityKey">Optional session affinity key.</param>
     /// <returns>This builder instance.</returns>
     IPostAdmissionRequestBuilder WithSessionAffinity(string? sessionAffinityKey);
+
+    /// <summary>
+    /// Gets a value indicating whether signed headers have been sealed on this builder.
+    /// </summary>
+    bool IsSigned => false;
+
+    /// <summary>
+    /// Gets the read-only set of header names covered by business request signing.
+    /// </summary>
+    IReadOnlyCollection<string> SignedHeaderNames => Array.Empty<string>();
+
+    /// <summary>
+    /// Marks the specified header names as covered by the business signature and freezes signed fields against further mutation.
+    /// </summary>
+    /// <param name="headerNames">Header names included in the request signature.</param>
+    /// <returns>This builder instance.</returns>
+    IPostAdmissionRequestBuilder MarkSignedHeaders(params string[] headerNames) => this;
 }
 
 /// <summary>

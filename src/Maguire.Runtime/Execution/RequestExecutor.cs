@@ -31,6 +31,12 @@ public sealed class RequestExecutorOptions
     public int MaxRedirects { get; init; } = 5;
 
     /// <summary>
+    /// Gets a value indicating whether signed requests (<see cref="PreparedRequest.IsSigned"/>) may automatically
+    /// follow 3xx redirects (defaults to <see langword="false"/> so business logic can re-sign explicitly).
+    /// </summary>
+    public bool AllowSignedRequestRedirects { get; init; }
+
+    /// <summary>
     /// Gets the default initial byte reservation for admission when response length is unknown (defaults to 4 KiB).
     /// </summary>
     public long DefaultEstimatedResponseBytes { get; init; } = 4096;
@@ -46,6 +52,12 @@ public sealed class RequestExecutorOptions
     public Uri? DefaultBaseUri { get; init; }
 
     /// <summary>
+    /// Gets the maximum in-process retry sleep duration permitted before returning the transient response
+    /// to the caller instead of stalling a worker slot (defaults to 60 seconds; set to <see cref="Timeout.InfiniteTimeSpan"/> to disable).
+    /// </summary>
+    public TimeSpan MaxRetrySleepDuration { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>
     /// Gets the <see cref="System.TimeProvider"/> used for timestamps and retry delays.
     /// </summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
@@ -58,6 +70,8 @@ public sealed class RequestExecutorOptions
 /// </summary>
 public sealed class RequestExecutor : IRequestExecutor
 {
+    private const long MaxRetryAfterSeconds = 86_400L;
+
     private readonly IResourceGovernor _resourceGovernor;
     private readonly ISessionManager _sessionManager;
     private readonly IReadOnlyDictionary<string, ITransport> _transports;
@@ -205,6 +219,7 @@ public sealed class RequestExecutor : IRequestExecutor
             bool completedEmitted = false;
 
             RequestSpec? effectiveSpec = staticSpec;
+            TimeSpan? pendingRetryDelay = null;
             try
             {
                 // Step 3: Build request after admission, attach isolated session cookies, and re-verify origin.
@@ -262,6 +277,7 @@ public sealed class RequestExecutor : IRequestExecutor
                 EmitStartedIfNeeded(ref startedEmitted, context, startedAtUtc, currentRequestId, currentPermit.PolicyRevision);
 
                 int redirectCount = 0;
+                bool isCrossOriginRedirect = false;
                 TransportResponse? transportResponse = null;
 
                 while (true)
@@ -272,7 +288,7 @@ public sealed class RequestExecutor : IRequestExecutor
                     TransportContext transportCtx = new(
                         currentTarget,
                         context.WorkerIdentity,
-                        session?.SessionId,
+                        isCrossOriginRedirect ? null : session?.SessionId,
                         currentRequestId,
                         Activity.Current?.TraceId.ToString(),
                         _options.MaxResponseBytes,
@@ -310,7 +326,7 @@ public sealed class RequestExecutor : IRequestExecutor
                     }
                     catch (Exception ex) when (IsTransientException(ex))
                     {
-                        if (CanRetry(effectiveSpec, attemptNumber, maxAttempts, sequenceStartUtc, retryAfter: null))
+                        if (TryComputeRetryDelay(effectiveSpec, attemptNumber, maxAttempts, sequenceStartUtc, retryAfter: null, out TimeSpan backoffDelay))
                         {
                             EmitCompletedOnce(
                                 ref completedEmitted,
@@ -324,8 +340,7 @@ public sealed class RequestExecutor : IRequestExecutor
                                 ex.GetType().Name);
                             Interlocked.Exchange(ref transferablePermit, null)?.Dispose();
                             permitTransferred = true;
-                            await DelayForRetryAsync(effectiveSpec.RetryPolicy, attemptNumber, retryAfter: null, effectiveCt)
-                                .ConfigureAwait(false);
+                            pendingRetryDelay = backoffDelay;
                             transportResponse = null;
                             break;
                         }
@@ -367,22 +382,51 @@ public sealed class RequestExecutor : IRequestExecutor
                     bool responseTransferred = false;
                     try
                     {
-                        // Step 5: Apply Set-Cookie headers to isolated session.
-                        if (session is not null &&
+                        // Step 5: Apply Set-Cookie headers ONLY to same-origin isolated sessions (never poison across origins).
+                        if (!isCrossOriginRedirect &&
+                            session is not null &&
                             TryGetHeaderValues(transportResponse.Metadata.Headers, "Set-Cookie", out IReadOnlyList<string>? setCookies) &&
                             setCookies.Count > 0)
                         {
                             await session.ApplySetCookieHeadersAsync(setCookies, effectiveCt).ConfigureAwait(false);
                         }
 
-                        // Check redirect (301/302/303/307/308).
+                        // Check redirect (301/302/303/307/308). Signed requests do NOT auto-redirect by default so callers can re-sign.
+                        bool isSigned = currentPrepared.IsSigned ||
+                                        currentPrepared.Spec.IsSigned ||
+                                        currentPrepared.SignedHeaderNames.Count > 0 ||
+                                        currentPrepared.Spec.SignedHeaderNames.Count > 0;
+
                         if (_options.FollowRedirects &&
+                            (!isSigned || _options.AllowSignedRequestRedirects) &&
                             IsRedirectStatus(transportResponse.Metadata.StatusCode) &&
-                            TryResolveRedirectUri(
+                            TryResolveRedirectLocation(
                                 currentPrepared.ResolvedUri,
                                 transportResponse.Metadata.Headers,
-                                out Uri? redirectUri))
+                                out Uri? redirectUri,
+                                out string? redirectRejectReason))
                         {
+                            if (redirectRejectReason is not null)
+                            {
+                                await transportResponse.DisposeAsync().ConfigureAwait(false);
+                                transportResponse = null;
+                                responseTransferred = true;
+                                EmitCompletedOnce(
+                                    ref completedEmitted,
+                                    ExecutionOutcomeKind.Rejected,
+                                    Stopwatch.GetElapsedTime(currentIntentTs),
+                                    currentAdmissionWait,
+                                    currentWaitReason,
+                                    context,
+                                    currentRequestId,
+                                    capturedRevision,
+                                    "DisallowedRedirectUri");
+                                Interlocked.Exchange(ref transferablePermit, null)?.Dispose();
+                                permitTransferred = true;
+                                throw new UnauthorizedAccessException(
+                                    $"Redirect from '{SanitizeUriForError(currentPrepared.ResolvedUri)}' rejected: {redirectRejectReason}");
+                            }
+
                             if (redirectCount >= _options.MaxRedirects)
                             {
                                 await transportResponse.DisposeAsync().ConfigureAwait(false);
@@ -427,6 +471,11 @@ public sealed class RequestExecutor : IRequestExecutor
                             redirectCount++;
 
                             bool sameOrigin = SameOrigin(currentPrepared.ResolvedUri, redirectUri!);
+                            if (!sameOrigin)
+                            {
+                                isCrossOriginRedirect = true;
+                            }
+
                             string nextMethod = (statusCode == 303 || ((statusCode is 301 or 302) && currentPrepared.Spec.Method is not ("GET" or "HEAD")))
                                 ? "GET"
                                 : currentPrepared.Spec.Method;
@@ -434,13 +483,14 @@ public sealed class RequestExecutor : IRequestExecutor
                                 ? RequestBodySpec.Empty
                                 : currentPrepared.Body;
 
+                            string? hopSessionId = isCrossOriginRedirect ? null : currentTarget.SessionId;
                             RequestTarget hopTarget = new(
                                 currentTarget.SourceId,
-                                new Uri(redirectUri!.GetLeftPart(UriPartial.Authority), UriKind.Absolute),
+                                BuildSafeOriginUri(redirectUri!),
                                 currentTarget.AuthorizationScope,
-                                currentTarget.SessionId,
+                                hopSessionId,
                                 currentTarget.TransportId,
-                                redirectUri.PathAndQuery);
+                                redirectUri!.PathAndQuery);
 
                             long hopIntentTs = Stopwatch.GetTimestamp();
                             DateTimeOffset hopStartedAt = _options.TimeProvider.GetUtcNow();
@@ -469,10 +519,13 @@ public sealed class RequestExecutor : IRequestExecutor
                                 ?? (currentPermit as IResourcePermitMetadata)?.WaitReason
                                 ?? ResourceWaitReason.None;
 
+                            // Always strip Host, Authorization, Proxy-Authorization, Cookie, X-Sign*, X-Auth*, X-Api-Key*,
+                            // and all SignedHeaderNames on redirects; re-attach isolated session cookies ONLY on same-origin hops.
                             Dictionary<string, IReadOnlyList<string>> hopHeaders = FilterRedirectHeaders(
                                 currentPrepared.EffectiveHeaders,
-                                sameOrigin);
-                            if (sameOrigin && session is not null && !session.IsInvalidated && session.Cookies.Count > 0)
+                                currentPrepared.SignedHeaderNames,
+                                currentPrepared.Spec.SignedHeaderNames);
+                            if (!isCrossOriginRedirect && sameOrigin && session is not null && !session.IsInvalidated && session.Cookies.Count > 0)
                             {
                                 hopHeaders["Cookie"] = [FormatCookieHeader(session.Cookies)];
                             }
@@ -489,7 +542,7 @@ public sealed class RequestExecutor : IRequestExecutor
                                 currentPrepared.Spec.RetryPolicy,
                                 currentPrepared.Spec.DedupPolicy,
                                 currentPrepared.Spec.HandlerId,
-                                currentPrepared.Spec.SessionAffinityKey,
+                                isCrossOriginRedirect ? null : currentPrepared.Spec.SessionAffinityKey,
                                 currentPrepared.Spec.Priority,
                                 currentPrepared.Spec.DueAtUtc,
                                 currentPrepared.Spec.DeadlineUtc);
@@ -511,7 +564,7 @@ public sealed class RequestExecutor : IRequestExecutor
                         if (IsTransientStatusCode(transportResponse.Metadata.StatusCode))
                         {
                             TimeSpan? retryAfter = ParseRetryAfter(transportResponse.Metadata.Headers);
-                            if (CanRetry(effectiveSpec, attemptNumber, maxAttempts, sequenceStartUtc, retryAfter))
+                            if (TryComputeRetryDelay(effectiveSpec, attemptNumber, maxAttempts, sequenceStartUtc, retryAfter, out TimeSpan statusBackoffDelay))
                             {
                                 int status = transportResponse.Metadata.StatusCode;
                                 await transportResponse.DisposeAsync().ConfigureAwait(false);
@@ -529,8 +582,7 @@ public sealed class RequestExecutor : IRequestExecutor
                                     $"HttpStatus:{status}");
                                 Interlocked.Exchange(ref transferablePermit, null)?.Dispose();
                                 permitTransferred = true;
-                                await DelayForRetryAsync(effectiveSpec.RetryPolicy, attemptNumber, retryAfter, effectiveCt)
-                                    .ConfigureAwait(false);
+                                pendingRetryDelay = statusBackoffDelay;
                                 break;
                             }
                         }
@@ -567,6 +619,12 @@ public sealed class RequestExecutor : IRequestExecutor
                 {
                     permit.Dispose();
                 }
+            }
+
+            // Sleep for retry backoff strictly AFTER releasing the HTTP concurrency permit!
+            if (pendingRetryDelay.HasValue && pendingRetryDelay.Value > TimeSpan.Zero)
+            {
+                await Task.Delay(pendingRetryDelay.Value, _options.TimeProvider, effectiveCt).ConfigureAwait(false);
             }
         }
     }
@@ -628,15 +686,21 @@ public sealed class RequestExecutor : IRequestExecutor
         if (!target.MatchesOrigin(resolvedUri))
         {
             throw new UnauthorizedAccessException(
-                $"Resolved URI '{resolvedUri}' violates pre-admitted RequestTarget origin '{target.AllowedOrigin}'.");
+                $"Resolved URI '{SanitizeUriForError(resolvedUri)}' violates pre-admitted RequestTarget origin '{FormatOriginForError(target.AllowedOrigin)}'.");
         }
+
+        HashSet<string> signedHeadersSet = spec.SignedHeaderNames.Count == 0
+            ? []
+            : new HashSet<string>(spec.SignedHeaderNames, StringComparer.OrdinalIgnoreCase);
 
         Dictionary<string, IReadOnlyList<string>> mergedHeaders = new(spec.Headers, StringComparer.OrdinalIgnoreCase);
         if (session is not null && !session.IsInvalidated)
         {
             foreach ((string name, string value) in session.Headers)
             {
-                if (!explicitHeaders.Contains(name) && !mergedHeaders.ContainsKey(name))
+                if (!explicitHeaders.Contains(name) &&
+                    !signedHeadersSet.Contains(name) &&
+                    !mergedHeaders.ContainsKey(name))
                 {
                     mergedHeaders[name] = [value];
                 }
@@ -644,6 +708,7 @@ public sealed class RequestExecutor : IRequestExecutor
 
             if (session.Cookies.Count > 0 &&
                 !explicitHeaders.Contains("Cookie") &&
+                !signedHeadersSet.Contains("Cookie") &&
                 !mergedHeaders.ContainsKey("Cookie"))
             {
                 mergedHeaders["Cookie"] = [FormatCookieHeader(session.Cookies)];
@@ -656,7 +721,11 @@ public sealed class RequestExecutor : IRequestExecutor
             resolvedUri,
             new ReadOnlyDictionary<string, IReadOnlyList<string>>(mergedHeaders),
             spec.Body,
-            _options.TimeProvider.GetUtcNow());
+            _options.TimeProvider.GetUtcNow())
+        {
+            IsSigned = spec.IsSigned,
+            SignedHeaderNames = spec.SignedHeaderNames,
+        };
 
         return new BuiltRequest(spec, prepared);
     }
@@ -700,6 +769,7 @@ public sealed class RequestExecutor : IRequestExecutor
 
         if (response.Body.Kind == ResponseBodyKind.Empty)
         {
+            response.Body.Dispose();
             permit?.Dispose();
             EmitCompleted(
                 ExecutionOutcomeKind.Succeeded,
@@ -725,23 +795,16 @@ public sealed class RequestExecutor : IRequestExecutor
                 publicMetadataPermit.ReleaseConcurrencyEarly();
             }
 
-            ResponseBody wrappedBody;
-            if (permit is null)
-            {
-                long reservedBytes = response.Body.ReservedBytes;
-                ReadOnlyMemory<byte> slice = response.Body.TransferBuffered(out IMemoryOwner<byte>? owner);
-                wrappedBody = owner is not null
-                    ? ResponseBody.FromMemoryOwner(owner, slice.Length, reservedBytes: reservedBytes)
-                    : ResponseBody.FromMemory(slice, reservedBytes: reservedBytes);
-            }
-            else
-            {
-                long reservedBytes = response.Body.ReservedBytes;
-                ReadOnlyMemory<byte> slice = response.Body.TransferBuffered(out IMemoryOwner<byte>? owner);
-                wrappedBody = owner is not null
-                    ? ResponseBody.FromMemoryOwner(owner, slice.Length, _ => permit.Dispose(), reservedBytes)
-                    : ResponseBody.FromMemory(slice, _ => permit.Dispose(), reservedBytes);
-            }
+            long reservedBytes = response.Body.ReservedBytes;
+            bool clearOnDispose = response.Body.ClearOnDispose;
+            ReadOnlyMemory<byte> slice = response.Body.TransferBuffered(out IMemoryOwner<byte>? owner);
+            // Dispose the drained original ResponseBody so any upstream byte-release callback still executes.
+            response.Body.Dispose();
+
+            Action<long>? releaseCallback = permit is null ? null : _ => permit.Dispose();
+            ResponseBody wrappedBody = owner is not null
+                ? ResponseBody.FromMemoryOwner(owner, slice.Length, releaseCallback, reservedBytes, clearOnDispose)
+                : ResponseBody.FromMemory(slice, releaseCallback, reservedBytes);
 
             EmitCompleted(
                 ExecutionOutcomeKind.Succeeded,
@@ -759,6 +822,10 @@ public sealed class RequestExecutor : IRequestExecutor
         if (response.Body.Kind == ResponseBodyKind.Streaming)
         {
             Stream innerStream = response.Body.TransferStream();
+            long? knownLength = response.Body.KnownLength;
+            // Dispose the drained original ResponseBody so any upstream byte-release callback executes cleanly.
+            response.Body.Dispose();
+
             using (_streamingGate.EnterScope())
             {
                 _activeStreamingByAttempt[attemptKey] = _activeStreamingByAttempt.GetValueOrDefault(attemptKey) + 1;
@@ -795,7 +862,7 @@ public sealed class RequestExecutor : IRequestExecutor
                         outcome.ErrorCategory);
                 });
 
-            ResponseBody wrappedStreamBody = ResponseBody.FromStream(trackedStream, response.Body.KnownLength);
+            ResponseBody wrappedStreamBody = ResponseBody.FromStream(trackedStream, knownLength);
             return new TransportResponse(updatedMetadata, wrappedStreamBody);
         }
 
@@ -935,13 +1002,16 @@ public sealed class RequestExecutor : IRequestExecutor
     private static bool IsRedirectStatus(int statusCode) =>
         statusCode is 301 or 302 or 303 or 307 or 308;
 
-    private static bool TryResolveRedirectUri(
+    private static bool TryResolveRedirectLocation(
         Uri currentUri,
         IReadOnlyDictionary<string, IReadOnlyList<string>> headers,
-        out Uri? redirectUri)
+        out Uri? redirectUri,
+        out string? rejectReason)
     {
         redirectUri = null;
-        if (!headers.TryGetValue("Location", out IReadOnlyList<string>? values) || values.Count == 0)
+        rejectReason = null;
+
+        if (!TryGetHeaderValues(headers, "Location", out IReadOnlyList<string> values) || values.Count == 0)
         {
             return false;
         }
@@ -952,22 +1022,73 @@ public sealed class RequestExecutor : IRequestExecutor
             return false;
         }
 
-        return Uri.TryCreate(currentUri, location.Trim(), out redirectUri) && redirectUri.IsAbsoluteUri;
+        string trimmed = location.Trim();
+        if (!Uri.TryCreate(currentUri, trimmed, out Uri? candidate) || !candidate.IsAbsoluteUri)
+        {
+            rejectReason = "Location header could not be resolved to a valid absolute URI.";
+            return true;
+        }
+
+        if (!string.Equals(candidate.Scheme, "http", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(candidate.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            rejectReason = $"Redirect scheme '{candidate.Scheme}' is not allowed (only http/https permitted).";
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate.IdnHost))
+        {
+            rejectReason = "Redirect URI has an empty host.";
+            return true;
+        }
+
+        if (!string.IsNullOrEmpty(candidate.UserInfo))
+        {
+            rejectReason = "Redirect URI contains embedded UserInfo credentials.";
+            return true;
+        }
+
+        redirectUri = candidate;
+        return true;
+    }
+
+    private static Uri BuildSafeOriginUri(Uri absoluteUri)
+    {
+        string host = absoluteUri.HostNameType == UriHostNameType.IPv6
+            ? $"[{absoluteUri.IdnHost}]"
+            : absoluteUri.IdnHost;
+        return new Uri($"{absoluteUri.Scheme.ToLowerInvariant()}://{host}:{absoluteUri.Port}", UriKind.Absolute);
     }
 
     private static bool SameOrigin(Uri left, Uri right) =>
         string.Equals(left.Scheme, right.Scheme, StringComparison.OrdinalIgnoreCase) &&
-        string.Equals(left.Host, right.Host, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(left.IdnHost, right.IdnHost, StringComparison.OrdinalIgnoreCase) &&
         left.Port == right.Port;
 
     private static Dictionary<string, IReadOnlyList<string>> FilterRedirectHeaders(
         IReadOnlyDictionary<string, IReadOnlyList<string>> source,
-        bool sameOrigin)
+        IReadOnlyCollection<string> preparedSignedHeaders,
+        IReadOnlyCollection<string> specSignedHeaders)
     {
+        HashSet<string>? explicitSigned = null;
+        if (preparedSignedHeaders.Count > 0 || specSignedHeaders.Count > 0)
+        {
+            explicitSigned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string h in preparedSignedHeaders)
+            {
+                explicitSigned.Add(h);
+            }
+
+            foreach (string h in specSignedHeaders)
+            {
+                explicitSigned.Add(h);
+            }
+        }
+
         Dictionary<string, IReadOnlyList<string>> result = new(StringComparer.OrdinalIgnoreCase);
         foreach ((string key, IReadOnlyList<string> values) in source)
         {
-            if (!sameOrigin && IsCrossOriginSensitiveHeader(key))
+            if (IsRedirectStrippedHeader(key) || (explicitSigned is not null && explicitSigned.Contains(key)))
             {
                 continue;
             }
@@ -978,43 +1099,54 @@ public sealed class RequestExecutor : IRequestExecutor
         return result;
     }
 
-    private static bool IsCrossOriginSensitiveHeader(string headerName) =>
+    private static bool IsRedirectStrippedHeader(string headerName) =>
+        headerName.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
         headerName.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
         headerName.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) ||
         headerName.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
+        headerName.Equals("X-Maguire-Api-Key", StringComparison.OrdinalIgnoreCase) ||
         headerName.StartsWith("X-Sign", StringComparison.OrdinalIgnoreCase) ||
         headerName.StartsWith("X-Auth", StringComparison.OrdinalIgnoreCase) ||
         headerName.StartsWith("X-Api-Key", StringComparison.OrdinalIgnoreCase);
 
     private TimeSpan? ParseRetryAfter(IReadOnlyDictionary<string, IReadOnlyList<string>> headers)
     {
-        if (!headers.TryGetValue("Retry-After", out IReadOnlyList<string>? values) || values.Count == 0)
+        if (!TryGetHeaderValues(headers, "Retry-After", out IReadOnlyList<string> values) || values.Count == 0)
         {
             return null;
         }
 
         string raw = values[0].Trim();
-        if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int seconds) && seconds >= 0)
+        if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long seconds) && seconds >= 0)
         {
-            return TimeSpan.FromSeconds(seconds);
+            return TimeSpan.FromSeconds(Math.Min(seconds, MaxRetryAfterSeconds));
         }
 
         if (DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset date))
         {
             TimeSpan delta = date - _options.TimeProvider.GetUtcNow();
-            return delta > TimeSpan.Zero ? delta : TimeSpan.Zero;
+            if (delta <= TimeSpan.Zero)
+            {
+                return TimeSpan.Zero;
+            }
+
+            TimeSpan maxDelay = TimeSpan.FromSeconds(MaxRetryAfterSeconds);
+            return delta > maxDelay ? maxDelay : delta;
         }
 
         return null;
     }
 
-    private bool CanRetry(
+    private bool TryComputeRetryDelay(
         RequestSpec spec,
         int attemptNumber,
         int maxAttempts,
         DateTimeOffset sequenceStartUtc,
-        TimeSpan? retryAfter)
+        TimeSpan? retryAfter,
+        out TimeSpan delay)
     {
+        delay = TimeSpan.Zero;
+
         if (spec.Idempotency != RequestIdempotency.SafeReplayable)
         {
             return false;
@@ -1025,14 +1157,44 @@ public sealed class RequestExecutor : IRequestExecutor
             return false;
         }
 
-        DateTimeOffset now = _options.TimeProvider.GetUtcNow();
-        if (spec.RetryPolicy.MaxTotalDuration is TimeSpan maxDuration &&
-            now - sequenceStartUtc >= maxDuration)
+        RetryPolicy policy = spec.RetryPolicy;
+        double maxAllowedMs = MaxRetryAfterSeconds * 1000.0;
+        if (policy.RespectRetryAfter && retryAfter.HasValue)
+        {
+            // Honor server Retry-After (already clamped to MaxRetryAfterSeconds) without shortening below server guidance.
+            delay = retryAfter.Value;
+        }
+        else
+        {
+            double multiplier = Math.Max(1.0, policy.BackoffMultiplier);
+            double factor = Math.Pow(multiplier, Math.Max(0, attemptNumber - 1));
+            double baseMs = double.IsFinite(factor)
+                ? policy.InitialDelay.TotalMilliseconds * factor
+                : maxAllowedMs;
+            double cappedMs = policy.MaxDelay > TimeSpan.Zero
+                ? Math.Min(baseMs, policy.MaxDelay.TotalMilliseconds)
+                : baseMs;
+            cappedMs = double.IsFinite(cappedMs) ? Math.Clamp(cappedMs, 0.0, maxAllowedMs) : maxAllowedMs;
+            double jitterMs = cappedMs > 0 ? Random.Shared.NextDouble() * Math.Min(25.0, cappedMs * 0.2) : 0.0;
+            double totalMs = Math.Clamp(cappedMs + jitterMs, 0.0, maxAllowedMs);
+            delay = TimeSpan.FromMilliseconds(totalMs);
+        }
+
+        if (_options.MaxRetrySleepDuration != Timeout.InfiniteTimeSpan &&
+            _options.MaxRetrySleepDuration >= TimeSpan.Zero &&
+            delay > _options.MaxRetrySleepDuration)
         {
             return false;
         }
 
-        if (spec.DeadlineUtc is DateTimeOffset deadline && now >= deadline)
+        DateTimeOffset now = _options.TimeProvider.GetUtcNow();
+        if (policy.MaxTotalDuration is TimeSpan maxDuration &&
+            (now - sequenceStartUtc) + delay >= maxDuration)
+        {
+            return false;
+        }
+
+        if (spec.DeadlineUtc is DateTimeOffset deadline && now + delay >= deadline)
         {
             return false;
         }
@@ -1040,33 +1202,25 @@ public sealed class RequestExecutor : IRequestExecutor
         return true;
     }
 
-    private async Task DelayForRetryAsync(
-        RetryPolicy policy,
-        int attemptNumber,
-        TimeSpan? retryAfter,
-        CancellationToken ct)
+    private static string FormatOriginForError(Uri? origin) =>
+        origin is null ? "<none>" : $"{origin.Scheme}://{origin.IdnHost}:{origin.Port}";
+
+    private static string SanitizeUriForError(Uri uri)
     {
-        TimeSpan delay;
-        if (policy.RespectRetryAfter && retryAfter.HasValue)
+        if (!uri.IsAbsoluteUri)
         {
-            delay = retryAfter.Value;
-        }
-        else
-        {
-            double multiplier = Math.Max(1.0, policy.BackoffMultiplier);
-            double factor = Math.Pow(multiplier, Math.Max(0, attemptNumber - 1));
-            double baseMs = policy.InitialDelay.TotalMilliseconds * factor;
-            double cappedMs = policy.MaxDelay > TimeSpan.Zero
-                ? Math.Min(baseMs, policy.MaxDelay.TotalMilliseconds)
-                : baseMs;
-            double jitterMs = cappedMs > 0 ? Random.Shared.NextDouble() * Math.Min(25.0, cappedMs * 0.2) : 0;
-            delay = TimeSpan.FromMilliseconds(cappedMs + jitterMs);
+            string raw = uri.OriginalString;
+            int cut = raw.IndexOfAny(['?', '#']);
+            return cut >= 0 ? raw[..cut] : raw;
         }
 
-        if (delay > TimeSpan.Zero)
+        if (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
         {
-            await Task.Delay(delay, _options.TimeProvider, ct).ConfigureAwait(false);
+            return $"{uri.Scheme}://{uri.IdnHost}:{uri.Port}{uri.AbsolutePath}";
         }
+
+        return $"{uri.Scheme}:<redacted>";
     }
 
     private sealed record BuiltRequest(RequestSpec Spec, PreparedRequest Prepared);
@@ -1075,7 +1229,10 @@ public sealed class RequestExecutor : IRequestExecutor
     {
         private readonly RequestTarget _target;
         private readonly Dictionary<string, IReadOnlyList<string>> _headers = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ReadOnlyDictionary<string, IReadOnlyList<string>> _readOnlyHeaders;
         private readonly HashSet<string> _explicitHeaderNames = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _signedHeaderNames = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ReadOnlySet<string> _readOnlySignedHeaderNames;
         private readonly List<KeyValuePair<string, string>> _queryParams = [];
         private string _method = "GET";
         private string _pathOrUri;
@@ -1086,10 +1243,13 @@ public sealed class RequestExecutor : IRequestExecutor
         private RetryPolicy _retryPolicy = RetryPolicy.Default;
         private DedupPolicy _dedupPolicy = DedupPolicy.Default;
         private string? _sessionAffinityKey;
+        private bool _isSigned;
 
         public PostAdmissionRequestBuilder(RequestTarget target)
         {
             _target = target;
+            _readOnlyHeaders = new ReadOnlyDictionary<string, IReadOnlyList<string>>(_headers);
+            _readOnlySignedHeaderNames = new ReadOnlySet<string>(_signedHeaderNames);
             _pathOrUri = target.TargetPathOrUri ?? "/";
             _sessionAffinityKey = target.SessionId;
         }
@@ -1097,28 +1257,59 @@ public sealed class RequestExecutor : IRequestExecutor
         public RequestTarget Target => _target;
         public string Method => _method;
         public string PathOrUri => _pathOrUri;
-        public IReadOnlyDictionary<string, IReadOnlyList<string>> Headers => _headers;
+        public IReadOnlyDictionary<string, IReadOnlyList<string>> Headers => _readOnlyHeaders;
         public RequestBodySpec Body => _body;
         public IReadOnlySet<string> ExplicitHeaderNames => _explicitHeaderNames;
+        public bool IsSigned => _isSigned;
+        public IReadOnlyCollection<string> SignedHeaderNames => _readOnlySignedHeaderNames;
 
         public IPostAdmissionRequestBuilder WithMethod(string method)
         {
+            if (_isSigned)
+            {
+                throw new InvalidOperationException("Cannot change HTTP method after marking request signed.");
+            }
+
             ArgumentException.ThrowIfNullOrWhiteSpace(method);
-            _method = method.Trim().ToUpperInvariant();
+            for (int i = 0; i < method.Length; i++)
+            {
+                char c = method[i];
+                if (!IsHttpTokenChar(c))
+                {
+                    throw new ArgumentException("Invalid HTTP method token.", nameof(method));
+                }
+            }
+
+            _method = method.ToUpperInvariant();
             return this;
         }
 
         public IPostAdmissionRequestBuilder WithUri(string pathOrUri)
         {
+            if (_isSigned)
+            {
+                throw new InvalidOperationException("Cannot change request URI after marking request signed.");
+            }
+
             ArgumentException.ThrowIfNullOrWhiteSpace(pathOrUri);
-            Uri candidate = new(pathOrUri, UriKind.RelativeOrAbsolute);
+            string trimmed = pathOrUri.Trim();
+            if (trimmed.StartsWith("//", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"/\", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"\/", StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException(
+                    "Protocol-relative or backslash-prefixed URI is forbidden post-admission because it can escape the admitted RequestTarget origin.");
+            }
+
+            Uri candidate = new(trimmed, UriKind.RelativeOrAbsolute);
             if (!_target.MatchesOrigin(candidate))
             {
                 throw new UnauthorizedAccessException(
-                    $"URI '{pathOrUri}' violates pre-admitted RequestTarget origin '{_target.AllowedOrigin}'.");
+                    $"URI '{SanitizeUriForError(candidate)}' violates pre-admitted RequestTarget origin '{FormatOriginForError(_target.AllowedOrigin)}'.");
             }
 
-            _pathOrUri = pathOrUri.Trim();
+            _pathOrUri = trimmed;
             return this;
         }
 
@@ -1127,6 +1318,17 @@ public sealed class RequestExecutor : IRequestExecutor
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
             ArgumentNullException.ThrowIfNull(value);
             string trimmed = name.Trim();
+            if (trimmed.IndexOfAny(['\r', '\n']) >= 0 || value.IndexOfAny(['\r', '\n']) >= 0)
+            {
+                throw new ArgumentException("HTTP header name and value must not contain CR or LF characters.");
+            }
+
+            if (_signedHeaderNames.Contains(trimmed))
+            {
+                throw new InvalidOperationException(
+                    $"Cannot modify signed header '{trimmed}' after MarkSignedHeaders has been called.");
+            }
+
             _headers[trimmed] = [value];
             _explicitHeaderNames.Add(trimmed);
             return this;
@@ -1134,6 +1336,11 @@ public sealed class RequestExecutor : IRequestExecutor
 
         public IPostAdmissionRequestBuilder WithQuery(string name, string value)
         {
+            if (_isSigned)
+            {
+                throw new InvalidOperationException("Cannot add query parameters after marking request signed.");
+            }
+
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
             ArgumentNullException.ThrowIfNull(value);
             _queryParams.Add(new KeyValuePair<string, string>(name.Trim(), value));
@@ -1142,6 +1349,11 @@ public sealed class RequestExecutor : IRequestExecutor
 
         public IPostAdmissionRequestBuilder WithBody(RequestBodySpec body)
         {
+            if (_isSigned)
+            {
+                throw new InvalidOperationException("Cannot modify request body after marking request signed.");
+            }
+
             ArgumentNullException.ThrowIfNull(body);
             _body = body;
             return this;
@@ -1186,14 +1398,36 @@ public sealed class RequestExecutor : IRequestExecutor
             return this;
         }
 
+        public IPostAdmissionRequestBuilder MarkSignedHeaders(params string[] headerNames)
+        {
+            ArgumentNullException.ThrowIfNull(headerNames);
+            if (headerNames.Length == 0)
+            {
+                throw new ArgumentException("At least one signed header name must be specified.", nameof(headerNames));
+            }
+
+            for (int i = 0; i < headerNames.Length; i++)
+            {
+                ArgumentException.ThrowIfNullOrWhiteSpace(headerNames[i], nameof(headerNames));
+                _signedHeaderNames.Add(headerNames[i].Trim());
+            }
+
+            _isSigned = true;
+            return this;
+        }
+
         public RequestSpec BuildSpec()
         {
             Uri finalUri = BuildFinalUri();
             if (!_target.MatchesOrigin(finalUri))
             {
                 throw new UnauthorizedAccessException(
-                    $"URI '{finalUri}' violates pre-admitted RequestTarget origin '{_target.AllowedOrigin}'.");
+                    $"URI '{SanitizeUriForError(finalUri)}' violates pre-admitted RequestTarget origin '{FormatOriginForError(_target.AllowedOrigin)}'.");
             }
+
+            IReadOnlyCollection<string> signedSnapshot = _signedHeaderNames.Count == 0
+                ? Array.Empty<string>()
+                : Array.AsReadOnly(_signedHeaderNames.ToArray());
 
             return new RequestSpec(
                 _method,
@@ -1206,7 +1440,11 @@ public sealed class RequestExecutor : IRequestExecutor
                 _timeout,
                 _retryPolicy,
                 _dedupPolicy,
-                sessionAffinityKey: _sessionAffinityKey);
+                sessionAffinityKey: _sessionAffinityKey)
+            {
+                IsSigned = _isSigned,
+                SignedHeaderNames = signedSnapshot,
+            };
         }
 
         private Uri BuildFinalUri()
@@ -1216,19 +1454,47 @@ public sealed class RequestExecutor : IRequestExecutor
                 return new Uri(_pathOrUri, UriKind.RelativeOrAbsolute);
             }
 
-            StringBuilder sb = new(_pathOrUri);
-            char separator = _pathOrUri.Contains('?', StringComparison.Ordinal) ? '&' : '?';
+            int fragmentIndex = _pathOrUri.IndexOf('#', StringComparison.Ordinal);
+            string basePart = fragmentIndex >= 0 ? _pathOrUri[..fragmentIndex] : _pathOrUri;
+            string fragmentPart = fragmentIndex >= 0 ? _pathOrUri[fragmentIndex..] : string.Empty;
+
+            StringBuilder sb = new(basePart.Length + (_queryParams.Count * 24) + fragmentPart.Length);
+            sb.Append(basePart);
+
+            bool hasQuery = basePart.Contains('?', StringComparison.Ordinal);
+            bool endsWithSeparator = basePart.Length > 0 && (basePart[^1] == '?' || basePart[^1] == '&');
+
             foreach ((string key, string value) in _queryParams)
             {
-                sb.Append(separator);
+                if (!hasQuery)
+                {
+                    sb.Append('?');
+                    hasQuery = true;
+                }
+                else if (!endsWithSeparator)
+                {
+                    sb.Append('&');
+                }
+
+                endsWithSeparator = false;
                 sb.Append(Uri.EscapeDataString(key));
                 sb.Append('=');
                 sb.Append(Uri.EscapeDataString(value));
-                separator = '&';
+            }
+
+            if (fragmentPart.Length > 0)
+            {
+                sb.Append(fragmentPart);
             }
 
             return new Uri(sb.ToString(), UriKind.RelativeOrAbsolute);
         }
+
+        private static bool IsHttpTokenChar(char c) =>
+            (c is >= 'A' and <= 'Z') ||
+            (c is >= 'a' and <= 'z') ||
+            (c is >= '0' and <= '9') ||
+            c is '!' or '#' or '$' or '%' or '&' or '\'' or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~';
     }
 
     private readonly record struct StreamCompletionInfo(ExecutionOutcomeKind Kind, string? ErrorCategory);

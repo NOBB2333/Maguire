@@ -5,12 +5,13 @@ using System.Net.Http.Headers;
 using Maguire.Abstractions.Models;
 using Maguire.Abstractions.Ownership;
 using Maguire.Abstractions.Ports;
+using Maguire.Transport.Http.Internal;
 
 namespace Maguire.Transport.Http;
 
 /// <summary>
 /// Production <see cref="ITransport"/> backed by pooled <see cref="SocketsHttpHandler"/> connection groups,
-/// strict SSRF validation, header-first response reading, and fast/slow <see cref="ResponseBody"/> ownership
+/// strict SSRF validation, bounded decompression, header-first response reading, and fast/slow <see cref="ResponseBody"/> ownership
 /// (<c>TECHNICAL-SPEC.md</c> §9.1, §10.1; <c>02-DOWNLOADER.md</c>).
 /// </summary>
 public sealed class HttpTransport : ITransport, IDisposable
@@ -56,7 +57,8 @@ public sealed class HttpTransport : ITransport, IDisposable
 
         if (!request.ResolvedUri.IsAbsoluteUri)
         {
-            throw new InvalidOperationException($"PreparedRequest URI '{request.ResolvedUri}' must be absolute.");
+            throw new InvalidOperationException(
+                $"PreparedRequest URI '{EndpointSecurityValidator.SanitizeUriForError(request.ResolvedUri)}' must be absolute.");
         }
 
         await _securityValidator.ValidateOrThrowAsync(request.ResolvedUri, ct).ConfigureAwait(false);
@@ -65,16 +67,22 @@ public sealed class HttpTransport : ITransport, IDisposable
             ? context.MaxResponseBytes
             : _options.DefaultMaxResponseBytes;
 
+        string? effectiveSessionId = context.SessionId ?? request.Target.SessionId ?? request.Spec.SessionAffinityKey;
         ConnectionGroupKey groupKey = ConnectionGroupKey.Create(
             request.ResolvedUri,
-            context.Target.AuthorizationScope);
+            context.Target.AuthorizationScope,
+            tenantId: context.TenantId?.Value,
+            sessionId: effectiveSessionId);
 
         ConnectionGroupLease lease = _pool.AcquireLease(groupKey);
         HttpResponseMessage? response = null;
+        Stream? payloadStream = null;
         bool transferOwnershipToStream = false;
 
         long startTimestamp = Stopwatch.GetTimestamp();
         DateTimeOffset startedAtUtc = DateTimeOffset.UtcNow;
+        string sanitizedUri = EndpointSecurityValidator.SanitizeUriForError(request.ResolvedUri);
+        bool clearBuffers = _options.ClearSensitiveBuffersOnDispose || HasSensitiveRequestHeaders(request.EffectiveHeaders);
 
         try
         {
@@ -94,10 +102,13 @@ public sealed class HttpTransport : ITransport, IDisposable
             }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && headerCts.IsCancellationRequested)
             {
-                throw new TimeoutException($"HTTP response headers timed out after {headerTimeout.TotalMilliseconds:F0} ms.", ex);
+                throw new TimeoutException(
+                    $"HTTP response headers timed out after {headerTimeout.TotalMilliseconds:F0} ms for '{sanitizedUri}'.",
+                    ex);
             }
 
             TimeSpan connectAndHeaders = Stopwatch.GetElapsedTime(startTimestamp);
+            IReadOnlyList<string> contentEncodings = ExtractContentEncodings(response);
             long? contentLength = response.Content.Headers.ContentLength;
 
             if (contentLength.HasValue && contentLength.Value > maxBytes)
@@ -111,21 +122,62 @@ public sealed class HttpTransport : ITransport, IDisposable
             string protocolVersion = $"HTTP/{response.Version}";
             Uri finalUri = response.RequestMessage?.RequestUri ?? request.ResolvedUri;
 
+            bool isCompressed = HasActiveContentEncoding(contentEncodings);
             bool useBufferedFastPath =
                 request.Spec.ResponseMode == ResponseMode.Buffer ||
                 (request.Spec.ResponseMode == ResponseMode.Auto &&
+                 !isCompressed &&
                  contentLength.HasValue &&
                  contentLength.Value <= _options.SmallBufferThresholdBytes);
+
+            int statusCode = (int)response.StatusCode;
+            bool isEmpty = statusCode is 204 or 304 ||
+                           string.Equals(request.Spec.Method, "HEAD", StringComparison.OrdinalIgnoreCase) ||
+                           (contentLength == 0 && !isCompressed);
+
+            if (isEmpty)
+            {
+                TimeSpan totalElapsed = Stopwatch.GetElapsedTime(startTimestamp);
+                TransportTimings emptyTimings = new(
+                    AdmissionWait: TimeSpan.Zero,
+                    ConnectAndHeaders: connectAndHeaders,
+                    BodyRead: TimeSpan.Zero,
+                    TotalElapsed: totalElapsed,
+                    StartedAtUtc: startedAtUtc,
+                    CompletedAtUtc: DateTimeOffset.UtcNow);
+
+                TransportMetadata emptyMeta = new(
+                    statusCode,
+                    finalUri,
+                    responseHeaders,
+                    contentType,
+                    0,
+                    protocolVersion,
+                    emptyTimings);
+
+                return new TransportResponse(emptyMeta, ResponseBody.Empty());
+            }
+
+            Stream rawNetworkStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            IdleTimeoutStream idleStream = new(rawNetworkStream, _options.ReadIdleTimeout, sanitizedUri);
+            payloadStream = BoundedDecompressionStream.WrapIfCompressed(
+                idleStream,
+                contentEncodings,
+                _options,
+                sanitizedUri);
 
             if (useBufferedFastPath)
             {
                 long bodyStartTimestamp = Stopwatch.GetTimestamp();
                 ResponseBody body = await ReadBufferedBodyAsync(
-                    response,
-                    contentLength,
+                    payloadStream,
+                    isCompressed ? null : contentLength,
                     maxBytes,
-                    _options.ReadIdleTimeout,
+                    clearBuffers,
                     ct).ConfigureAwait(false);
+
+                await payloadStream.DisposeAsync().ConfigureAwait(false);
+                payloadStream = null;
 
                 TimeSpan bodyRead = Stopwatch.GetElapsedTime(bodyStartTimestamp);
                 TimeSpan totalElapsed = Stopwatch.GetElapsedTime(startTimestamp);
@@ -139,11 +191,11 @@ public sealed class HttpTransport : ITransport, IDisposable
                     CompletedAtUtc: DateTimeOffset.UtcNow);
 
                 TransportMetadata metadata = new(
-                    (int)response.StatusCode,
+                    statusCode,
                     finalUri,
                     responseHeaders,
                     contentType,
-                    contentLength,
+                    isCompressed ? body.KnownLength : contentLength,
                     protocolVersion,
                     timings);
 
@@ -151,15 +203,14 @@ public sealed class HttpTransport : ITransport, IDisposable
             }
             else
             {
-                Stream networkStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 OwnedHttpResponseStream ownedStream = new(
-                    networkStream,
+                    payloadStream,
                     response,
                     lease,
-                    maxBytes,
-                    _options.ReadIdleTimeout);
+                    maxBytes);
 
                 transferOwnershipToStream = true;
+                payloadStream = null;
 
                 TimeSpan totalElapsed = Stopwatch.GetElapsedTime(startTimestamp);
                 TransportTimings timings = new(
@@ -171,15 +222,15 @@ public sealed class HttpTransport : ITransport, IDisposable
                     CompletedAtUtc: DateTimeOffset.UtcNow);
 
                 TransportMetadata metadata = new(
-                    (int)response.StatusCode,
+                    statusCode,
                     finalUri,
                     responseHeaders,
                     contentType,
-                    contentLength,
+                    isCompressed ? null : contentLength,
                     protocolVersion,
                     timings);
 
-                ResponseBody body = ResponseBody.FromStream(ownedStream, contentLength);
+                ResponseBody body = ResponseBody.FromStream(ownedStream, isCompressed ? null : contentLength);
                 return new TransportResponse(metadata, body);
             }
         }
@@ -187,8 +238,15 @@ public sealed class HttpTransport : ITransport, IDisposable
         {
             if (!transferOwnershipToStream)
             {
-                response?.Dispose();
-                lease.Dispose();
+                try
+                {
+                    payloadStream?.Dispose();
+                }
+                finally
+                {
+                    response?.Dispose();
+                    lease.Dispose();
+                }
             }
         }
     }
@@ -208,8 +266,35 @@ public sealed class HttpTransport : ITransport, IDisposable
         HttpRequestMessage message = new(method, request.ResolvedUri);
         message.Content = CreateHttpContent(request.Body);
 
+        bool hasAcceptEncoding = false;
+        bool hasRangeHeader = false;
+
         foreach ((string name, IReadOnlyList<string> values) in request.EffectiveHeaders)
         {
+            if (ContainsCrLf(name))
+            {
+                message.Dispose();
+                throw new ArgumentException("HTTP header name contains illegal CR/LF characters.");
+            }
+
+            for (int i = 0; i < values.Count; i++)
+            {
+                if (ContainsCrLf(values[i]))
+                {
+                    message.Dispose();
+                    throw new ArgumentException($"HTTP header '{name}' contains illegal CR/LF characters.");
+                }
+            }
+
+            if (string.Equals(name, "Accept-Encoding", StringComparison.OrdinalIgnoreCase))
+            {
+                hasAcceptEncoding = true;
+            }
+            else if (string.Equals(name, "Range", StringComparison.OrdinalIgnoreCase))
+            {
+                hasRangeHeader = true;
+            }
+
             if (name.StartsWith("Content-", StringComparison.OrdinalIgnoreCase))
             {
                 if (message.Content is not null)
@@ -222,6 +307,12 @@ public sealed class HttpTransport : ITransport, IDisposable
             }
 
             message.Headers.TryAddWithoutValidation(name, values);
+        }
+
+        // Advertise standard compression automatically EXCEPT on Range requests (RFC 9110 §14 / §9.2).
+        if (!hasAcceptEncoding && !hasRangeHeader)
+        {
+            message.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
         }
 
         return message;
@@ -245,6 +336,56 @@ public sealed class HttpTransport : ITransport, IDisposable
         return content;
     }
 
+    private static IReadOnlyList<string> ExtractContentEncodings(HttpResponseMessage response)
+    {
+        if (response.Content.Headers.ContentEncoding.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        List<string> list = new(response.Content.Headers.ContentEncoding.Count);
+        foreach (string encoding in response.Content.Headers.ContentEncoding)
+        {
+            list.Add(encoding);
+        }
+
+        return list;
+    }
+
+    private static bool HasActiveContentEncoding(IReadOnlyList<string> encodings)
+    {
+        for (int i = 0; i < encodings.Count; i++)
+        {
+            string trimmed = encodings[i].Trim();
+            if (trimmed.Length > 0 && !string.Equals(trimmed, "identity", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasSensitiveRequestHeaders(IReadOnlyDictionary<string, IReadOnlyList<string>> headers)
+    {
+        foreach (string key in headers.Keys)
+        {
+            if (key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("X-Api-Key", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("X-Sign", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("X-Auth", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsCrLf(string text) => text.IndexOfAny(['\r', '\n']) >= 0;
+
     private static ReadOnlyDictionary<string, IReadOnlyList<string>> ExtractResponseHeaders(HttpResponseMessage response)
     {
         Dictionary<string, IReadOnlyList<string>> dict = new(StringComparer.OrdinalIgnoreCase);
@@ -263,63 +404,55 @@ public sealed class HttpTransport : ITransport, IDisposable
     }
 
     private static async ValueTask<ResponseBody> ReadBufferedBodyAsync(
-        HttpResponseMessage response,
-        long? contentLength,
+        Stream stream,
+        long? knownUncompressedLength,
         long maxBytes,
-        TimeSpan readIdleTimeout,
+        bool clearOnDispose,
         CancellationToken ct)
     {
-        if (contentLength == 0)
-        {
-            return ResponseBody.Empty();
-        }
+        int cappedMaxBytes = (int)Math.Min(maxBytes, int.MaxValue);
+        int initialCapacity = knownUncompressedLength is > 0 and <= int.MaxValue
+            ? (int)Math.Min(knownUncompressedLength.Value, cappedMaxBytes)
+            : Math.Min(4096, cappedMaxBytes);
 
-        await using Stream stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-
-        int initialCapacity = contentLength is > 0 and <= int.MaxValue
-            ? (int)contentLength.Value
-            : 4096;
-
-        initialCapacity = Math.Clamp(initialCapacity, 256, (int)Math.Min(maxBytes, int.MaxValue));
-        PooledArrayMemoryOwner owner = new(initialCapacity);
+        initialCapacity = Math.Clamp(initialCapacity, 1, cappedMaxBytes);
+        PooledArrayMemoryOwner owner = new(initialCapacity, clearOnDispose);
         int totalRead = 0;
 
         try
         {
             while (true)
             {
-                if (totalRead == owner.Capacity)
+                if (totalRead >= cappedMaxBytes)
                 {
-                    if (totalRead >= maxBytes)
+                    byte[] probe = new byte[1];
+                    int extra = await stream.ReadAsync(probe.AsMemory(0, 1), ct).ConfigureAwait(false);
+                    if (extra > 0)
                     {
-                        byte[] probe = new byte[1];
-                        int extra = await ReadWithIdleTimeoutAsync(stream, probe, readIdleTimeout, ct).ConfigureAwait(false);
-                        if (extra > 0)
-                        {
-                            throw new InvalidOperationException(
-                                $"Response body exceeded MaxResponseBytes ceiling {maxBytes}.");
-                        }
-
-                        break;
+                        throw new InvalidOperationException(
+                            $"Response body exceeded MaxResponseBytes ceiling {maxBytes}.");
                     }
 
-                    int nextCapacity = (int)Math.Min(maxBytes, Math.Max((long)owner.Capacity * 2, totalRead + 4096L));
+                    break;
+                }
+
+                if (totalRead == owner.Capacity)
+                {
+                    int nextCapacity = (int)Math.Min(cappedMaxBytes, Math.Max((long)owner.Capacity * 2, totalRead + 4096L));
                     owner.Grow(nextCapacity);
                 }
 
-                Memory<byte> targetSlice = owner.Buffer.AsMemory(totalRead, owner.Capacity - totalRead);
-                int read = await ReadWithIdleTimeoutAsync(stream, targetSlice, readIdleTimeout, ct).ConfigureAwait(false);
+                // Strictly clamp per-read slice to remaining maxBytes so power-of-two ArrayPool capacity never overshoots maxBytes.
+                int remainingAllowed = cappedMaxBytes - totalRead;
+                int toRead = Math.Min(owner.Capacity - totalRead, remainingAllowed);
+                Memory<byte> targetSlice = owner.Buffer.AsMemory(totalRead, toRead);
+                int read = await stream.ReadAsync(targetSlice, ct).ConfigureAwait(false);
                 if (read == 0)
                 {
                     break;
                 }
 
                 totalRead += read;
-                if (totalRead > maxBytes)
-                {
-                    throw new InvalidOperationException(
-                        $"Response body exceeded MaxResponseBytes ceiling {maxBytes}.");
-                }
             }
 
             if (totalRead == 0)
@@ -328,7 +461,12 @@ public sealed class HttpTransport : ITransport, IDisposable
                 return ResponseBody.Empty();
             }
 
-            return ResponseBody.FromMemoryOwner(owner, totalRead, reservedBytes: owner.Capacity);
+            return ResponseBody.FromMemoryOwner(
+                owner,
+                totalRead,
+                onBytesReleased: null,
+                reservedBytes: owner.Capacity,
+                clearOnDispose: clearOnDispose);
         }
         catch
         {
@@ -337,36 +475,15 @@ public sealed class HttpTransport : ITransport, IDisposable
         }
     }
 
-    private static async ValueTask<int> ReadWithIdleTimeoutAsync(
-        Stream stream,
-        Memory<byte> destination,
-        TimeSpan readIdleTimeout,
-        CancellationToken ct)
-    {
-        if (readIdleTimeout <= TimeSpan.Zero || readIdleTimeout == Timeout.InfiniteTimeSpan)
-        {
-            return await stream.ReadAsync(destination, ct).ConfigureAwait(false);
-        }
-
-        using CancellationTokenSource readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        readCts.CancelAfter(readIdleTimeout);
-        try
-        {
-            return await stream.ReadAsync(destination, readCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && readCts.IsCancellationRequested)
-        {
-            throw new TimeoutException($"HTTP response body read timed out after {readIdleTimeout.TotalMilliseconds:F0} ms.", ex);
-        }
-    }
-
     private sealed class PooledArrayMemoryOwner : IMemoryOwner<byte>
     {
+        private readonly bool _clearOnReturn;
         private byte[]? _buffer;
         private int _disposed;
 
-        public PooledArrayMemoryOwner(int minimumCapacity)
+        public PooledArrayMemoryOwner(int minimumCapacity, bool clearOnReturn)
         {
+            _clearOnReturn = clearOnReturn;
             _buffer = ArrayPool<byte>.Shared.Rent(minimumCapacity);
         }
 
@@ -382,7 +499,7 @@ public sealed class HttpTransport : ITransport, IDisposable
             byte[] grown = ArrayPool<byte>.Shared.Rent(newMinimumCapacity);
             System.Buffer.BlockCopy(current, 0, grown, 0, current.Length);
             _buffer = grown;
-            ArrayPool<byte>.Shared.Return(current);
+            ArrayPool<byte>.Shared.Return(current, clearArray: _clearOnReturn);
         }
 
         public void Dispose()
@@ -392,7 +509,7 @@ public sealed class HttpTransport : ITransport, IDisposable
                 byte[]? toReturn = Interlocked.Exchange(ref _buffer, null);
                 if (toReturn is not null)
                 {
-                    ArrayPool<byte>.Shared.Return(toReturn);
+                    ArrayPool<byte>.Shared.Return(toReturn, clearArray: _clearOnReturn);
                 }
             }
         }
@@ -404,7 +521,6 @@ public sealed class HttpTransport : ITransport, IDisposable
         private readonly HttpResponseMessage _response;
         private readonly ConnectionGroupLease _lease;
         private readonly long _maxBytes;
-        private readonly TimeSpan _readIdleTimeout;
         private long _totalRead;
         private int _disposed;
 
@@ -412,14 +528,12 @@ public sealed class HttpTransport : ITransport, IDisposable
             Stream inner,
             HttpResponseMessage response,
             ConnectionGroupLease lease,
-            long maxBytes,
-            TimeSpan readIdleTimeout)
+            long maxBytes)
         {
             _inner = inner;
             _response = response;
             _lease = lease;
             _maxBytes = maxBytes;
-            _readIdleTimeout = readIdleTimeout;
         }
 
         public override bool CanRead => _inner.CanRead;
@@ -453,7 +567,7 @@ public sealed class HttpTransport : ITransport, IDisposable
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            int read = await ReadWithIdleTimeoutAsync(_inner, buffer, _readIdleTimeout, cancellationToken).ConfigureAwait(false);
+            int read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             AccountBytes(read);
             return read;
         }

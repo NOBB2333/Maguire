@@ -27,6 +27,34 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
     private const string ValueTaskMetadataName = "System.Threading.Tasks.ValueTask";
     private const string GenericValueTaskMetadataName = "System.Threading.Tasks.ValueTask`1";
 
+    private static readonly HashSet<string> ForbiddenPayloadTypeMetadataNames = new(StringComparer.Ordinal)
+    {
+        "System.IO.Stream",
+        "System.Delegate",
+        "System.MulticastDelegate",
+        "System.Type",
+        "System.Net.Http.HttpClient",
+        "System.Net.Http.HttpRequestMessage",
+        "System.Net.Http.HttpResponseMessage",
+        "System.Net.Http.HttpContent",
+        "System.Net.Http.HttpMessageHandler",
+        TaskMetadataName,
+        GenericTaskMetadataName,
+        ValueTaskMetadataName,
+        GenericValueTaskMetadataName,
+        CancellationTokenMetadataName,
+        "System.Threading.CancellationTokenSource",
+        "System.Collections.Generic.IAsyncEnumerable`1",
+        SpiderBaseMetadataName,
+        SpiderContextMetadataName,
+        SpiderResponseMetadataName,
+        "Maguire.Sdk.RequestBuilder",
+        "Maguire.Sdk.ISpiderClient",
+        "Maguire.Sdk.ISpiderSession",
+        "Maguire.Abstractions.Ownership.ResponseBody",
+        "Maguire.Abstractions.Models.PreparedRequest",
+    };
+
     private static readonly DiagnosticDescriptor DuplicateSpiderIdDiagnostic = new(
         id: "MAG0001",
         title: "Duplicate Spider identifier",
@@ -80,7 +108,7 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
                 }
                 """));
 
-        IncrementalValuesProvider<SpiderCandidateModel> spiderModels = context.SyntaxProvider
+        IncrementalValuesProvider<SpiderAnalysisResult> spiderAnalyses = context.SyntaxProvider
             .ForAttributeWithMetadataName(
                 SpiderAttributeMetadataName,
                 predicate: static (node, _) => node is TypeDeclarationSyntax,
@@ -100,14 +128,34 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
                 transform: static (ctx, ct) => TransformOrphanMember(ctx, "SpiderHandler", SpiderAttributeMetadataName, ct))
             .Where(static x => x is not null)!;
 
-        var combined = spiderModels.Collect()
-            .Combine(orphanOperations.Collect())
+        // Pipeline 1: Location-free equatable codegen pipeline — immune to comment/whitespace/line-number edits!
+        IncrementalValueProvider<bool> hasOrphanErrors = orphanOperations.Collect()
             .Combine(orphanHandlers.Collect())
+            .Select(static (pair, _) => !pair.Left.IsDefaultOrEmpty || !pair.Right.IsDefaultOrEmpty)
+            .WithTrackingName("MaguireHasOrphanErrors");
+
+        var codegenInput = spiderAnalyses
+            .Select(static (r, _) => r.Codegen)
+            .WithTrackingName("MaguireSpiderCodegenModel")
+            .Collect()
+            .WithTrackingName("MaguireSpiderCodegenCollection")
+            .Combine(hasOrphanErrors)
             .Combine(context.CompilationProvider.Select(static (c, _) => c.AssemblyName ?? "Assembly"));
 
         context.RegisterSourceOutput(
-            combined,
-            static (spc, data) => Execute(spc, data.Left.Left.Left, data.Left.Left.Right, data.Left.Right, data.Right));
+            codegenInput,
+            static (spc, data) => EmitSource(spc, data.Left.Left, data.Left.Right, data.Right));
+
+        // Pipeline 2: Diagnostics pipeline — retains exact source LocationInfo for MAG0001..MAG0004 & orphans.
+        var diagnosticsInput = spiderAnalyses
+            .Select(static (r, _) => r.DiagnosticInfo)
+            .Collect()
+            .Combine(orphanOperations.Collect())
+            .Combine(orphanHandlers.Collect());
+
+        context.RegisterSourceOutput(
+            diagnosticsInput,
+            static (spc, data) => EmitDiagnostics(spc, data.Left.Left, data.Left.Right, data.Right));
     }
 
     private static OrphanMemberDiagnostic? TransformOrphanMember(
@@ -141,7 +189,7 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
             $"Method '{methodSymbol.Name}' in '{containingType.Name}' is marked with [{memberKind}] but the enclosing class is missing [Spider].");
     }
 
-    private static SpiderCandidateModel TransformSpider(GeneratorAttributeSyntaxContext context, CancellationToken ct)
+    private static SpiderAnalysisResult TransformSpider(GeneratorAttributeSyntaxContext context, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         Compilation compilation = context.SemanticModel.Compilation;
@@ -349,28 +397,29 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
         }
 
         string fullyQualifiedType = typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-        return new SpiderCandidateModel(
+        SpiderCodegenModel codegen = new(
             spiderId ?? string.Empty,
             fullyQualifiedType,
-            typeLocation,
-            attrLocation,
+            diagnostics.Count > 0,
             new EquatableArray<OperationModel>(operations.ToArray()),
-            new EquatableArray<HandlerModel>(handlers.ToArray()),
+            new EquatableArray<HandlerModel>(handlers.ToArray()));
+
+        SpiderDiagnosticModel diagnosticInfo = new(
+            spiderId ?? string.Empty,
+            attrLocation,
             new EquatableArray<DiagnosticRecord>(diagnostics.ToArray()));
+
+        return new SpiderAnalysisResult(codegen, diagnosticInfo);
     }
 
-    private static void Execute(
+    private static void EmitDiagnostics(
         SourceProductionContext spc,
-        ImmutableArray<SpiderCandidateModel> spiders,
+        ImmutableArray<SpiderDiagnosticModel> spiders,
         ImmutableArray<OrphanMemberDiagnostic> orphanOperations,
-        ImmutableArray<OrphanMemberDiagnostic> orphanHandlers,
-        string assemblyName)
+        ImmutableArray<OrphanMemberDiagnostic> orphanHandlers)
     {
-        bool hasErrors = false;
-
         foreach (OrphanMemberDiagnostic orphan in orphanOperations.Concat(orphanHandlers))
         {
-            hasErrors = true;
             spc.ReportDiagnostic(Diagnostic.Create(
                 InvalidSignatureDiagnostic,
                 orphan.Location.ToLocation(),
@@ -383,18 +432,17 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
             return;
         }
 
-        Dictionary<string, List<SpiderCandidateModel>> byId = new(StringComparer.Ordinal);
-        foreach (SpiderCandidateModel spider in spiders)
+        Dictionary<string, List<SpiderDiagnosticModel>> byId = new(StringComparer.Ordinal);
+        foreach (SpiderDiagnosticModel spider in spiders)
         {
             foreach (DiagnosticRecord diag in spider.Diagnostics.Items)
             {
-                hasErrors = true;
                 spc.ReportDiagnostic(CreateDiagnostic(diag));
             }
 
             if (IsValidIdentifier(spider.SpiderId))
             {
-                if (!byId.TryGetValue(spider.SpiderId, out List<SpiderCandidateModel>? list))
+                if (!byId.TryGetValue(spider.SpiderId, out List<SpiderDiagnosticModel>? list))
                 {
                     list = [];
                     byId[spider.SpiderId] = list;
@@ -404,12 +452,11 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
             }
         }
 
-        foreach ((string id, List<SpiderCandidateModel> group) in byId)
+        foreach ((string id, List<SpiderDiagnosticModel> group) in byId)
         {
             if (group.Count > 1)
             {
-                hasErrors = true;
-                foreach (SpiderCandidateModel dup in group)
+                foreach (SpiderDiagnosticModel dup in group)
                 {
                     spc.ReportDiagnostic(Diagnostic.Create(
                         DuplicateSpiderIdDiagnostic,
@@ -418,17 +465,38 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
                 }
             }
         }
+    }
 
-        if (hasErrors)
+    private static void EmitSource(
+        SourceProductionContext spc,
+        ImmutableArray<SpiderCodegenModel> spiders,
+        bool hasOrphanErrors,
+        string assemblyName)
+    {
+        if (hasOrphanErrors || spiders.IsDefaultOrEmpty)
         {
             return;
+        }
+
+        HashSet<string> seenIds = new(StringComparer.Ordinal);
+        foreach (SpiderCodegenModel spider in spiders)
+        {
+            if (spider.HasErrors)
+            {
+                return;
+            }
+
+            if (IsValidIdentifier(spider.SpiderId) && !seenIds.Add(spider.SpiderId))
+            {
+                return;
+            }
         }
 
         string source = GenerateRegistrationSource(spiders, assemblyName);
         spc.AddSource("GeneratedSpiderPackageRegistration.g.cs", SourceText.From(source, Encoding.UTF8));
     }
 
-    private static string GenerateRegistrationSource(ImmutableArray<SpiderCandidateModel> spiders, string assemblyName)
+    private static string GenerateRegistrationSource(ImmutableArray<SpiderCodegenModel> spiders, string assemblyName)
     {
         string sanitizedAssembly = SanitizeIdentifier(assemblyName);
         string registrationClassName = $"GeneratedSpiderPackageRegistration_{sanitizedAssembly}";
@@ -456,7 +524,7 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
 
         for (int i = 0; i < spiders.Length; i++)
         {
-            SpiderCandidateModel spider = spiders[i];
+            SpiderCodegenModel spider = spiders[i];
             string spiderVar = $"spider{i.ToString(CultureInfo.InvariantCulture)}";
             string opsVar = $"ops{i.ToString(CultureInfo.InvariantCulture)}";
             string handlersVar = $"handlers{i.ToString(CultureInfo.InvariantCulture)}";
@@ -500,7 +568,7 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
                     sb.AppendLine($"                var result = await typed.{op.MethodName}({callArgs}).ConfigureAwait(false);");
                     sb.AppendLine("                byte[]? resultBytes = result is null");
                     sb.AppendLine("                    ? null");
-                    sb.AppendLine($"                    : global::System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(result, global::Maguire.Sdk.SpiderJsonDefaults.ForType<{op.OutputTypeFullName}>());");
+                    sb.AppendLine("                    : global::Maguire.Sdk.SpiderJsonDefaults.SerializeToUtf8Bytes(result);");
                     sb.AppendLine("                if (!ctx.HasEmittedResults && resultBytes is not null)");
                     sb.AppendLine("                {");
                     sb.AppendLine($"                    await ctx.EmitSerializedResultAsync(resultBytes, \"{EscapeStringLiteral(op.OutputTypeFullName)}\", cancellationToken: ct).ConfigureAwait(false);");
@@ -594,7 +662,14 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
                  (SymbolEqualityComparer.Default.Equals(returnNamed.OriginalDefinition, genericTaskSymbol) ||
                   SymbolEqualityComparer.Default.Equals(returnNamed.OriginalDefinition, genericValueTaskSymbol)))
         {
-            outputTypeFullName = returnNamed.TypeArguments[0].ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            ITypeSymbol resultType = returnNamed.TypeArguments[0];
+            if (IsForbiddenPayloadType(resultType, out string? forbiddenReturnType))
+            {
+                errorReason = $"Operation return type '{resultType.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)}' contains non-persistable runtime type '{forbiddenReturnType}' (D01).";
+                return false;
+            }
+
+            outputTypeFullName = resultType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         }
         else
         {
@@ -640,12 +715,163 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
                 return false;
             }
 
+            if (IsForbiddenPayloadType(p0.Type, out string? forbiddenType))
+            {
+                errorReason = $"Operation input type '{p0.Type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)}' contains non-persistable runtime type '{forbiddenType}' (D01).";
+                return false;
+            }
+
             inputTypeFullName = p0.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
             return true;
         }
 
         errorReason = "Operation signature must be (SpiderContext, CancellationToken) or (TInput, SpiderContext, CancellationToken).";
         return false;
+    }
+
+    private static bool IsForbiddenPayloadType(ITypeSymbol type, out string? forbiddenTypeName)
+    {
+        HashSet<ITypeSymbol> visited = new(SymbolEqualityComparer.Default);
+        return IsForbiddenPayloadTypeCore(type, 0, visited, out forbiddenTypeName);
+    }
+
+    private static bool IsForbiddenPayloadTypeCore(
+        ITypeSymbol type,
+        int depth,
+        HashSet<ITypeSymbol> visited,
+        out string? forbiddenTypeName)
+    {
+        forbiddenTypeName = null;
+        if (depth > 16 || !visited.Add(type))
+        {
+            return false;
+        }
+
+        switch (type)
+        {
+            case IArrayTypeSymbol arrayType:
+                return IsForbiddenPayloadTypeCore(arrayType.ElementType, depth + 1, visited, out forbiddenTypeName);
+
+            case IPointerTypeSymbol:
+            case IFunctionPointerTypeSymbol:
+            case IDynamicTypeSymbol:
+                forbiddenTypeName = type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
+                return true;
+
+            case INamedTypeSymbol named:
+                INamedTypeSymbol? current = named;
+                while (current is not null)
+                {
+                    string metaName = GetFullMetadataName(current.OriginalDefinition);
+                    if (ForbiddenPayloadTypeMetadataNames.Contains(metaName))
+                    {
+                        forbiddenTypeName = metaName;
+                        return true;
+                    }
+
+                    current = current.BaseType;
+                }
+
+                foreach (INamedTypeSymbol iface in named.AllInterfaces)
+                {
+                    string ifaceMetaName = GetFullMetadataName(iface.OriginalDefinition);
+                    if (ForbiddenPayloadTypeMetadataNames.Contains(ifaceMetaName))
+                    {
+                        forbiddenTypeName = ifaceMetaName;
+                        return true;
+                    }
+                }
+
+                foreach (ITypeSymbol typeArg in named.TypeArguments)
+                {
+                    if (IsForbiddenPayloadTypeCore(typeArg, depth + 1, visited, out forbiddenTypeName))
+                    {
+                        return true;
+                    }
+                }
+
+                // Inspect readable instance properties and instance fields of user-defined DTO classes/records/structs.
+                if (ShouldInspectMembers(named))
+                {
+                    INamedTypeSymbol? walk = named;
+                    while (walk is not null && walk.SpecialType != SpecialType.System_Object && walk.SpecialType != SpecialType.System_ValueType)
+                    {
+                        foreach (ISymbol member in walk.GetMembers())
+                        {
+                            if (member.IsStatic)
+                            {
+                                continue;
+                            }
+
+                            if (member is IPropertySymbol prop &&
+                                !prop.IsIndexer &&
+                                prop.GetMethod is not null &&
+                                !(prop.IsImplicitlyDeclared && prop.Name == "EqualityContract") &&
+                                IsForbiddenPayloadTypeCore(prop.Type, depth + 1, visited, out forbiddenTypeName))
+                            {
+                                return true;
+                            }
+
+                            if (member is IFieldSymbol field &&
+                                !field.IsConst &&
+                                (!field.IsImplicitlyDeclared || IsPrimaryConstructorCaptureField(field)) &&
+                                IsForbiddenPayloadTypeCore(field.Type, depth + 1, visited, out forbiddenTypeName))
+                            {
+                                return true;
+                            }
+                        }
+
+                        walk = walk.BaseType;
+                    }
+                }
+
+                return false;
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsPrimaryConstructorCaptureField(IFieldSymbol field) =>
+        field.AssociatedSymbol is IParameterSymbol ||
+        (field.Name.Length > 3 && field.Name[0] == '<' && field.Name.EndsWith(">P", StringComparison.Ordinal));
+
+    private static bool ShouldInspectMembers(INamedTypeSymbol named)
+    {
+        if (named.SpecialType != SpecialType.None ||
+            named.TypeKind is TypeKind.Enum or TypeKind.Delegate or TypeKind.Interface or TypeKind.TypeParameter or TypeKind.Error)
+        {
+            return false;
+        }
+
+        string fullName = GetFullMetadataName(named.OriginalDefinition);
+        if (fullName.StartsWith("System.", StringComparison.Ordinal) ||
+            fullName.StartsWith("Microsoft.", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string GetFullMetadataName(ITypeSymbol symbol)
+    {
+        Stack<string> stack = new();
+        ITypeSymbol? currentType = symbol;
+        while (currentType is not null)
+        {
+            stack.Push(currentType.MetadataName);
+            currentType = currentType.ContainingType;
+        }
+
+        INamespaceSymbol? ns = symbol.ContainingNamespace;
+        while (ns is not null && !ns.IsGlobalNamespace)
+        {
+            stack.Push(ns.Name);
+            ns = ns.ContainingNamespace;
+        }
+
+        return string.Join(".", stack);
     }
 
     private static bool ValidateHandlerMethod(
@@ -887,14 +1113,21 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
         string MethodName,
         string? Description);
 
-    private sealed record SpiderCandidateModel(
+    private sealed record SpiderCodegenModel(
         string SpiderId,
         string FullyQualifiedTypeName,
-        LocationInfo TypeLocation,
-        LocationInfo AttributeLocation,
+        bool HasErrors,
         EquatableArray<OperationModel> Operations,
-        EquatableArray<HandlerModel> Handlers,
+        EquatableArray<HandlerModel> Handlers);
+
+    private sealed record SpiderDiagnosticModel(
+        string SpiderId,
+        LocationInfo AttributeLocation,
         EquatableArray<DiagnosticRecord> Diagnostics);
+
+    private sealed record SpiderAnalysisResult(
+        SpiderCodegenModel Codegen,
+        SpiderDiagnosticModel DiagnosticInfo);
 
     private readonly struct EquatableArray<T>(T[] items) : IEquatable<EquatableArray<T>>
         where T : IEquatable<T>

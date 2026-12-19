@@ -31,9 +31,17 @@ public sealed record RequestTarget
         ArgumentException.ThrowIfNullOrWhiteSpace(authorizationScope);
         ArgumentException.ThrowIfNullOrWhiteSpace(transportId);
 
-        if (allowedOrigin is not null && !allowedOrigin.IsAbsoluteUri)
+        if (allowedOrigin is not null)
         {
-            throw new ArgumentException("AllowedOrigin must be an absolute URI when specified.", nameof(allowedOrigin));
+            if (!allowedOrigin.IsAbsoluteUri)
+            {
+                throw new ArgumentException("AllowedOrigin must be an absolute URI when specified.", nameof(allowedOrigin));
+            }
+
+            if (!string.IsNullOrEmpty(allowedOrigin.UserInfo))
+            {
+                throw new ArgumentException("AllowedOrigin must not contain embedded UserInfo credentials.", nameof(allowedOrigin));
+            }
         }
 
         SourceId = sourceId.Trim();
@@ -101,26 +109,56 @@ public sealed record RequestTarget
     }
 
     /// <summary>
-    /// Verifies whether a candidate resolved URI stays within the declared <see cref="AllowedOrigin"/> boundary.
+    /// Verifies whether a candidate resolved URI stays within the declared <see cref="AllowedOrigin"/> boundary
+    /// and rejects protocol-relative or backslash-prefixed smuggling prefixes (<c>//</c>, <c>\\</c>, <c>/\</c>, <c>\/</c>).
     /// </summary>
     /// <param name="candidate">Candidate URI to check.</param>
     /// <returns><see langword="true"/> if allowed; otherwise <see langword="false"/>.</returns>
     public bool MatchesOrigin(Uri candidate)
     {
         ArgumentNullException.ThrowIfNull(candidate);
+
+        string rawOriginal = candidate.OriginalString.TrimStart();
+        if (rawOriginal.StartsWith("//", StringComparison.Ordinal) ||
+            rawOriginal.StartsWith(@"\\", StringComparison.Ordinal) ||
+            rawOriginal.StartsWith(@"/\", StringComparison.Ordinal) ||
+            rawOriginal.StartsWith(@"\/", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (candidate.IsAbsoluteUri && !string.IsNullOrEmpty(candidate.UserInfo))
+        {
+            return false;
+        }
+
         if (AllowedOrigin is null)
         {
             return true;
         }
 
-        if (!candidate.IsAbsoluteUri)
+        Uri effective;
+        if (candidate.IsAbsoluteUri)
         {
-            return true;
+            effective = candidate;
+        }
+        else if (!Uri.TryCreate(AllowedOrigin, candidate, out Uri? resolved) || !resolved.IsAbsoluteUri)
+        {
+            return false;
+        }
+        else
+        {
+            effective = resolved;
         }
 
-        return string.Equals(AllowedOrigin.Scheme, candidate.Scheme, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(AllowedOrigin.Host, candidate.Host, StringComparison.OrdinalIgnoreCase)
-            && AllowedOrigin.Port == candidate.Port;
+        if (!string.IsNullOrEmpty(effective.UserInfo))
+        {
+            return false;
+        }
+
+        return string.Equals(AllowedOrigin.Scheme, effective.Scheme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(AllowedOrigin.IdnHost, effective.IdnHost, StringComparison.OrdinalIgnoreCase)
+            && AllowedOrigin.Port == effective.Port;
     }
 }
 
@@ -388,7 +426,7 @@ public sealed record RequestSpec
             throw new ArgumentException("RequestUri origin violates RequestTarget.AllowedOrigin.", nameof(requestUri));
         }
 
-        string normalizedMethod = method.Trim().ToUpperInvariant();
+        string normalizedMethod = ValidateAndNormalizeHttpMethod(method);
         Method = normalizedMethod;
         RequestUri = requestUri;
         Target = target;
@@ -484,6 +522,16 @@ public sealed record RequestSpec
     public DateTimeOffset? DeadlineUtc { get; }
 
     /// <summary>
+    /// Gets a value indicating whether business request signing headers have been sealed on this request.
+    /// </summary>
+    public bool IsSigned { get; init; }
+
+    /// <summary>
+    /// Gets the read-only set of header names covered by business request signing.
+    /// </summary>
+    public IReadOnlyCollection<string> SignedHeaderNames { get; init; } = Array.Empty<string>();
+
+    /// <summary>
     /// Returns a copy with an added or replaced header value.
     /// </summary>
     /// <param name="name">Header name.</param>
@@ -494,9 +542,19 @@ public sealed record RequestSpec
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(value);
 
+        string trimmedName = name.Trim();
+        foreach (string signed in SignedHeaderNames)
+        {
+            if (string.Equals(signed, trimmedName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Cannot modify signed header '{trimmedName}' after request signing has been sealed.");
+            }
+        }
+
         Dictionary<string, IReadOnlyList<string>> copy = new(Headers, StringComparer.OrdinalIgnoreCase)
         {
-            [name.Trim()] = [value],
+            [trimmedName] = [value],
         };
 
         return new RequestSpec(
@@ -514,7 +572,49 @@ public sealed record RequestSpec
             SessionAffinityKey,
             Priority,
             DueAtUtc,
-            DeadlineUtc);
+            DeadlineUtc)
+        {
+            IsSigned = IsSigned,
+            SignedHeaderNames = SignedHeaderNames,
+        };
+    }
+
+    private static string ValidateAndNormalizeHttpMethod(string method)
+    {
+        if (string.IsNullOrEmpty(method))
+        {
+            throw new ArgumentException("HTTP method cannot be empty.", nameof(method));
+        }
+
+        for (int i = 0; i < method.Length; i++)
+        {
+            char c = method[i];
+            if (!IsHttpTokenChar(c))
+            {
+                throw new ArgumentException($"Invalid HTTP method token '{SanitizeTokenForError(method)}'.", nameof(method));
+            }
+        }
+
+        return method.ToUpperInvariant();
+    }
+
+    private static bool IsHttpTokenChar(char c) =>
+        (c is >= 'A' and <= 'Z') ||
+        (c is >= 'a' and <= 'z') ||
+        (c is >= '0' and <= '9') ||
+        c is '!' or '#' or '$' or '%' or '&' or '\'' or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~';
+
+    private static string SanitizeTokenForError(string raw)
+    {
+        StringBuilder sb = new(Math.Min(raw.Length, 32));
+        int len = Math.Min(raw.Length, 32);
+        for (int i = 0; i < len; i++)
+        {
+            char c = raw[i];
+            sb.Append(char.IsControl(c) ? '?' : c);
+        }
+
+        return sb.ToString();
     }
 
     private static ReadOnlyDictionary<string, IReadOnlyList<string>> FreezeHeaders(
@@ -551,4 +651,15 @@ public sealed record PreparedRequest(
     Uri ResolvedUri,
     IReadOnlyDictionary<string, IReadOnlyList<string>> EffectiveHeaders,
     RequestBodySpec Body,
-    DateTimeOffset PreparedAtUtc);
+    DateTimeOffset PreparedAtUtc)
+{
+    /// <summary>
+    /// Gets a value indicating whether business request signing headers have been sealed on this request.
+    /// </summary>
+    public bool IsSigned { get; init; }
+
+    /// <summary>
+    /// Gets the read-only set of header names covered by business request signing.
+    /// </summary>
+    public IReadOnlyCollection<string> SignedHeaderNames { get; init; } = Array.Empty<string>();
+}
