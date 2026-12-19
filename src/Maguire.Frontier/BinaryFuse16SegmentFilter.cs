@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.IO.Hashing;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Ports;
 
@@ -19,6 +21,14 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
     private const ushort FormatVersion = 1;
     private const int HeaderSize = 40;
     private const int FooterCrcSize = 4;
+
+    /// <summary>
+    /// Hard upper bound on serialized fingerprint/fallback array length (64M entries) protecting deserialization against OOM.
+    /// </summary>
+    public const int MaxAllowedArrayLength = 64_000_000;
+
+    private const int MaxSizeBumpRounds = 6;
+    private const int MaxSeedAttemptsPerRound = 32;
 
     private enum FilterMode : byte
     {
@@ -80,47 +90,107 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
 
     /// <summary>
     /// Builds a read-only <see cref="BinaryFuse16SegmentFilter"/> from a sequence of <see cref="DedupKey"/>s.
+    /// Uses in-place sort and deduplication (zero <see cref="HashSet{T}"/> overhead).
     /// </summary>
     public static BinaryFuse16SegmentFilter Build(SegmentId segmentId, IEnumerable<DedupKey> keys)
     {
         ArgumentNullException.ThrowIfNull(keys);
 
-        HashSet<ulong> uniqueHashes = [];
-        foreach (DedupKey key in keys)
+        if (keys is IReadOnlyList<DedupKey> list)
         {
-            uniqueHashes.Add(ExtractBaseHash64(in key));
+            if (list.Count == 0)
+            {
+                return new BinaryFuse16SegmentFilter(segmentId, FilterMode.Empty, 0, 0, 0, 0, [], []);
+            }
+
+            ulong[] hashes = new ulong[list.Count];
+            for (int i = 0; i < list.Count; i++)
+            {
+                DedupKey k = list[i];
+                hashes[i] = ExtractBaseHash64(in k);
+            }
+
+            return BuildFromRawHashesInPlace(segmentId, hashes);
         }
 
-        return BuildFromUniqueHashes(segmentId, uniqueHashes);
+        int initialCapacity = keys is ICollection<DedupKey> c ? c.Count : 0;
+        List<ulong> buffer = new(initialCapacity);
+        foreach (DedupKey key in keys)
+        {
+            DedupKey k = key;
+            buffer.Add(ExtractBaseHash64(in k));
+        }
+
+        if (buffer.Count == 0)
+        {
+            return new BinaryFuse16SegmentFilter(segmentId, FilterMode.Empty, 0, 0, 0, 0, [], []);
+        }
+
+        return BuildFromRawHashesSpan(segmentId, CollectionsMarshal.AsSpan(buffer));
     }
 
     /// <summary>
     /// Builds a read-only <see cref="BinaryFuse16SegmentFilter"/> from pre-extracted 128-bit fingerprints.
+    /// Uses in-place sort and deduplication (zero <see cref="HashSet{T}"/> overhead).
     /// </summary>
     public static BinaryFuse16SegmentFilter BuildFromFingerprints(SegmentId segmentId, IReadOnlyList<UInt128> fingerprints)
     {
         ArgumentNullException.ThrowIfNull(fingerprints);
-        HashSet<ulong> uniqueHashes = new(fingerprints.Count);
-        for (int i = 0; i < fingerprints.Count; i++)
+        if (fingerprints.Count == 0)
         {
-            uniqueHashes.Add(MixBaseHash64(fingerprints[i]));
+            return new BinaryFuse16SegmentFilter(segmentId, FilterMode.Empty, 0, 0, 0, 0, [], []);
         }
 
-        return BuildFromUniqueHashes(segmentId, uniqueHashes);
+        ulong[] hashes = new ulong[fingerprints.Count];
+        for (int i = 0; i < fingerprints.Count; i++)
+        {
+            hashes[i] = MixBaseHash64(fingerprints[i]);
+        }
+
+        return BuildFromRawHashesInPlace(segmentId, hashes);
     }
 
-    private static BinaryFuse16SegmentFilter BuildFromUniqueHashes(SegmentId segmentId, HashSet<ulong> uniqueHashes)
+    private static BinaryFuse16SegmentFilter BuildFromRawHashesInPlace(SegmentId segmentId, ulong[] hashes)
     {
-        int n = uniqueHashes.Count;
+        int uniqueCount = SortAndDeduplicateInPlace(hashes.AsSpan());
+        return BuildFromSortedUniqueSpan(segmentId, hashes.AsSpan(0, uniqueCount));
+    }
+
+    private static BinaryFuse16SegmentFilter BuildFromRawHashesSpan(SegmentId segmentId, Span<ulong> hashes)
+    {
+        int uniqueCount = SortAndDeduplicateInPlace(hashes);
+        return BuildFromSortedUniqueSpan(segmentId, hashes[..uniqueCount]);
+    }
+
+    private static int SortAndDeduplicateInPlace(Span<ulong> hashes)
+    {
+        if (hashes.Length <= 1)
+        {
+            return hashes.Length;
+        }
+
+        hashes.Sort();
+        int uniqueCount = 1;
+        for (int i = 1; i < hashes.Length; i++)
+        {
+            if (hashes[i] != hashes[uniqueCount - 1])
+            {
+                hashes[uniqueCount++] = hashes[i];
+            }
+        }
+
+        return uniqueCount;
+    }
+
+    private static BinaryFuse16SegmentFilter BuildFromSortedUniqueSpan(SegmentId segmentId, ReadOnlySpan<ulong> sortedUniqueHashes)
+    {
+        int n = sortedUniqueHashes.Length;
         if (n == 0)
         {
             return new BinaryFuse16SegmentFilter(segmentId, FilterMode.Empty, 0, 0, 0, 0, [], []);
         }
 
-        ulong[] hashes = new ulong[n];
-        uniqueHashes.CopyTo(hashes);
-
-        if (n >= 8 && TryBuildBinaryFuse16(hashes, out ulong seed, out int segLen, out int segCount, out ushort[] table))
+        if (n >= 8 && TryBuildBinaryFuse16(sortedUniqueHashes, out ulong seed, out int segLen, out int segCount, out ushort[] table))
         {
             return new BinaryFuse16SegmentFilter(
                 segmentId,
@@ -133,7 +203,7 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
                 []);
         }
 
-        Array.Sort(hashes);
+        ulong[] exactFallback = sortedUniqueHashes.ToArray();
         return new BinaryFuse16SegmentFilter(
             segmentId,
             FilterMode.SortedExact64Fallback,
@@ -142,7 +212,7 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
             0,
             n,
             [],
-            hashes);
+            exactFallback);
     }
 
     /// <inheritdoc />
@@ -230,6 +300,66 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
             throw new InvalidDataException($"Unsupported BinaryFuse16SegmentFilter version: {version}.");
         }
 
+        FilterMode mode = (FilterMode)data[6];
+        if (!Enum.IsDefined(mode))
+        {
+            throw new InvalidDataException($"Unknown BinaryFuse16SegmentFilter mode: {(byte)mode}.");
+        }
+
+        SegmentId segmentId = new(BinaryPrimitives.ReadInt64LittleEndian(data[8..16]));
+        ulong seed = BinaryPrimitives.ReadUInt64LittleEndian(data[16..24]);
+        int segLen = BinaryPrimitives.ReadInt32LittleEndian(data[24..28]);
+        int segCount = BinaryPrimitives.ReadInt32LittleEndian(data[28..32]);
+        int keyCount = BinaryPrimitives.ReadInt32LittleEndian(data[32..36]);
+        int arrayLen = BinaryPrimitives.ReadInt32LittleEndian(data[36..40]);
+
+        if (keyCount < 0)
+        {
+            throw new InvalidDataException($"Invalid negative BinaryFuse16SegmentFilter keyCount: {keyCount}.");
+        }
+
+        if (arrayLen < 0 || arrayLen > MaxAllowedArrayLength)
+        {
+            throw new InvalidDataException(
+                $"BinaryFuse16SegmentFilter arrayLength ({arrayLen}) is outside allowed bounds [0, {MaxAllowedArrayLength}].");
+        }
+
+        ReadOnlySpan<byte> payload = data[HeaderSize..^FooterCrcSize];
+        if (mode == FilterMode.Empty)
+        {
+            if (keyCount != 0 || segLen != 0 || segCount != 0 || arrayLen != 0 || payload.Length != 0)
+            {
+                throw new InvalidDataException("Empty BinaryFuse16SegmentFilter must have zero dimensions and empty payload.");
+            }
+        }
+        else if (mode == FilterMode.BinaryFuse16)
+        {
+            if (segLen < 2 || !BitOperations.IsPow2(segLen) || segCount < 3)
+            {
+                throw new InvalidDataException(
+                    $"BinaryFuse16 has invalid power-of-two segmentLength ({segLen}) or segmentCount ({segCount}).");
+            }
+
+            long expectedCapacity = (long)segLen * segCount;
+            if (expectedCapacity != arrayLen)
+            {
+                throw new InvalidDataException(
+                    $"BinaryFuse16 arrayLength ({arrayLen}) does not equal segmentLength * segmentCount ({expectedCapacity}).");
+            }
+
+            if (payload.Length != (long)arrayLen * sizeof(ushort))
+            {
+                throw new InvalidDataException("BinaryFuse16 payload length mismatch.");
+            }
+        }
+        else if (mode == FilterMode.SortedExact64Fallback)
+        {
+            if (segLen != 0 || segCount != 0 || arrayLen != keyCount || payload.Length != (long)arrayLen * sizeof(ulong))
+            {
+                throw new InvalidDataException("SortedExact64Fallback header or payload length mismatch.");
+            }
+        }
+
         uint expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(data[^FooterCrcSize..]);
         uint actualCrc = Crc32.HashToUInt32(data[..^FooterCrcSize]);
         if (expectedCrc != actualCrc)
@@ -238,15 +368,6 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
                 $"BinaryFuse16SegmentFilter CRC32 mismatch: expected 0x{expectedCrc:X8}, computed 0x{actualCrc:X8}.");
         }
 
-        FilterMode mode = (FilterMode)data[6];
-        SegmentId segmentId = new(BinaryPrimitives.ReadInt64LittleEndian(data[8..16]));
-        ulong seed = BinaryPrimitives.ReadUInt64LittleEndian(data[16..24]);
-        int segLen = BinaryPrimitives.ReadInt32LittleEndian(data[24..28]);
-        int segCount = BinaryPrimitives.ReadInt32LittleEndian(data[28..32]);
-        int keyCount = BinaryPrimitives.ReadInt32LittleEndian(data[32..36]);
-        int arrayLen = BinaryPrimitives.ReadInt32LittleEndian(data[36..40]);
-
-        ReadOnlySpan<byte> payload = data[HeaderSize..^FooterCrcSize];
         if (mode == FilterMode.Empty)
         {
             return new BinaryFuse16SegmentFilter(segmentId, FilterMode.Empty, 0, 0, 0, 0, [], []);
@@ -254,11 +375,6 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
 
         if (mode == FilterMode.BinaryFuse16)
         {
-            if (payload.Length != arrayLen * 2)
-            {
-                throw new InvalidDataException("BinaryFuse16 payload length mismatch.");
-            }
-
             ushort[] table = new ushort[arrayLen];
             for (int i = 0; i < arrayLen; i++)
             {
@@ -268,23 +384,19 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
             return new BinaryFuse16SegmentFilter(segmentId, mode, seed, segLen, segCount, keyCount, table, []);
         }
 
-        if (mode == FilterMode.SortedExact64Fallback)
+        ulong[] hashes = new ulong[arrayLen];
+        for (int i = 0; i < arrayLen; i++)
         {
-            if (payload.Length != arrayLen * 8)
+            ulong h = BinaryPrimitives.ReadUInt64LittleEndian(payload.Slice(i * 8, 8));
+            if (i > 0 && h < hashes[i - 1])
             {
-                throw new InvalidDataException("SortedExact64Fallback payload length mismatch.");
+                throw new InvalidDataException("SortedExact64Fallback hashes are not sorted in ascending order.");
             }
 
-            ulong[] hashes = new ulong[arrayLen];
-            for (int i = 0; i < arrayLen; i++)
-            {
-                hashes[i] = BinaryPrimitives.ReadUInt64LittleEndian(payload.Slice(i * 8, 8));
-            }
-
-            return new BinaryFuse16SegmentFilter(segmentId, mode, 0, 0, 0, keyCount, [], hashes);
+            hashes[i] = h;
         }
 
-        throw new InvalidDataException($"Unknown BinaryFuse16SegmentFilter mode: {(byte)mode}.");
+        return new BinaryFuse16SegmentFilter(segmentId, mode, 0, 0, 0, keyCount, [], hashes);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -298,7 +410,7 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
     }
 
     private static bool TryBuildBinaryFuse16(
-        ulong[] baseHashes,
+        ReadOnlySpan<ulong> baseHashes,
         out ulong seed,
         out int segmentLength,
         out int segmentCount,
@@ -306,102 +418,122 @@ public sealed class BinaryFuse16SegmentFilter : IReadOnlySegmentFilter
     {
         int n = baseHashes.Length;
         int logSeg = Math.Clamp((int)Math.Floor(Math.Log(n, 3.33) + 2.25), 2, 20);
-        segmentLength = 1 << logSeg;
-        double sizeFactor = Math.Max(1.125, 0.875 + 0.25 * Math.Max(1.0, Math.Log(1_000_000.0) / Math.Log(Math.Max(n, 2))));
-        segmentCount = Math.Max(3, (int)Math.Ceiling((n * sizeFactor) / segmentLength));
-        int capacity = segmentCount * segmentLength;
+        int baseSegmentLength = 1 << logSeg;
+        double baseSizeFactor = Math.Max(1.125, 0.875 + 0.25 * Math.Max(1.0, Math.Log(1_000_000.0) / Math.Log(Math.Max(n, 2))));
 
-        int[] t2Count = new int[capacity];
-        ulong[] t2Hash = new ulong[capacity];
-        int[] alone = new int[capacity];
         int[] reverseOrderSlot = new int[n];
         ulong[] reverseOrderHash = new ulong[n];
+        ulong seedCounter = 0;
 
-        const int maxSeedAttempts = 32;
-        for (int attempt = 0; attempt < maxSeedAttempts; attempt++)
+        for (int round = 0; round < MaxSizeBumpRounds; round++)
         {
-            ulong candidateSeed = SplitMix64(0x9E3779B97F4A7C15UL * (ulong)(attempt + 1));
-            Array.Clear(t2Count);
-            Array.Clear(t2Hash);
-
-            for (int i = 0; i < n; i++)
+            double sizeFactor = baseSizeFactor * Math.Pow(1.25, round);
+            int curSegLen = baseSegmentLength;
+            int curSegCount = Math.Max(3, (int)Math.Ceiling((n * sizeFactor) / curSegLen));
+            long capacityLong = (long)curSegCount * curSegLen;
+            if (capacityLong <= 0 || capacityLong > MaxAllowedArrayLength)
             {
-                ulong seeded = Mix64(baseHashes[i] ^ candidateSeed);
-                (int h0, int h1, int h2) = ComputeThreeSlots(seeded, segmentLength, segmentCount);
-                t2Count[h0]++;
-                t2Hash[h0] ^= seeded;
-                t2Count[h1]++;
-                t2Hash[h1] ^= seeded;
-                t2Count[h2]++;
-                t2Hash[h2] ^= seeded;
+                break;
             }
 
-            int alonePos = 0;
-            for (int slot = 0; slot < capacity; slot++)
+            int capacity = (int)capacityLong;
+            int[] t2Count = new int[capacity];
+            ulong[] t2Hash = new ulong[capacity];
+            int[] alone = new int[capacity];
+
+            for (int attempt = 0; attempt < MaxSeedAttemptsPerRound; attempt++)
             {
-                if (t2Count[slot] == 1)
+                seedCounter++;
+                ulong candidateSeed = SplitMix64(0x9E3779B97F4A7C15UL * seedCounter);
+                if (attempt > 0)
                 {
-                    alone[alonePos++] = slot;
-                }
-            }
-
-            int stackPos = 0;
-            while (alonePos > 0)
-            {
-                int slot = alone[--alonePos];
-                if (t2Count[slot] != 1)
-                {
-                    continue;
+                    Array.Clear(t2Count);
+                    Array.Clear(t2Hash);
                 }
 
-                ulong seeded = t2Hash[slot];
-                reverseOrderSlot[stackPos] = slot;
-                reverseOrderHash[stackPos] = seeded;
-                stackPos++;
-
-                (int h0, int h1, int h2) = ComputeThreeSlots(seeded, segmentLength, segmentCount);
-                t2Count[h0]--;
-                t2Hash[h0] ^= seeded;
-                if (t2Count[h0] == 1)
+                for (int i = 0; i < n; i++)
                 {
-                    alone[alonePos++] = h0;
+                    ulong seeded = Mix64(baseHashes[i] ^ candidateSeed);
+                    (int h0, int h1, int h2) = ComputeThreeSlots(seeded, curSegLen, curSegCount);
+                    t2Count[h0]++;
+                    t2Hash[h0] ^= seeded;
+                    t2Count[h1]++;
+                    t2Hash[h1] ^= seeded;
+                    t2Count[h2]++;
+                    t2Hash[h2] ^= seeded;
                 }
 
-                t2Count[h1]--;
-                t2Hash[h1] ^= seeded;
-                if (t2Count[h1] == 1)
+                int alonePos = 0;
+                for (int slot = 0; slot < capacity; slot++)
                 {
-                    alone[alonePos++] = h1;
+                    if (t2Count[slot] == 1)
+                    {
+                        alone[alonePos++] = slot;
+                    }
                 }
 
-                t2Count[h2]--;
-                t2Hash[h2] ^= seeded;
-                if (t2Count[h2] == 1)
+                int stackPos = 0;
+                while (alonePos > 0)
                 {
-                    alone[alonePos++] = h2;
-                }
-            }
+                    int slot = alone[--alonePos];
+                    if (t2Count[slot] != 1)
+                    {
+                        continue;
+                    }
 
-            if (stackPos == n)
-            {
-                ushort[] table = new ushort[capacity];
-                for (int i = n - 1; i >= 0; i--)
+                    ulong seeded = t2Hash[slot];
+                    reverseOrderSlot[stackPos] = slot;
+                    reverseOrderHash[stackPos] = seeded;
+                    stackPos++;
+
+                    (int h0, int h1, int h2) = ComputeThreeSlots(seeded, curSegLen, curSegCount);
+                    t2Count[h0]--;
+                    t2Hash[h0] ^= seeded;
+                    if (t2Count[h0] == 1)
+                    {
+                        alone[alonePos++] = h0;
+                    }
+
+                    t2Count[h1]--;
+                    t2Hash[h1] ^= seeded;
+                    if (t2Count[h1] == 1)
+                    {
+                        alone[alonePos++] = h1;
+                    }
+
+                    t2Count[h2]--;
+                    t2Hash[h2] ^= seeded;
+                    if (t2Count[h2] == 1)
+                    {
+                        alone[alonePos++] = h2;
+                    }
+                }
+
+                if (stackPos == n)
                 {
-                    ulong seeded = reverseOrderHash[i];
-                    int targetSlot = reverseOrderSlot[i];
-                    (int h0, int h1, int h2) = ComputeThreeSlots(seeded, segmentLength, segmentCount);
-                    ushort fp = Fingerprint16(seeded);
-                    // table[targetSlot] is 0 prior to assignment, so XOR of all three equals the XOR of the other two.
-                    table[targetSlot] = (ushort)(fp ^ table[h0] ^ table[h1] ^ table[h2]);
-                }
+                    ushort[] table = new ushort[capacity];
+                    for (int i = n - 1; i >= 0; i--)
+                    {
+                        ulong seeded = reverseOrderHash[i];
+                        int targetSlot = reverseOrderSlot[i];
+                        (int h0, int h1, int h2) = ComputeThreeSlots(seeded, curSegLen, curSegCount);
+                        ushort fp = Fingerprint16(seeded);
+                        // table[targetSlot] is 0 prior to assignment, so XOR of all three equals the XOR of the other two.
+                        table[targetSlot] = (ushort)(fp ^ table[h0] ^ table[h1] ^ table[h2]);
+                    }
 
-                seed = candidateSeed;
-                fingerprints = table;
-                return true;
+                    seed = candidateSeed;
+                    segmentLength = curSegLen;
+                    segmentCount = curSegCount;
+                    fingerprints = table;
+                    return true;
+                }
             }
         }
 
         seed = 0;
+        segmentLength = 0;
+        segmentCount = 0;
         fingerprints = [];
         return false;
     }

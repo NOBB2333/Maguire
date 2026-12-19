@@ -1,6 +1,268 @@
+using System.Globalization;
+using System.Text;
 using Maguire.Abstractions.Identifiers;
 
 namespace Maguire.Abstractions.Ports;
+
+/// <summary>
+/// Normalized failure classification for <see cref="ObjectStoreException"/> (<c>TECHNICAL-SPEC.md</c> §12.5.2, <c>R12</c>).
+/// </summary>
+public enum ObjectStoreErrorKind
+{
+    /// <summary>Requested object or multipart upload session does not exist.</summary>
+    NotFound = 0,
+
+    /// <summary>Conditional creation failed because an object already exists at the target key.</summary>
+    AlreadyExists = 1,
+
+    /// <summary>Computed SHA-256 digest did not match the expected digest.</summary>
+    ChecksumMismatch = 2,
+
+    /// <summary>Payload exceeded configured maximum byte limit.</summary>
+    SizeLimitExceeded = 3,
+
+    /// <summary>Underlying filesystem or staging quota is full (<c>R12</c> backpressure).</summary>
+    DiskFull = 4,
+
+    /// <summary>Path traversal, symlink/junction reparse point, or reserved filename violation.</summary>
+    PathViolation = 5,
+
+    /// <summary>Storage backend throttled the request (e.g., HTTP 503 SlowDown / 429).</summary>
+    Throttled = 6,
+
+    /// <summary>Transient storage network or I/O error.</summary>
+    TransientIo = 7,
+
+    /// <summary>Requested capability is not supported by this storage backend.</summary>
+    UnsupportedOperation = 8,
+}
+
+/// <summary>
+/// Structured exception thrown by <see cref="IObjectStore"/> providers without leaking credentials.
+/// </summary>
+public sealed class ObjectStoreException : IOException
+{
+    /// <summary>
+    /// Initializes a new <see cref="ObjectStoreException"/>.
+    /// </summary>
+    public ObjectStoreException(
+        ObjectStoreErrorKind errorKind,
+        string message,
+        int? statusCode = null,
+        TimeSpan? retryAfter = null,
+        Exception? innerException = null)
+        : base(message, innerException)
+    {
+        ErrorKind = errorKind;
+        StatusCode = statusCode;
+        RetryAfter = retryAfter;
+    }
+
+    /// <summary>
+    /// Gets the normalized object-store error classification.
+    /// </summary>
+    public ObjectStoreErrorKind ErrorKind { get; }
+
+    /// <summary>
+    /// Gets the optional upstream HTTP status code.
+    /// </summary>
+    public int? StatusCode { get; }
+
+    /// <summary>
+    /// Gets the optional upstream retry-after backoff hint.
+    /// </summary>
+    public TimeSpan? RetryAfter { get; }
+}
+
+/// <summary>
+/// Descriptor for an uncommitted orphan staging object or incomplete multipart upload returned by orphan scans.
+/// </summary>
+/// <param name="StoreId">Logical object store identifier.</param>
+/// <param name="Bucket">Bucket or container name.</param>
+/// <param name="Key">Object key.</param>
+/// <param name="LengthBytes">Observed byte length (0 for incomplete multipart uploads when unreported).</param>
+/// <param name="LastModifiedUtc">Last observed UTC modification or initiation timestamp.</param>
+/// <param name="UploadId">Optional incomplete multipart upload identifier.</param>
+public sealed record StagedObjectInfo(
+    string StoreId,
+    string Bucket,
+    string Key,
+    long LengthBytes,
+    DateTimeOffset LastModifiedUtc,
+    string? UploadId = null);
+
+/// <summary>
+/// Bijective collision-free tenant/segment escaping and Windows reserved device name guards for object storage keys.
+/// </summary>
+public static class ObjectStoreKeyUtility
+{
+    private static readonly HashSet<string> WindowsReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="segment"/> matches a Windows reserved device name
+    /// (with or without extension or trailing dots/spaces).
+    /// </summary>
+    public static bool IsWindowsReservedSegment(string segment)
+    {
+        if (string.IsNullOrEmpty(segment))
+        {
+            return false;
+        }
+
+        string trimmed = segment.TrimEnd(' ', '.');
+        if (trimmed.Length == 0)
+        {
+            return true;
+        }
+
+        int dotIndex = trimmed.IndexOf('.');
+        string stem = (dotIndex >= 0 ? trimmed[..dotIndex] : trimmed).TrimEnd(' ');
+        return WindowsReservedDeviceNames.Contains(stem);
+    }
+
+    /// <summary>
+    /// Bijectively encodes a <see cref="TenantId"/> value into a single collision-free lowercase ASCII path segment
+    /// (<c>[a-z0-9-_~]</c>) that is safe across case-insensitive filesystems (Windows/macOS) and S3,
+    /// without slashes, dots, control characters, or Windows reserved device names.
+    /// </summary>
+    public static string EscapeTenantSegment(string tenantValue)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tenantValue);
+
+        StringBuilder sb = new(tenantValue.Length + 8);
+        byte[] utf8 = Encoding.UTF8.GetBytes(tenantValue);
+        for (int i = 0; i < utf8.Length; i++)
+        {
+            byte b = utf8[i];
+            if ((b is >= (byte)'a' and <= (byte)'z') ||
+                (b is >= (byte)'0' and <= (byte)'9') ||
+                b == (byte)'-' ||
+                b == (byte)'_')
+            {
+                sb.Append((char)b);
+            }
+            else
+            {
+                sb.Append('~');
+                sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+            }
+        }
+
+        string encoded = sb.ToString();
+        if (IsWindowsReservedSegment(encoded))
+        {
+            byte firstByte = (byte)encoded[0];
+            encoded = string.Concat("~", firstByte.ToString("x2", CultureInfo.InvariantCulture), encoded[1..]);
+        }
+
+        return encoded;
+    }
+
+    /// <summary>
+    /// Decodes a tenant segment previously encoded via <see cref="EscapeTenantSegment"/>.
+    /// </summary>
+    public static bool TryUnescapeTenantSegment(string escapedSegment, out string tenantValue)
+    {
+        tenantValue = string.Empty;
+        if (string.IsNullOrEmpty(escapedSegment))
+        {
+            return false;
+        }
+
+        List<byte> bytes = new(escapedSegment.Length);
+        for (int i = 0; i < escapedSegment.Length; i++)
+        {
+            char ch = escapedSegment[i];
+            if (ch == '~')
+            {
+                if (i + 2 >= escapedSegment.Length ||
+                    !byte.TryParse(
+                        escapedSegment.AsSpan(i + 1, 2),
+                        NumberStyles.AllowHexSpecifier,
+                        CultureInfo.InvariantCulture,
+                        out byte decoded))
+                {
+                    return false;
+                }
+
+                bytes.Add(decoded);
+                i += 2;
+            }
+            else if (ch <= 0x7F &&
+                     (char.IsAsciiLetterLower(ch) || char.IsAsciiDigit(ch) || ch == '-' || ch == '_'))
+            {
+                bytes.Add((byte)ch);
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            tenantValue = StrictUtf8.GetString(bytes.ToArray());
+            return !string.IsNullOrWhiteSpace(tenantValue);
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Bijectively encodes a single validated path segment for case-insensitive local filesystems:
+    /// lowercase ASCII <c>[a-z0-9._-]</c> stays verbatim while <c>~</c>, uppercase letters, and non-ASCII bytes
+    /// are encoded as <c>~xx</c>, preventing case-folding or escape-token collisions across distinct keys.
+    /// </summary>
+    public static string EscapeFilesystemSegmentBijective(string segment)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(segment);
+
+        bool needsEscape = false;
+        for (int i = 0; i < segment.Length; i++)
+        {
+            char c = segment[i];
+            if (!((c is >= 'a' and <= 'z') || (c is >= '0' and <= '9') || c is '.' or '-' or '_'))
+            {
+                needsEscape = true;
+                break;
+            }
+        }
+
+        if (!needsEscape)
+        {
+            return segment;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(segment);
+        StringBuilder sb = new(utf8.Length + 8);
+        for (int i = 0; i < utf8.Length; i++)
+        {
+            byte b = utf8[i];
+            if ((b is >= (byte)'a' and <= (byte)'z') ||
+                (b is >= (byte)'0' and <= (byte)'9') ||
+                b is (byte)'.' or (byte)'-' or (byte)'_')
+            {
+                sb.Append((char)b);
+            }
+            else
+            {
+                sb.Append('~');
+                sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+            }
+        }
+
+        return sb.ToString();
+    }
+}
 
 /// <summary>
 /// Capability flags advertised by an <see cref="IObjectStore"/> provider (<c>TECHNICAL-SPEC.md</c> §12.5.2).

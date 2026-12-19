@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Security.Cryptography;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Models;
@@ -91,6 +92,8 @@ public sealed class L3SegmentReader
     private readonly L3TaskTemplate? _template;
     private readonly L3RangeDefinition? _rangeDef;
     private readonly BinaryFuse16SegmentFilter? _filter;
+    private readonly int _maxUncompressedPageBytes;
+    private readonly int _maxPageFrameBytes;
 
     private L3SegmentReader(
         IL3ByteRangeSource source,
@@ -99,7 +102,9 @@ public sealed class L3SegmentReader
         L3SegmentFormat.PageDirectoryEntry[] directory,
         L3TaskTemplate? template,
         L3RangeDefinition? rangeDef,
-        BinaryFuse16SegmentFilter? filter)
+        BinaryFuse16SegmentFilter? filter,
+        int maxUncompressedPageBytes,
+        int maxPageFrameBytes)
     {
         _source = source;
         _header = header;
@@ -108,6 +113,8 @@ public sealed class L3SegmentReader
         _template = template;
         _rangeDef = rangeDef;
         _filter = filter;
+        _maxUncompressedPageBytes = maxUncompressedPageBytes;
+        _maxPageFrameBytes = maxPageFrameBytes;
     }
 
     /// <summary>Gets the parsed segment header.</summary>
@@ -132,13 +139,21 @@ public sealed class L3SegmentReader
     public static async ValueTask<L3SegmentReader> OpenAsync(
         IL3ByteRangeSource source,
         bool verifyFullSegmentDigest = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int maxUncompressedPageBytes = L3SegmentFormat.DefaultMaxUncompressedPageBytes)
     {
         ArgumentNullException.ThrowIfNull(source);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxUncompressedPageBytes);
         if (source.ByteLength < L3SegmentFormat.SegmentHeaderSize + L3SegmentFormat.FooterSize)
         {
             throw new InvalidDataException("L3 segment is smaller than minimum header+footer envelope.");
         }
+
+        int brotliBound = BrotliEncoder.GetMaxCompressedLength(maxUncompressedPageBytes);
+        int maxCompressedPayload = Math.Min(
+            int.MaxValue - L3SegmentFormat.PageHeaderSize,
+            Math.Max(maxUncompressedPageBytes, brotliBound > 0 ? brotliBound : maxUncompressedPageBytes));
+        int maxPageFrameBytes = checked(L3SegmentFormat.PageHeaderSize + maxCompressedPayload);
 
         byte[] headerBuf = new byte[L3SegmentFormat.SegmentHeaderSize];
         await ReadExactAsync(source, 0, headerBuf, ct).ConfigureAwait(false);
@@ -154,6 +169,17 @@ public sealed class L3SegmentReader
                 $"L3 segment byte length mismatch: footer={footer.TotalByteLength}, actual={source.ByteLength}.");
         }
 
+        long bodyEnd = source.ByteLength - L3SegmentFormat.FooterSize;
+        long templateEnd = (long)L3SegmentFormat.SegmentHeaderSize + header.TemplateSectionLength;
+        if (header.TemplateSectionLength < 0 ||
+            header.TemplateSectionLength > L3SegmentFormat.MaxHeaderMetadataBytes ||
+            templateEnd > footer.DirectoryOffset ||
+            templateEnd > bodyEnd)
+        {
+            throw new InvalidDataException(
+                $"L3 segment TemplateSectionLength ({header.TemplateSectionLength}) is out of bounds.");
+        }
+
         if (verifyFullSegmentDigest)
         {
             await VerifyContentSha256Async(source, footer, ct).ConfigureAwait(false);
@@ -167,15 +193,40 @@ public sealed class L3SegmentReader
             template = L3BinaryCodec.DeserializeTemplate(tplBuf);
         }
 
-        L3SegmentFormat.PageDirectoryEntry[] directory = new L3SegmentFormat.PageDirectoryEntry[footer.DirectoryCount];
+        long dirBytesLong = (long)footer.DirectoryCount * L3SegmentFormat.DirectoryEntrySize;
+        if (footer.DirectoryCount < 0 ||
+            dirBytesLong > L3SegmentFormat.MaxPageIndexBytes ||
+            footer.DirectoryOffset < templateEnd ||
+            dirBytesLong > bodyEnd - footer.DirectoryOffset)
+        {
+            throw new InvalidDataException("L3 segment sparse page directory exceeds allowed bounds.");
+        }
+
+        L3SegmentFormat.PageDirectoryEntry[] directory = footer.DirectoryCount == 0
+            ? []
+            : new L3SegmentFormat.PageDirectoryEntry[footer.DirectoryCount];
         if (footer.DirectoryCount > 0)
         {
-            byte[] dirBuf = new byte[footer.DirectoryCount * L3SegmentFormat.DirectoryEntrySize];
+            byte[] dirBuf = new byte[(int)dirBytesLong];
             await ReadExactAsync(source, footer.DirectoryOffset, dirBuf, ct).ConfigureAwait(false);
+            long minNextPageOffset = templateEnd;
             for (int i = 0; i < footer.DirectoryCount; i++)
             {
-                directory[i] = L3SegmentFormat.ReadDirectoryEntry(
+                L3SegmentFormat.PageDirectoryEntry entry = L3SegmentFormat.ReadDirectoryEntry(
                     dirBuf.AsSpan(i * L3SegmentFormat.DirectoryEntrySize, L3SegmentFormat.DirectoryEntrySize));
+                if (entry.StartLocalOrdinal < 0 ||
+                    entry.RecordCount < 0 ||
+                    entry.TotalPageByteLength < L3SegmentFormat.PageHeaderSize ||
+                    entry.TotalPageByteLength > maxPageFrameBytes ||
+                    entry.PageFileOffset < minNextPageOffset ||
+                    entry.PageFileOffset > footer.DirectoryOffset ||
+                    entry.TotalPageByteLength > footer.DirectoryOffset - entry.PageFileOffset)
+                {
+                    throw new InvalidDataException($"L3 segment page directory entry {i} is out of bounds or overlapping.");
+                }
+
+                minNextPageOffset = entry.PageFileOffset + entry.TotalPageByteLength;
+                directory[i] = entry;
             }
         }
 
@@ -184,19 +235,26 @@ public sealed class L3SegmentReader
         {
             byte[] pageBuf = new byte[directory[0].TotalPageByteLength];
             await ReadExactAsync(source, directory[0].PageFileOffset, pageBuf, ct).ConfigureAwait(false);
-            (_, byte[] raw) = L3SegmentFormat.DecodeAndVerifyPage(pageBuf);
+            (_, byte[] raw) = L3SegmentFormat.DecodeAndVerifyPage(pageBuf, maxUncompressedPageBytes);
             rangeDef = L3BinaryCodec.DeserializeRangePayload(raw);
         }
 
         BinaryFuse16SegmentFilter? filter = null;
         if (footer.FilterOffset > 0 && footer.FilterLength > 0)
         {
+            if (footer.FilterLength > L3SegmentFormat.MaxColdFilterBytes ||
+                footer.FilterOffset > bodyEnd ||
+                footer.FilterLength > bodyEnd - footer.FilterOffset)
+            {
+                throw new InvalidDataException($"L3 segment cold filter length ({footer.FilterLength}) exceeds allowed bounds.");
+            }
+
             byte[] filterBuf = new byte[footer.FilterLength];
             await ReadExactAsync(source, footer.FilterOffset, filterBuf, ct).ConfigureAwait(false);
             filter = BinaryFuse16SegmentFilter.Deserialize(filterBuf);
         }
 
-        return new L3SegmentReader(source, header, footer, directory, template, rangeDef, filter);
+        return new L3SegmentReader(source, header, footer, directory, template, rangeDef, filter, maxUncompressedPageBytes, maxPageFrameBytes);
     }
 
     /// <summary>
@@ -284,9 +342,15 @@ public sealed class L3SegmentReader
         L3SegmentFormat.PageDirectoryEntry entry,
         CancellationToken ct)
     {
+        if (entry.TotalPageByteLength < L3SegmentFormat.PageHeaderSize || entry.TotalPageByteLength > _maxPageFrameBytes)
+        {
+            throw new InvalidDataException(
+                $"L3 page frame byte length ({entry.TotalPageByteLength}) exceeds allowed limit ({_maxPageFrameBytes}).");
+        }
+
         byte[] pageBytes = new byte[entry.TotalPageByteLength];
         await ReadExactAsync(_source, entry.PageFileOffset, pageBytes, ct).ConfigureAwait(false);
-        (_, byte[] uncompressed) = L3SegmentFormat.DecodeAndVerifyPage(pageBytes);
+        (_, byte[] uncompressed) = L3SegmentFormat.DecodeAndVerifyPage(pageBytes, _maxUncompressedPageBytes);
 
         return _header.LayoutKind switch
         {
@@ -342,7 +406,7 @@ public sealed class L3SegmentReader
 
         Span<byte> computed = stackalloc byte[32];
         sha.GetHashAndReset(computed);
-        if (!computed.SequenceEqual(footer.ContentSha256))
+        if (!CryptographicOperations.FixedTimeEquals(computed, footer.ContentSha256))
         {
             throw new InvalidDataException("L3 segment SHA-256 footer integrity verification failed.");
         }

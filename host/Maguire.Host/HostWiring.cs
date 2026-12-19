@@ -716,19 +716,64 @@ internal static class HostWiring
         private RabbitMqChannelSession? _inner;
         private int _disposed;
 
-        private async ValueTask<RabbitMqChannelSession> EnsureConnectedAsync(CancellationToken ct)
+        public long CurrentChannelGeneration => _inner?.CurrentChannelGeneration ?? 0;
+
+        private async ValueTask<RabbitMqChannelSession> EnsureConnectedForPublishAsync(CancellationToken ct)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            if (_inner is not null)
+            RabbitMqChannelSession? existing = _inner;
+            if (existing is not null && existing.IsPublisherHealthy)
             {
-                return _inner;
+                return existing;
             }
 
             await _initGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                _inner ??= await RabbitMqChannelSession.ConnectAsync(factory, ct).ConfigureAwait(false);
+                if (_inner is null)
+                {
+                    _inner = await RabbitMqChannelSession.ConnectAsync(factory, ct).ConfigureAwait(false);
+                    return _inner;
+                }
+
+                if (!_inner.IsPublisherHealthy)
+                {
+                    await _inner.ReconnectPublisherOnlyAsync(ct).ConfigureAwait(false);
+                }
+
+                return _inner;
+            }
+            finally
+            {
+                _initGate.Release();
+            }
+        }
+
+        private async ValueTask<RabbitMqChannelSession> EnsureConnectedForConsumeAsync(CancellationToken ct)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            RabbitMqChannelSession? existing = _inner;
+            if (existing is not null && existing.IsConsumerHealthy)
+            {
+                return existing;
+            }
+
+            await _initGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                if (_inner is null)
+                {
+                    _inner = await RabbitMqChannelSession.ConnectAsync(factory, ct).ConfigureAwait(false);
+                    return _inner;
+                }
+
+                if (!_inner.IsConsumerHealthy)
+                {
+                    await _inner.ReconnectConsumerOnlyAsync(ct).ConfigureAwait(false);
+                }
+
                 return _inner;
             }
             finally
@@ -739,32 +784,66 @@ internal static class HostWiring
 
         public async ValueTask<RabbitMqPublishResult> PublishMandatoryAsync(string exchange, string routingKey, DeliveryMessage message, CancellationToken ct = default)
         {
-            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            RabbitMqChannelSession inner = await EnsureConnectedForPublishAsync(ct).ConfigureAwait(false);
             return await inner.PublishMandatoryAsync(exchange, routingKey, message, ct).ConfigureAwait(false);
         }
 
         public async ValueTask SetPrefetchAsync(ushort prefetchCount, CancellationToken ct = default)
         {
-            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            RabbitMqChannelSession inner = await EnsureConnectedForConsumeAsync(ct).ConfigureAwait(false);
             await inner.SetPrefetchAsync(prefetchCount, ct).ConfigureAwait(false);
         }
 
         public async ValueTask StartConsumingAsync(string queueName, Func<RabbitMqReceivedMessage, CancellationToken, ValueTask> onMessage, CancellationToken ct = default)
         {
-            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            RabbitMqChannelSession inner = await EnsureConnectedForConsumeAsync(ct).ConfigureAwait(false);
             await inner.StartConsumingAsync(queueName, onMessage, ct).ConfigureAwait(false);
         }
 
         public async ValueTask AckAsync(ulong deliveryTag, CancellationToken ct = default)
         {
-            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            RabbitMqChannelSession inner = await EnsureConnectedForConsumeAsync(ct).ConfigureAwait(false);
             await inner.AckAsync(deliveryTag, ct).ConfigureAwait(false);
+        }
+
+        public async ValueTask AckAsync(ulong deliveryTag, long channelGeneration, CancellationToken ct = default)
+        {
+            RabbitMqChannelSession inner = await EnsureConnectedForConsumeAsync(ct).ConfigureAwait(false);
+            await inner.AckAsync(deliveryTag, channelGeneration, ct).ConfigureAwait(false);
         }
 
         public async ValueTask NackAsync(ulong deliveryTag, bool requeue, CancellationToken ct = default)
         {
-            RabbitMqChannelSession inner = await EnsureConnectedAsync(ct).ConfigureAwait(false);
+            RabbitMqChannelSession inner = await EnsureConnectedForConsumeAsync(ct).ConfigureAwait(false);
             await inner.NackAsync(deliveryTag, requeue, ct).ConfigureAwait(false);
+        }
+
+        public async ValueTask NackAsync(ulong deliveryTag, long channelGeneration, bool requeue, CancellationToken ct = default)
+        {
+            RabbitMqChannelSession inner = await EnsureConnectedForConsumeAsync(ct).ConfigureAwait(false);
+            await inner.NackAsync(deliveryTag, channelGeneration, requeue, ct).ConfigureAwait(false);
+        }
+
+        public async ValueTask ReconnectAsync(CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            await _initGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                if (_inner is null)
+                {
+                    _inner = await RabbitMqChannelSession.ConnectAsync(factory, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _inner.ReconnectAsync(ct).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _initGate.Release();
+            }
         }
 
         public async ValueTask DisposeAsync()
@@ -774,12 +853,19 @@ internal static class HostWiring
                 return;
             }
 
-            if (_inner is not null)
+            await _initGate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                await _inner.DisposeAsync().ConfigureAwait(false);
+                if (_inner is not null)
+                {
+                    await _inner.DisposeAsync().ConfigureAwait(false);
+                    _inner = null;
+                }
             }
-
-            _initGate.Dispose();
+            finally
+            {
+                _initGate.Release();
+            }
         }
     }
 

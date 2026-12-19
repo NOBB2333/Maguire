@@ -822,6 +822,24 @@ public static class PostgresDatabaseMigrator
             ALTER TABLE cluster.resource_policy
                 ADD COLUMN IF NOT EXISTS is_inherited_default BOOLEAN NOT NULL DEFAULT FALSE;
 
+            -- Additive V11 Wave U3 hardening: monotonic asset checkpoint CAS version, L3 segment read lease TTL,
+            -- and two-phase inbox Processing lease + ProcessingEpoch crash recovery.
+            ALTER TABLE assets.download_checkpoint
+                ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
+
+            ALTER TABLE frontier.segment_read_lease
+                ADD COLUMN IF NOT EXISTS lease_until_utc TIMESTAMPTZ NULL;
+
+            CREATE INDEX IF NOT EXISTS ix_frontier_segment_read_lease_seg_gen_until
+                ON frontier.segment_read_lease (segment_id, manifest_generation, lease_until_utc);
+
+            ALTER TABLE events.inbox
+                ADD COLUMN IF NOT EXISTS status INT NOT NULL DEFAULT 1;
+            ALTER TABLE events.inbox
+                ADD COLUMN IF NOT EXISTS processing_epoch BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE events.inbox
+                ADD COLUMN IF NOT EXISTS lease_until_utc TIMESTAMPTZ NULL;
+
             INSERT INTO runtime.schema_migrations (version)
             VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11)
             ON CONFLICT (version) DO NOTHING;

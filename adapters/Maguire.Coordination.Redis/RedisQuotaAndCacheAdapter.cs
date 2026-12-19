@@ -42,6 +42,8 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
     private readonly IRedisQuotaDatabase _db;
     private readonly RedisQuotaOptions _options;
     private readonly SemaphoreSlim _subscribeGate = new(1, 1);
+    private readonly Lock _nonceGate = new();
+    private string? _clusterBootNonce;
     private long _recoveryFreezeUntilUtcTicks = DateTimeOffset.MinValue.UtcTicks;
     private Action<ResourceScopeKey, PolicyRevision>? _policyUpdated;
     private volatile bool _subscribed;
@@ -104,14 +106,51 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
     }
 
     /// <summary>
+    /// Gets the currently observed cluster-wide Redis boot nonce (or <see langword="null"/> before first Redis interaction).
+    /// </summary>
+    public string? ActiveClusterBootNonce
+    {
+        get
+        {
+            using (_nonceGate.EnterScope())
+            {
+                return _clusterBootNonce;
+            }
+        }
+    }
+
+    /// <summary>
     /// Forces the adapter into conservative recovery freeze mode (e.g., when Redis restart/failover is observed).
     /// </summary>
     public void EnterConservativeRecoveryFreeze(TimeSpan? duration = null)
     {
         DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
         TimeSpan freeze = duration ?? _options.ConservativeRestartFreezeDuration;
-        long targetTicks = (now + freeze).UtcTicks;
+        AdvanceLocalFreezeDeadline((now + freeze).UtcTicks);
+    }
 
+    /// <summary>
+    /// Forces a cluster-wide conservative recovery freeze by writing <c>KEYS[2]</c> (<c>recovery_freeze_until</c>)
+    /// directly into Redis and advancing the local freeze deadline.
+    /// </summary>
+    public async ValueTask EnterConservativeRecoveryFreezeClusterWideAsync(
+        TimeSpan? duration = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+        TimeSpan freeze = duration ?? _options.ConservativeRestartFreezeDuration;
+        AdvanceLocalFreezeDeadline((now + freeze).UtcTicks);
+        await _db.SetRecoveryFreezeAsync(
+            _options.HashSlotTag,
+            $"{{{_options.HashSlotTag}}}:recovery_freeze_until",
+            freeze,
+            now,
+            ct).ConfigureAwait(false);
+    }
+
+    private void AdvanceLocalFreezeDeadline(long targetTicks)
+    {
         while (true)
         {
             long currentTicks = Interlocked.Read(ref _recoveryFreezeUntilUtcTicks);
@@ -127,6 +166,19 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
         }
     }
 
+    private void UpdateClusterBootNonce(string nonce)
+    {
+        if (string.IsNullOrEmpty(nonce))
+        {
+            return;
+        }
+
+        using (_nonceGate.EnterScope())
+        {
+            _clusterBootNonce = nonce;
+        }
+    }
+
     /// <inheritdoc />
     public async ValueTask<ResourcePolicySnapshot> UpsertPolicyAsync(
         ResourceQuotaPolicy policy,
@@ -136,8 +188,28 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
-        await _db.EnsureSentinelAndCheckRestartAsync(_options.HashSlotTag, $"{{{_options.HashSlotTag}}}:sentinel", now, ct)
-            .ConfigureAwait(false);
+        string? expectedNonce = ActiveClusterBootNonce;
+        (bool healthy, string clusterNonce, DateTimeOffset? freezeUntil) = await _db.EnsureBootNonceAndCheckRestartAsync(
+            _options.HashSlotTag,
+            $"{{{_options.HashSlotTag}}}:sentinel",
+            $"{{{_options.HashSlotTag}}}:recovery_freeze_until",
+            expectedNonce,
+            _options.ConservativeRestartFreezeDuration,
+            isInitializing: string.IsNullOrEmpty(expectedNonce),
+            now,
+            ct).ConfigureAwait(false);
+        UpdateClusterBootNonce(clusterNonce);
+        if (!healthy)
+        {
+            if (freezeUntil.HasValue)
+            {
+                AdvanceLocalFreezeDeadline(freezeUntil.Value.UtcTicks);
+            }
+            else
+            {
+                EnterConservativeRecoveryFreeze();
+            }
+        }
 
         ResourcePolicySnapshot snap = await _db.UpsertPolicyAsync(_options.HashSlotTag, policy, now, ct).ConfigureAwait(false);
         await _db.PublishPolicyUpdatedAsync(_options.PolicyNotifyChannel, policy.Scope, policy.Revision, ct)
@@ -175,20 +247,36 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
             ? $"rg-{Guid.NewGuid():N}"
             : request.GrantId.Trim();
 
-        bool sentinelHealthy = await _db.EnsureSentinelAndCheckRestartAsync(
+        string? expectedNonce = ActiveClusterBootNonce;
+        (bool sentinelHealthy, string clusterNonce, DateTimeOffset? clusterFreezeUntil) = await _db.EnsureBootNonceAndCheckRestartAsync(
             _options.HashSlotTag,
             $"{{{_options.HashSlotTag}}}:sentinel",
+            $"{{{_options.HashSlotTag}}}:recovery_freeze_until",
+            expectedNonce,
+            _options.ConservativeRestartFreezeDuration,
+            isInitializing: false,
             now,
             ct).ConfigureAwait(false);
 
+        UpdateClusterBootNonce(clusterNonce);
         if (!sentinelHealthy)
         {
-            EnterConservativeRecoveryFreeze();
+            if (clusterFreezeUntil.HasValue)
+            {
+                AdvanceLocalFreezeDeadline(clusterFreezeUntil.Value.UtcTicks);
+            }
+            else
+            {
+                EnterConservativeRecoveryFreeze();
+            }
         }
 
         long freezeTicks = Interlocked.Read(ref _recoveryFreezeUntilUtcTicks);
-        if (now.UtcTicks < freezeTicks)
+        if (!sentinelHealthy || now.UtcTicks < freezeTicks)
         {
+            TimeSpan retryAfter = freezeTicks > now.UtcTicks
+                ? TimeSpan.FromTicks(freezeTicks - now.UtcTicks)
+                : _options.ConservativeRestartFreezeDuration;
             return new QuotaGrantReceipt(
                 grantId,
                 GrantedCount: 0,
@@ -196,14 +284,35 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
                 ResourceWaitReason.GrantUnavailable,
                 expiresAt,
                 QuotaGrantState.FrozenInFlight,
-                TimeSpan.FromTicks(freezeTicks - now.UtcTicks));
+                retryAfter);
         }
 
-        IReadOnlyList<string> keys = BuildAndValidateSingleSlotKeys(request.Worker.WorkerId, grantId, request.Scopes);
+        // U3-12: Validate scope identifiers and deduplicate ResourceScopeKey entries so no scope is double-charged.
+        List<ResourceScopeKey> deduplicatedScopes = new(request.Scopes.Count);
+        HashSet<ResourceScopeKey> seenScopes = new(request.Scopes.Count);
+        for (int i = 0; i < request.Scopes.Count; i++)
+        {
+            ResourceScopeKey scope = request.Scopes[i];
+            if (scope.ScopeId.Contains('\u001F') || scope.ScopeId.Contains('\0'))
+            {
+                throw new ArgumentException($"ScopeId '{scope.ScopeId}' contains forbidden control characters.", nameof(request));
+            }
+
+            if (seenScopes.Add(scope))
+            {
+                deduplicatedScopes.Add(scope);
+            }
+        }
+
+        QuotaGrantRequest effectiveRequest = deduplicatedScopes.Count == request.Scopes.Count
+            ? request
+            : request with { Scopes = deduplicatedScopes };
+
+        IReadOnlyList<string> keys = BuildAndValidateSingleSlotKeys(effectiveRequest.Worker.WorkerId, grantId, effectiveRequest.Scopes);
         RedisLuaAcquireResult res = await _db.ExecuteAcquireLuaAsync(
             _options.HashSlotTag,
             keys,
-            request,
+            effectiveRequest,
             grantId,
             now,
             expiresAt,
@@ -214,7 +323,7 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
             !string.Equals(res.DiagnosticCode, "WORKER_FENCED", StringComparison.Ordinal) &&
             !string.Equals(res.DiagnosticCode, "POLICY_MISSING", StringComparison.Ordinal))
         {
-            EnterConservativeRecoveryFreeze();
+            await EnterConservativeRecoveryFreezeClusterWideAsync(ct: ct).ConfigureAwait(false);
         }
 
         return new QuotaGrantReceipt(
@@ -245,6 +354,12 @@ public sealed class RedisQuotaAndCacheAdapter : IQuotaGrantAuthority, IQuotaPoli
     /// <inheritdoc />
     public ValueTask<int> SweepExpiredGrantsAsync(DateTimeOffset utcNow, CancellationToken ct = default) =>
         _db.SweepExpiredToFrozenAsync(_options.HashSlotTag, utcNow.ToUniversalTime(), ct);
+
+    /// <summary>
+    /// Sweeps up to <paramref name="maxBatch"/> expired active grants to <see cref="QuotaGrantState.FrozenInFlight"/>.
+    /// </summary>
+    public ValueTask<int> SweepExpiredGrantsAsync(DateTimeOffset utcNow, int maxBatch, CancellationToken ct = default) =>
+        _db.SweepExpiredToFrozenAsync(_options.HashSlotTag, utcNow.ToUniversalTime(), maxBatch, ct);
 
     /// <inheritdoc />
     public ValueTask<int> ConfirmWorkerStoppedAsync(WorkerIdentity stoppedWorker, CancellationToken ct = default) =>

@@ -31,6 +31,35 @@ public interface IRedisQuotaDatabase : IAsyncDisposable
     ValueTask<bool> EnsureSentinelAndCheckRestartAsync(string domainTag, string sentinelKey, DateTimeOffset utcNow, CancellationToken ct = default);
 
     /// <summary>
+    /// Atomically verifies or initializes the cluster-wide boot nonce (<c>KEYS[1]</c>) and persists the
+    /// cluster-wide conservative recovery freeze deadline (<c>KEYS[2]</c>) in Redis upon detecting a restart or <c>FLUSHDB</c>.
+    /// </summary>
+    async ValueTask<(bool Healthy, string ClusterBootNonce, DateTimeOffset? FreezeUntilUtc)> EnsureBootNonceAndCheckRestartAsync(
+        string domainTag,
+        string sentinelKey,
+        string freezeUntilKey,
+        string? expectedBootNonce,
+        TimeSpan conservativeFreezeDuration,
+        bool isInitializing,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default)
+    {
+        bool existed = await EnsureSentinelAndCheckRestartAsync(domainTag, sentinelKey, utcNow, ct).ConfigureAwait(false);
+        return (existed || isInitializing, expectedBootNonce ?? string.Empty, null);
+    }
+
+    /// <summary>
+    /// Persists a cluster-wide recovery freeze deadline (<c>KEYS[2]</c>) so all nodes fail closed together.
+    /// </summary>
+    ValueTask SetRecoveryFreezeAsync(
+        string domainTag,
+        string freezeUntilKey,
+        TimeSpan duration,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default) =>
+        ValueTask.CompletedTask;
+
+    /// <summary>
     /// Atomically upserts a versioned policy under the single hash-slot tag.
     /// </summary>
     ValueTask<ResourcePolicySnapshot> UpsertPolicyAsync(
@@ -99,6 +128,17 @@ public interface IRedisQuotaDatabase : IAsyncDisposable
         CancellationToken ct = default);
 
     /// <summary>
+    /// Sweeps up to <paramref name="maxBatch"/> expired active grants to <see cref="QuotaGrantState.FrozenInFlight"/>
+    /// WITHOUT freeing slots.
+    /// </summary>
+    ValueTask<int> SweepExpiredToFrozenAsync(
+        string domainTag,
+        DateTimeOffset utcNow,
+        int maxBatch,
+        CancellationToken ct = default) =>
+        SweepExpiredToFrozenAsync(domainTag, utcNow, ct);
+
+    /// <summary>
     /// Fences a stopped worker incarnation and safely reclaims active + frozen slots held by that incarnation.
     /// </summary>
     ValueTask<int> ConfirmWorkerStoppedAsync(
@@ -132,14 +172,190 @@ public interface IRedisQuotaDatabase : IAsyncDisposable
 public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
 {
     /// <summary>
+    /// Maximum exact integer representable in Lua 5.1 IEEE-754 double arithmetic (<c>2^53 - 1</c>).
+    /// </summary>
+    public const long MaxLuaSafeInteger = 9_007_199_254_740_991L;
+
+    /// <summary>
+    /// Default upper bound on expired grants swept in a single <see cref="SweepExpiredToFrozenAsync(string, DateTimeOffset, CancellationToken)"/> pass.
+    /// </summary>
+    public const int DefaultSweepBatchLimit = 256;
+
+    /// <summary>
+    /// Atomic single-slot Lua script coordinating cluster-wide boot nonce (<c>SET NX</c>) and persisting
+    /// the recovery freeze deadline (<c>KEYS[2]</c>) directly into Redis on restart/<c>FLUSHDB</c> detection.
+    /// </summary>
+    public const string EnsureBootNonceLuaScript = """
+        if redis.replicate_commands then redis.replicate_commands() end
+        -- KEYS[1]: sentinel/boot_nonce, KEYS[2]: recovery_freeze_until
+        -- ARGV[1]: proposedNonce, ARGV[2]: expectedNonce, ARGV[3]: freezeDurationMs, ARGV[4]: isInitializing (1|0)
+        local t = redis.call('TIME')
+        local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        local proposed = ARGV[1]
+        local expected = ARGV[2] or ''
+        local freezeMs = math.max(0, tonumber(ARGV[3]) or 0)
+        local isInit = tonumber(ARGV[4]) or 0
+
+        local cur = redis.call('GET', KEYS[1])
+        local freezeUntil = tonumber(redis.call('GET', KEYS[2])) or 0
+
+        if not cur then
+            redis.call('SET', KEYS[1], proposed, 'NX')
+            cur = redis.call('GET', KEYS[1])
+            if isInit == 0 or expected ~= '' then
+                local targetFreeze = nowMs + freezeMs
+                if targetFreeze > freezeUntil then
+                    freezeUntil = targetFreeze
+                    redis.call('SET', KEYS[2], tostring(freezeUntil))
+                end
+                return { 0, cur, freezeUntil, nowMs }
+            end
+            return { 1, cur, freezeUntil, nowMs }
+        end
+
+        if freezeUntil > nowMs then
+            return { 0, cur, freezeUntil, nowMs }
+        end
+
+        if expected ~= '' and cur ~= expected then
+            if freezeUntil == 0 then
+                local targetFreeze = nowMs + freezeMs
+                freezeUntil = targetFreeze
+                redis.call('SET', KEYS[2], tostring(freezeUntil))
+                return { 0, cur, freezeUntil, nowMs }
+            end
+        end
+
+        return { 1, cur, freezeUntil, nowMs }
+        """;
+
+    /// <summary>
+    /// Atomic single-slot Lua script extending <c>KEYS[2]</c> (<c>recovery_freeze_until</c>) monotonically using Redis <c>TIME</c>.
+    /// </summary>
+    public const string SetRecoveryFreezeLuaScript = """
+        if redis.replicate_commands then redis.replicate_commands() end
+        local t = redis.call('TIME')
+        local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        local freezeMs = math.max(0, tonumber(ARGV[1]) or 0)
+        local target = nowMs + freezeMs
+        local cur = tonumber(redis.call('GET', KEYS[1])) or 0
+        if target > cur then
+            redis.call('SET', KEYS[1], tostring(target))
+            return target
+        end
+        return cur
+        """;
+
+    /// <summary>
+    /// Atomic single-slot Lua script upserting quota policy and rate bucket using Redis <c>TIME</c>,
+    /// preserving active/frozen counters, refilling before cap updates, and clamping excess tokens on rate reduction.
+    /// </summary>
+    public const string UpsertPolicyLuaScript = """
+        if redis.replicate_commands then redis.replicate_commands() end
+        -- KEYS[1]: policy hash, KEYS[2]: rate hash, KEYS[3]: policy_index set
+        -- ARGV[1]: rev, ARGV[2]: max_conc, ARGV[3]: max_rps, ARGV[4]: max_bytes, ARGV[5]: requested_state, ARGV[6]: index_member
+        local t = redis.call('TIME')
+        local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        local rev = ARGV[1]
+        local maxConc = tonumber(ARGV[2]) or 0
+        local maxRps = tonumber(ARGV[3]) or 0
+        local maxBytes = ARGV[4]
+        local reqState = tonumber(ARGV[5]) or 0
+        local member = ARGV[6]
+
+        local existing = redis.call('HMGET', KEYS[1], 'active', 'frozen')
+        local active = tonumber(existing[1]) or 0
+        local frozen = tonumber(existing[2]) or 0
+        local occupied = active + frozen
+
+        local effState = reqState
+        if occupied > maxConc then
+            effState = 1 -- Draining
+        elseif reqState == 1 then
+            effState = 2 -- Satisfied
+        end
+
+        redis.call('HMSET', KEYS[1],
+            'rev', rev,
+            'max_conc', tostring(maxConc),
+            'max_rps', tostring(maxRps),
+            'max_bytes', maxBytes,
+            'state', tostring(effState))
+        redis.call('SADD', KEYS[3], member)
+
+        if maxRps > 0 then
+            local rData = redis.call('HMGET', KEYS[2], 'tokens', 'last_ms', 'cap', 'refill')
+            local curTokens = tonumber(rData[1])
+            local lastMs = tonumber(rData[2])
+            local oldCap = tonumber(rData[3]) or maxRps
+            local oldRefill = tonumber(rData[4]) or maxRps
+            local newTokens = maxRps
+            if curTokens and lastMs then
+                local elapsed = math.max(0, (nowMs - lastMs) / 1000.0)
+                local refilled = math.min(oldCap, curTokens + elapsed * oldRefill)
+                newTokens = math.min(maxRps, refilled)
+            end
+            redis.call('HMSET', KEYS[2],
+                'tokens', tostring(newTokens),
+                'last_ms', tostring(nowMs),
+                'cap', tostring(maxRps),
+                'refill', tostring(maxRps))
+        else
+            redis.call('DEL', KEYS[2])
+        end
+
+        return { occupied, effState }
+        """;
+
+    /// <summary>
+    /// Atomic single-slot Lua script advancing a worker's fenced incarnation monotonically.
+    /// </summary>
+    public const string FenceWorkerLuaScript = """
+        local prev = tonumber(redis.call('GET', KEYS[1]))
+        local inc = tonumber(ARGV[1])
+        if not prev or inc > prev then
+            redis.call('SET', KEYS[1], tostring(inc))
+            return inc
+        end
+        return prev
+        """;
+
+    /// <summary>
+    /// Read-only Lua script computing live refilled rate tokens using Redis <c>TIME</c>.
+    /// </summary>
+    public const string ReadScopeOccupancyLuaScript = """
+        local t = redis.call('TIME')
+        local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        local p = redis.call('HMGET', KEYS[1], 'rev', 'max_conc', 'active', 'frozen', 'max_rps', 'max_bytes', 'state')
+        if not p[1] then return nil end
+        local maxRps = tonumber(p[5]) or 0
+        local availTokens = -1
+        if maxRps > 0 then
+            local r = redis.call('HMGET', KEYS[2], 'tokens', 'last_ms', 'cap', 'refill')
+            local tokens = tonumber(r[1]) or maxRps
+            local lastMs = tonumber(r[2]) or nowMs
+            local cap = tonumber(r[3]) or maxRps
+            local refill = tonumber(r[4]) or maxRps
+            local elapsed = math.max(0, (nowMs - lastMs) / 1000.0)
+            availTokens = math.min(cap, tokens + elapsed * refill)
+        end
+        return { p[1], p[2], p[3] or '0', p[4] or '0', p[5] or '0', p[6] or '-1', p[7] or '0', tostring(availTokens) }
+        """;
+
+    /// <summary>
     /// Atomic single-slot multi-scope Redis Lua script evaluating worker fencing, recovery freeze,
-    /// concurrency limits, and non-refundable rate token buckets together.
+    /// concurrency limits, and non-refundable rate token buckets together using Redis server <c>TIME</c>.
+    /// Returns per-scope revisions appended after the 6 header fields.
     /// </summary>
     public const string AcquireLuaScript = """
+        if redis.replicate_commands then redis.replicate_commands() end
         -- KEYS[1]: sentinel, KEYS[2]: freeze_until, KEYS[3]: fenced worker, KEYS[4]: grant, KEYS[5]: active_zset, KEYS[6]: worker_grants_set
         -- Remaining KEYS: interleaved policy keys and rate keys
-        local nowMs = tonumber(ARGV[1])
-        local expiresMs = tonumber(ARGV[2])
+        local t = redis.call('TIME')
+        local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        local argExpiresMs = tonumber(ARGV[2]) or nowMs
+        local ttlMs = tonumber(ARGV[9])
+        local expiresMs = (ttlMs and ttlMs > 0) and (nowMs + ttlMs) or argExpiresMs
         local workerId = ARGV[3]
         local workerInc = tonumber(ARGV[4])
         local requested = tonumber(ARGV[5])
@@ -163,6 +379,7 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         end
 
         local minRev = 0
+        local scopeRevs = {}
         for i = 1, scopeCount do
             local pKey = KEYS[6 + (i - 1) * 2 + 1]
             local rKey = KEYS[6 + (i - 1) * 2 + 2]
@@ -171,6 +388,7 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
                 return { 0, 0, 0, 3, 0, 'POLICY_MISSING' }
             end
             local rev = tonumber(pData[1])
+            scopeRevs[i] = rev
             if minRev == 0 or rev < minRev then minRev = rev end
             local maxConc = tonumber(pData[2])
             local active = tonumber(pData[3]) or 0
@@ -192,14 +410,14 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
             end
         end
 
-        local scopeKeysCsv = ''
+        local scopeKeysDelim = ''
         for i = 1, scopeCount do
             local pKey = KEYS[6 + (i - 1) * 2 + 1]
             local rKey = KEYS[6 + (i - 1) * 2 + 2]
             if i == 1 then
-                scopeKeysCsv = pKey
+                scopeKeysDelim = pKey
             else
-                scopeKeysCsv = scopeKeysCsv .. ',' .. pKey
+                scopeKeysDelim = scopeKeysDelim .. '\31' .. pKey
             end
             redis.call('HINCRBY', pKey, 'active', requested)
             if consumeRate == 1 then
@@ -218,17 +436,37 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         end
 
         redis.call('PERSIST', KEYS[4])
-        redis.call('HMSET', KEYS[4], 'worker_id', workerId, 'worker_inc', tostring(workerInc), 'granted', tostring(requested), 'settled', '0', 'completed_settled', '0', 'unused_settled', '0', 'state', '0', 'expires_ms', tostring(expiresMs), 'scopes', scopeKeysCsv)
+        redis.call('HMSET', KEYS[4], 'worker_id', workerId, 'worker_inc', tostring(workerInc), 'granted', tostring(requested), 'settled', '0', 'completed_settled', '0', 'unused_settled', '0', 'state', '0', 'expires_ms', tostring(expiresMs), 'scopes', scopeKeysDelim)
         redis.call('ZADD', KEYS[5], expiresMs, grantId)
         redis.call('SADD', KEYS[6], grantId)
-        return { 1, requested, minRev, 0, 0, 'OK' }
+
+        local result = { 1, requested, minRev, 0, 0, 'OK' }
+        for i = 1, scopeCount do
+            result[6 + i] = scopeRevs[i]
+        end
+        return result
+        """;
+
+    /// <summary>
+    /// Single-slot Redis Lua script selecting up to <c>maxBatch</c> expired active grant IDs strictly
+    /// against Redis server <c>TIME</c> (immune to caller clock skew).
+    /// </summary>
+    public const string ListExpiredGrantIdsLuaScript = """
+        -- KEYS[1]: grants_active ZSET
+        -- ARGV[1]: maxBatch
+        local t = redis.call('TIME')
+        local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        local maxBatch = tonumber(ARGV[1]) or 256
+        if maxBatch <= 0 then return {} end
+        return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', nowMs, 'LIMIT', 0, maxBatch)
         """;
 
     /// <summary>
     /// Atomic single-slot Redis Lua script for idempotent cumulative grant settlement (<c>return</c>),
-    /// TTL freeze (<c>sweep</c>), and worker-incarnation fenced reclaim (<c>reclaim</c>).
+    /// Redis-<c>TIME</c>-verified TTL freeze (<c>sweep</c>), and worker-incarnation fenced reclaim (<c>reclaim</c>).
     /// </summary>
     public const string SettleOrReclaimGrantLuaScript = """
+        if redis.replicate_commands then redis.replicate_commands() end
         -- KEYS[1]: grantKey, KEYS[2]: activeZSet, KEYS[3]: workerGrantsSet
         -- Remaining KEYS: policy keys belonging to this grant
         -- ARGV[1]: grantId, ARGV[2]: mode ('return' | 'sweep' | 'reclaim'),
@@ -236,7 +474,7 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         -- ARGV[4]: expectedWorkerId,
         -- ARGV[5]: unusedReturnedCount ('return'),
         -- ARGV[6]: expectedWorkerInc ('return')
-        local gData = redis.call('HMGET', KEYS[1], 'worker_id', 'worker_inc', 'granted', 'settled', 'state', 'completed_settled', 'unused_settled')
+        local gData = redis.call('HMGET', KEYS[1], 'worker_id', 'worker_inc', 'granted', 'settled', 'state', 'completed_settled', 'unused_settled', 'expires_ms')
         if not gData[1] then return 0 end
         local gWorker = gData[1]
         local gInc = tonumber(gData[2]) or 0
@@ -245,6 +483,7 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         local state = tonumber(gData[5]) or 0
         local prevCompleted = tonumber(gData[6]) or 0
         local prevUnused = tonumber(gData[7]) or 0
+        local expiresMs = tonumber(gData[8]) or 0
         local remaining = math.max(0, granted - settled)
         local mode = ARGV[2]
 
@@ -297,6 +536,9 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
             return apply
         elseif mode == 'sweep' then
             if state ~= 0 then return 0 end
+            local t = redis.call('TIME')
+            local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+            if expiresMs > nowMs then return 0 end
             if remaining > 0 then
                 for i = 4, #KEYS do
                     local act = tonumber(redis.call('HGET', KEYS[i], 'active')) or 0
@@ -351,14 +593,61 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
     {
         ct.ThrowIfCancellationRequested();
         IDatabase db = _mux.GetDatabase();
-        bool existed = await db.KeyExistsAsync(sentinelKey).ConfigureAwait(false);
-        if (!existed)
-        {
-            await db.StringSetAsync(sentinelKey, utcNow.ToUnixTimeMilliseconds().ToString()).ConfigureAwait(false);
-            return false;
-        }
+        string proposedNonce = Guid.NewGuid().ToString("N");
+        bool setNew = await db.StringSetAsync(sentinelKey, proposedNonce, when: When.NotExists).ConfigureAwait(false);
+        return !setNew;
+    }
 
-        return true;
+    /// <inheritdoc />
+    public async ValueTask<(bool Healthy, string ClusterBootNonce, DateTimeOffset? FreezeUntilUtc)> EnsureBootNonceAndCheckRestartAsync(
+        string domainTag,
+        string sentinelKey,
+        string freezeUntilKey,
+        string? expectedBootNonce,
+        TimeSpan conservativeFreezeDuration,
+        bool isInitializing,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        RedisClusterHashSlotValidator.EnsureSingleHashSlot([sentinelKey, freezeUntilKey]);
+
+        long freezeMs = Math.Min(MaxLuaSafeInteger, Math.Max(0L, (long)Math.Ceiling(conservativeFreezeDuration.TotalMilliseconds)));
+        string proposed = Guid.NewGuid().ToString("N");
+
+        IDatabase db = _mux.GetDatabase();
+        RedisResult raw = await db.ScriptEvaluateAsync(
+            EnsureBootNonceLuaScript,
+            [(RedisKey)sentinelKey, (RedisKey)freezeUntilKey],
+            [proposed, expectedBootNonce ?? string.Empty, freezeMs, isInitializing ? 1 : 0]).ConfigureAwait(false);
+
+        RedisResult[] arr = (RedisResult[])raw!;
+        bool healthy = (int)arr[0] == 1;
+        string clusterNonce = (string)arr[1]!;
+        long freezeUntilMs = (long)arr[2];
+        long redisNowMs = (long)arr[3];
+
+        DateTimeOffset? freezeUntilUtc = freezeUntilMs > redisNowMs
+            ? utcNow + TimeSpan.FromMilliseconds(freezeUntilMs - redisNowMs)
+            : null;
+        return (healthy, clusterNonce, freezeUntilUtc);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask SetRecoveryFreezeAsync(
+        string domainTag,
+        string freezeUntilKey,
+        TimeSpan duration,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        long freezeMs = Math.Min(MaxLuaSafeInteger, Math.Max(0L, (long)Math.Ceiling(duration.TotalMilliseconds)));
+        IDatabase db = _mux.GetDatabase();
+        await db.ScriptEvaluateAsync(
+            SetRecoveryFreezeLuaScript,
+            [(RedisKey)freezeUntilKey],
+            [freezeMs]).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -369,39 +658,39 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        ValidateLuaSafeInteger(policy.Revision.Value, nameof(policy.Revision));
+        ValidateLuaSafeInteger(policy.MaxConcurrency, nameof(policy.MaxConcurrency));
+        if (policy.MaxBufferedBytes.HasValue)
+        {
+            ValidateLuaSafeInteger(policy.MaxBufferedBytes.Value, nameof(policy.MaxBufferedBytes));
+        }
+
         IDatabase db = _mux.GetDatabase();
         string pKey = $"{{{domainTag}}}:policy:{(int)policy.Scope.Kind}:{policy.Scope.ScopeId}";
         string rKey = $"{{{domainTag}}}:rate:{(int)policy.Scope.Kind}:{policy.Scope.ScopeId}";
+        string idxKey = $"{{{domainTag}}}:policy_index";
+        RedisClusterHashSlotValidator.EnsureSingleHashSlot([pKey, rKey, idxKey]);
 
-        RedisValue[] existing = await db.HashGetAsync(pKey, ["rev", "active", "frozen"]).ConfigureAwait(false);
-        long active = existing[1].HasValue ? (long)existing[1] : 0;
-        long frozen = existing[2].HasValue ? (long)existing[2] : 0;
-        long occupied = active + frozen;
+        double maxRps = policy.MaxRequestsPerSecond.HasValue && policy.MaxRequestsPerSecond.Value > 0
+            ? policy.MaxRequestsPerSecond.Value
+            : 0d;
+        long maxBytes = policy.MaxBufferedBytes ?? -1L;
 
-        PolicyEnforcementState effectiveState = occupied > policy.MaxConcurrency
-            ? PolicyEnforcementState.Draining
-            : (policy.State == PolicyEnforcementState.Draining ? PolicyEnforcementState.Satisfied : policy.State);
-
-        await db.HashSetAsync(pKey,
-        [
-            new HashEntry("rev", policy.Revision.Value),
-            new HashEntry("max_conc", policy.MaxConcurrency),
-            new HashEntry("max_rps", policy.MaxRequestsPerSecond.HasValue ? policy.MaxRequestsPerSecond.Value : 0d),
-            new HashEntry("max_bytes", policy.MaxBufferedBytes.HasValue ? policy.MaxBufferedBytes.Value : -1L),
-            new HashEntry("state", (int)effectiveState),
-        ]).ConfigureAwait(false);
-        await db.SetAddAsync($"{{{domainTag}}}:policy_index", $"{(int)policy.Scope.Kind}:{policy.Scope.ScopeId}").ConfigureAwait(false);
-
-        if (policy.MaxRequestsPerSecond.HasValue)
-        {
-            double rps = policy.MaxRequestsPerSecond.Value;
-            await db.HashSetAsync(rKey,
+        RedisResult raw = await db.ScriptEvaluateAsync(
+            UpsertPolicyLuaScript,
+            [(RedisKey)pKey, (RedisKey)rKey, (RedisKey)idxKey],
             [
-                new HashEntry("cap", rps),
-                new HashEntry("refill", rps),
-                new HashEntry("last_ms", utcNow.ToUnixTimeMilliseconds()),
+                policy.Revision.Value,
+                policy.MaxConcurrency,
+                maxRps,
+                maxBytes,
+                (int)policy.State,
+                $"{(int)policy.Scope.Kind}:{policy.Scope.ScopeId}",
             ]).ConfigureAwait(false);
-        }
+
+        RedisResult[] arr = (RedisResult[])raw!;
+        long occupied = (long)arr[0];
+        PolicyEnforcementState effectiveState = (PolicyEnforcementState)(int)arr[1];
 
         ResourceQuotaPolicy effectivePolicy = new(
             policy.Scope,
@@ -413,8 +702,8 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
 
         return new ResourcePolicySnapshot(
             effectivePolicy,
-            (int)occupied,
-            Math.Max(0, policy.MaxConcurrency - (int)occupied),
+            checked((int)occupied),
+            Math.Max(0, policy.MaxConcurrency - checked((int)occupied)),
             0,
             ResourceWaitReason.None);
     }
@@ -467,32 +756,41 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         DateTimeOffset utcNow,
         CancellationToken ct = default)
     {
-        ResourcePolicySnapshot? snap = await GetPolicySnapshotAsync(domainTag, scope, ct).ConfigureAwait(false);
-        if (snap is null)
+        ct.ThrowIfCancellationRequested();
+        IDatabase db = _mux.GetDatabase();
+        string pKey = $"{{{domainTag}}}:policy:{(int)scope.Kind}:{scope.ScopeId}";
+        string rKey = $"{{{domainTag}}}:rate:{(int)scope.Kind}:{scope.ScopeId}";
+        RedisClusterHashSlotValidator.EnsureSingleHashSlot([pKey, rKey]);
+
+        RedisResult raw = await db.ScriptEvaluateAsync(
+            ReadScopeOccupancyLuaScript,
+            [(RedisKey)pKey, (RedisKey)rKey]).ConfigureAwait(false);
+        if (raw.IsNull)
         {
             return null;
         }
 
-        IDatabase db = _mux.GetDatabase();
-        string pKey = $"{{{domainTag}}}:policy:{(int)scope.Kind}:{scope.ScopeId}";
-        string rKey = $"{{{domainTag}}}:rate:{(int)scope.Kind}:{scope.ScopeId}";
-        RedisValue[] counts = await db.HashGetAsync(pKey, ["active", "frozen"]).ConfigureAwait(false);
-        int active = counts[0].HasValue ? (int)counts[0] : 0;
-        int frozen = counts[1].HasValue ? (int)counts[1] : 0;
-        RedisValue tok = await db.HashGetAsync(rKey, "tokens").ConfigureAwait(false);
-        double? tokens = tok.HasValue ? (double)tok : snap.Policy.MaxRequestsPerSecond;
+        RedisResult[] arr = (RedisResult[])raw!;
+        long rev = long.Parse((string)arr[0]!, CultureInfo.InvariantCulture);
+        int maxConc = int.Parse((string)arr[1]!, CultureInfo.InvariantCulture);
+        int active = int.Parse((string)arr[2]!, CultureInfo.InvariantCulture);
+        int frozen = int.Parse((string)arr[3]!, CultureInfo.InvariantCulture);
+        double maxRpsRaw = double.Parse((string)arr[4]!, CultureInfo.InvariantCulture);
+        long maxBytesRaw = long.Parse((string)arr[5]!, CultureInfo.InvariantCulture);
+        PolicyEnforcementState state = (PolicyEnforcementState)int.Parse((string)arr[6]!, CultureInfo.InvariantCulture);
+        double availTokensRaw = double.Parse((string)arr[7]!, CultureInfo.InvariantCulture);
 
         return new QuotaScopeOccupancy(
             scope,
-            snap.Policy.Revision,
-            snap.Policy.MaxConcurrency,
-            snap.Policy.MaxRequestsPerSecond,
-            snap.Policy.MaxBufferedBytes,
-            snap.Policy.State,
+            new PolicyRevision(rev),
+            maxConc,
+            maxRpsRaw > 0 ? maxRpsRaw : null,
+            maxBytesRaw >= 0 ? maxBytesRaw : null,
+            state,
             active,
             frozen,
-            Math.Max(0, snap.Policy.MaxConcurrency - active - frozen),
-            tokens);
+            Math.Max(0, maxConc - active - frozen),
+            availTokensRaw >= 0 ? availTokensRaw : null);
     }
 
     /// <inheritdoc />
@@ -553,7 +851,35 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        ValidateLuaSafeInteger(request.Worker.Incarnation, nameof(request.Worker));
+        ValidateLuaSafeInteger(request.RequestedCount, nameof(request.RequestedCount));
         RedisClusterHashSlotValidator.EnsureSingleHashSlot(singleSlotKeys);
+
+        if (singleSlotKeys.Count != 6 + (request.Scopes.Count * 2))
+        {
+            throw new ArgumentException(
+                $"Expected {6 + (request.Scopes.Count * 2)} single-slot keys for {request.Scopes.Count} scope(s), got {singleSlotKeys.Count}.",
+                nameof(singleSlotKeys));
+        }
+
+        HashSet<ResourceScopeKey> uniqueScopes = new(request.Scopes.Count);
+        for (int i = 0; i < request.Scopes.Count; i++)
+        {
+            ResourceScopeKey s = request.Scopes[i];
+            if (s.ScopeId.Contains('\u001F') || s.ScopeId.Contains('\0'))
+            {
+                throw new ArgumentException($"ScopeId '{s.ScopeId}' contains forbidden control delimiter characters.", nameof(request));
+            }
+
+            if (!uniqueScopes.Add(s))
+            {
+                throw new ArgumentException($"Duplicate ResourceScopeKey '{s.Kind}:{s.ScopeId}' in QuotaGrantRequest.", nameof(request));
+            }
+        }
+
+        long ttlMs = Math.Min(
+            MaxLuaSafeInteger,
+            Math.Max(1L, (long)Math.Ceiling((expiresAtUtc - utcNow).TotalMilliseconds)));
 
         IDatabase db = _mux.GetDatabase();
         RedisKey[] redisKeys = singleSlotKeys.Select(static k => (RedisKey)k).ToArray();
@@ -567,6 +893,7 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
             request.ConsumeRateTokens ? 1 : 0,
             grantId,
             request.Scopes.Count,
+            ttlMs,
         ];
 
         RedisResult raw = await db.ScriptEvaluateAsync(AcquireLuaScript, redisKeys, args).ConfigureAwait(false);
@@ -585,6 +912,16 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         QuotaGrantState state = (QuotaGrantState)(int)arr[4];
         string? diagCode = arr.Length > 5 ? (string?)arr[5] : null;
 
+        Dictionary<ResourceScopeKey, PolicyRevision>? scopeRevisions = null;
+        if (acquired && arr.Length >= 6 + request.Scopes.Count)
+        {
+            scopeRevisions = new Dictionary<ResourceScopeKey, PolicyRevision>(request.Scopes.Count);
+            for (int i = 0; i < request.Scopes.Count; i++)
+            {
+                scopeRevisions[request.Scopes[i]] = new PolicyRevision((long)arr[6 + i]);
+            }
+        }
+
         return new RedisLuaAcquireResult(
             acquired,
             granted,
@@ -592,7 +929,7 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
             reason,
             state,
             reason == ResourceWaitReason.RateLimit ? TimeSpan.FromMilliseconds(50) : null,
-            null,
+            scopeRevisions,
             diagCode);
     }
 
@@ -634,19 +971,38 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
     }
 
     /// <inheritdoc />
+    public ValueTask<int> SweepExpiredToFrozenAsync(
+        string domainTag,
+        DateTimeOffset utcNow,
+        CancellationToken ct = default) =>
+        SweepExpiredToFrozenAsync(domainTag, utcNow, DefaultSweepBatchLimit, ct);
+
+    /// <inheritdoc />
     public async ValueTask<int> SweepExpiredToFrozenAsync(
         string domainTag,
         DateTimeOffset utcNow,
+        int maxBatch,
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatch);
+
         IDatabase db = _mux.GetDatabase();
         string zKey = $"{{{domainTag}}}:grants_active";
-        RedisValue[] expired = await db.SortedSetRangeByScoreAsync(zKey, double.NegativeInfinity, utcNow.ToUnixTimeMilliseconds()).ConfigureAwait(false);
+        RedisResult rawExpired = await db.ScriptEvaluateAsync(
+            ListExpiredGrantIdsLuaScript,
+            [(RedisKey)zKey],
+            [maxBatch]).ConfigureAwait(false);
+        RedisResult[] expired = rawExpired.IsNull ? [] : (RedisResult[])rawExpired!;
         int count = 0;
-        foreach (RedisValue val in expired)
+        foreach (RedisResult val in expired)
         {
-            string grantId = val.ToString();
+            string? grantId = (string?)val;
+            if (string.IsNullOrEmpty(grantId))
+            {
+                continue;
+            }
+
             IReadOnlyList<string>? grantKeys = await BuildGrantLifecycleKeysAsync(db, domainTag, grantId, fallbackWorkerId: null).ConfigureAwait(false);
             if (grantKeys is null)
             {
@@ -674,11 +1030,14 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        ValidateLuaSafeInteger(stoppedWorker.Incarnation, nameof(stoppedWorker));
+
         IDatabase db = _mux.GetDatabase();
         string fKey = $"{{{domainTag}}}:fenced:{stoppedWorker.WorkerId.Value}";
-        RedisValue prevFence = await db.StringGetAsync(fKey).ConfigureAwait(false);
-        long nextFence = prevFence.HasValue ? Math.Max((long)prevFence, stoppedWorker.Incarnation) : stoppedWorker.Incarnation;
-        await db.StringSetAsync(fKey, nextFence).ConfigureAwait(false);
+        await db.ScriptEvaluateAsync(
+            FenceWorkerLuaScript,
+            [(RedisKey)fKey],
+            [stoppedWorker.Incarnation]).ConfigureAwait(false);
 
         string wSetKey = $"{{{domainTag}}}:worker_grants:{stoppedWorker.WorkerId.Value}";
         RedisValue[] grantIds = await db.SetMembersAsync(wSetKey).ConfigureAwait(false);
@@ -701,6 +1060,17 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
         }
 
         return reclaimedTotal;
+    }
+
+    private static void ValidateLuaSafeInteger(long value, string paramName)
+    {
+        if (value > MaxLuaSafeInteger || value < -MaxLuaSafeInteger)
+        {
+            throw new ArgumentOutOfRangeException(
+                paramName,
+                value,
+                $"Value exceeds Lua 5.1 exact IEEE-754 integer bound ({MaxLuaSafeInteger}).");
+        }
     }
 
     private static async ValueTask<IReadOnlyList<string>?> BuildGrantLifecycleKeysAsync(
@@ -731,10 +1101,10 @@ public sealed class StackExchangeRedisQuotaDatabase : IRedisQuotaDatabase
 
         if (meta[1].HasValue)
         {
-            string scopesCsv = meta[1].ToString();
-            if (!string.IsNullOrWhiteSpace(scopesCsv))
+            string scopesEncoded = meta[1].ToString();
+            if (!string.IsNullOrEmpty(scopesEncoded))
             {
-                foreach (string scopeKey in scopesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                foreach (string scopeKey in scopesEncoded.Split('\u001F', StringSplitOptions.RemoveEmptyEntries))
                 {
                     keys.Add(scopeKey);
                 }

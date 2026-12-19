@@ -1,22 +1,23 @@
-using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Ports;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
 
 namespace Maguire.Messaging.RabbitMq;
 
 /// <summary>
-/// Envelope received by <see cref="RabbitMqInboxConsumer"/> carrying delivery tag and outbox metadata.
+/// Envelope received by <see cref="RabbitMqInboxConsumer"/> carrying delivery tag, channel generation fence, and outbox metadata.
 /// </summary>
 public sealed record RabbitMqReceivedMessage(
     ulong DeliveryTag,
     EventId EventId,
     string EventType,
     ReadOnlyMemory<byte> PayloadUtf8Json,
-    bool HasValidEventId = true);
+    bool HasValidEventId = true,
+    long ChannelGeneration = 0);
 
 /// <summary>
 /// Result returned by <see cref="IRabbitMqChannelSession.PublishMandatoryAsync"/>.
@@ -28,10 +29,15 @@ public readonly record struct RabbitMqPublishResult(
 
 /// <summary>
 /// Clean session abstraction wrapping <see cref="IChannel"/> (<c>RabbitMQ.Client</c> v7)
-/// for mandatory routing, publisher confirms, bounded prefetch, and manual ack/nack (<c>R08</c>).
+/// for mandatory routing, publisher confirms, bounded prefetch, generation-fenced manual ack/nack, and reconnect (<c>R08</c>).
 /// </summary>
 public interface IRabbitMqChannelSession : IAsyncDisposable
 {
+    /// <summary>
+    /// Gets the current active consumer channel generation used to fence delivery-tag acknowledgements.
+    /// </summary>
+    long CurrentChannelGeneration => 0;
+
     /// <summary>
     /// Publishes a persistent message with <c>mandatory = true</c> and awaits explicit publisher confirm
     /// while detecting <c>BasicReturn</c> unroutable rejections.
@@ -61,48 +67,226 @@ public interface IRabbitMqChannelSession : IAsyncDisposable
     ValueTask AckAsync(ulong deliveryTag, CancellationToken ct = default);
 
     /// <summary>
+    /// Explicitly acknowledges a consumed message fenced by <paramref name="channelGeneration"/>.
+    /// </summary>
+    ValueTask AckAsync(ulong deliveryTag, long channelGeneration, CancellationToken ct = default) =>
+        AckAsync(deliveryTag, ct);
+
+    /// <summary>
     /// Explicitly negatively acknowledges a consumed message (<c>requeue = false</c> routes to DLQ).
     /// </summary>
     ValueTask NackAsync(ulong deliveryTag, bool requeue, CancellationToken ct = default);
+
+    /// <summary>
+    /// Explicitly negatively acknowledges a consumed message fenced by <paramref name="channelGeneration"/>.
+    /// </summary>
+    ValueTask NackAsync(ulong deliveryTag, long channelGeneration, bool requeue, CancellationToken ct = default) =>
+        NackAsync(deliveryTag, requeue, ct);
+
+    /// <summary>
+    /// Re-establishes RabbitMQ connections/channels cleanly and advances <see cref="CurrentChannelGeneration"/>.
+    /// </summary>
+    ValueTask ReconnectAsync(CancellationToken ct = default) => ValueTask.CompletedTask;
 }
 
 /// <summary>
-/// Production <see cref="IRabbitMqChannelSession"/> backed by <c>RabbitMQ.Client 7.x</c>
-/// <see cref="IConnection"/> and <see cref="IChannel"/> with publisher confirmation tracking enabled.
+/// Production <see cref="IRabbitMqChannelSession"/> backed by <c>RabbitMQ.Client 7.x</c> with strictly separate
+/// publisher and consumer connections/channels (zero single-channel contention/deadlock), an O(1) active-publish
+/// return latch, durable exchange/queue/DLX/DLQ topology declaration, monotonic channel-generation fencing,
+/// body frame copying, and clean automatic reconnection.
 /// </summary>
 public sealed class RabbitMqChannelSession : IRabbitMqChannelSession
 {
-    private readonly IConnection _connection;
-    private readonly IChannel _channel;
-    private readonly bool _ownsConnection;
-    private readonly SemaphoreSlim _channelGate = new(1, 1);
-    private readonly Lock _returnGate = new();
-    private readonly Dictionary<string, string> _returnedByCorrelationId = new(StringComparer.Ordinal);
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private static readonly TimeSpan DefaultPublishTimeout = TimeSpan.FromSeconds(10);
+
+    private readonly IConnectionFactory _factory;
+    private readonly TimeSpan _publishTimeout;
+    private readonly SemaphoreSlim _pubGate = new(1, 1);
+    private readonly SemaphoreSlim _subGate = new(1, 1);
+    private readonly Lock _returnLatchGate = new();
+
+    private IConnection? _pubConnection;
+    private IChannel? _pubChannel;
+    private string? _activePublishNonce;
+    private string? _activeReturnReason;
+
+    private IConnection? _subConnection;
+    private IChannel? _subChannel;
+    private string? _consumerTag;
+    private ushort _prefetchCount;
+    private string? _activeQueueName;
+    private Func<RabbitMqReceivedMessage, CancellationToken, ValueTask>? _activeHandler;
+    private long _channelGeneration;
     private int _disposed;
 
-    private RabbitMqChannelSession(IConnection connection, IChannel channel, bool ownsConnection)
+    private RabbitMqChannelSession(
+        IConnectionFactory factory,
+        IConnection pubConnection,
+        IChannel pubChannel,
+        TimeSpan publishTimeout)
     {
-        _connection = connection;
-        _channel = channel;
-        _ownsConnection = ownsConnection;
-        _channel.BasicReturnAsync += OnBasicReturnAsync;
+        _factory = factory;
+        _pubConnection = pubConnection;
+        _pubChannel = pubChannel;
+        _publishTimeout = publishTimeout;
+        _pubChannel.BasicReturnAsync += OnBasicReturnAsync;
     }
 
     /// <summary>
-    /// Connects to RabbitMQ using <paramref name="factory"/> and opens a publisher-confirm-tracked channel.
+    /// Gets the current active consumer channel generation used to fence delivery-tag acknowledgements.
+    /// </summary>
+    public long CurrentChannelGeneration => Volatile.Read(ref _channelGeneration);
+
+    /// <summary>
+    /// Gets whether the dedicated publisher connection and channel are currently open and healthy.
+    /// </summary>
+    public bool IsPublisherHealthy =>
+        Volatile.Read(ref _disposed) == 0 &&
+        _pubConnection is { IsOpen: true } &&
+        _pubChannel is { IsOpen: true };
+
+    /// <summary>
+    /// Gets whether the dedicated consumer connection and channel are open (or not yet started).
+    /// </summary>
+    public bool IsConsumerHealthy =>
+        Volatile.Read(ref _disposed) == 0 &&
+        (_subConnection is null || _subConnection.IsOpen) &&
+        (_subChannel is null || _subChannel.IsOpen);
+
+    /// <summary>
+    /// Gets whether this session has not been disposed and its active publisher/consumer connections are healthy.
+    /// </summary>
+    public bool IsHealthy => IsPublisherHealthy && IsConsumerHealthy;
+
+    /// <summary>
+    /// Connects to RabbitMQ using <paramref name="factory"/> and opens a dedicated publisher-confirm-tracked connection/channel.
+    /// A separate dedicated consumer connection/channel is opened lazily when consuming starts.
     /// </summary>
     public static async ValueTask<RabbitMqChannelSession> ConnectAsync(
         IConnectionFactory factory,
+        CancellationToken ct = default) =>
+        await ConnectAsync(factory, DefaultPublishTimeout, ct).ConfigureAwait(false);
+
+    /// <summary>
+    /// Connects to RabbitMQ using <paramref name="factory"/> with an explicit publisher confirmation timeout.
+    /// </summary>
+    public static async ValueTask<RabbitMqChannelSession> ConnectAsync(
+        IConnectionFactory factory,
+        TimeSpan publishTimeout,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(factory);
-        IConnection connection = await factory.CreateConnectionAsync(ct).ConfigureAwait(false);
-        IChannel channel = await connection.CreateChannelAsync(
-            new CreateChannelOptions(
-                publisherConfirmationsEnabled: true,
-                publisherConfirmationTrackingEnabled: true),
-            ct).ConfigureAwait(false);
-        return new RabbitMqChannelSession(connection, channel, ownsConnection: true);
+        if (publishTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(publishTimeout), "PublishTimeout must be positive.");
+        }
+
+        IConnection pubConnection = await factory.CreateConnectionAsync(ct).ConfigureAwait(false);
+        try
+        {
+            IChannel pubChannel = await pubConnection.CreateChannelAsync(
+                new CreateChannelOptions(
+                    publisherConfirmationsEnabled: true,
+                    publisherConfirmationTrackingEnabled: true),
+                ct).ConfigureAwait(false);
+            return new RabbitMqChannelSession(factory, pubConnection, pubChannel, publishTimeout);
+        }
+        catch
+        {
+            await pubConnection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Declares a durable RabbitMQ exchange, Dead Letter Exchange (DLX), Dead Letter Queue (DLQ),
+    /// and main durable queue bound with <c>x-dead-letter-exchange</c> and <c>x-dead-letter-routing-key</c>.
+    /// </summary>
+    public async ValueTask DeclareDurableTopologyAsync(
+        string exchange,
+        string queueName,
+        string routingKey,
+        string? deadLetterExchange = null,
+        string? deadLetterQueue = null,
+        string deadLetterRoutingKey = "dead-letter",
+        string exchangeType = ExchangeType.Topic,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(exchange);
+        ArgumentException.ThrowIfNullOrWhiteSpace(queueName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(routingKey);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        string exName = exchange.Trim();
+        string qName = queueName.Trim();
+        string rKey = routingKey.Trim();
+        string dlx = string.IsNullOrWhiteSpace(deadLetterExchange) ? $"{exName}.dlx" : deadLetterExchange.Trim();
+        string dlq = string.IsNullOrWhiteSpace(deadLetterQueue) ? $"{qName}.dlq" : deadLetterQueue.Trim();
+        string dlk = string.IsNullOrWhiteSpace(deadLetterRoutingKey) ? "dead-letter" : deadLetterRoutingKey.Trim();
+
+        await _pubGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            IChannel channel = await EnsurePublisherChannelLockedAsync(ct).ConfigureAwait(false);
+
+            await channel.ExchangeDeclareAsync(
+                exchange: exName,
+                type: string.IsNullOrWhiteSpace(exchangeType) ? ExchangeType.Topic : exchangeType.Trim(),
+                durable: true,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: ct).ConfigureAwait(false);
+
+            await channel.ExchangeDeclareAsync(
+                exchange: dlx,
+                type: ExchangeType.Direct,
+                durable: true,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: ct).ConfigureAwait(false);
+
+            await channel.QueueDeclareAsync(
+                queue: dlq,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: ct).ConfigureAwait(false);
+
+            await channel.QueueBindAsync(
+                queue: dlq,
+                exchange: dlx,
+                routingKey: dlk,
+                arguments: null,
+                cancellationToken: ct).ConfigureAwait(false);
+
+            Dictionary<string, object?> queueArgs = new(StringComparer.Ordinal)
+            {
+                ["x-dead-letter-exchange"] = dlx,
+                ["x-dead-letter-routing-key"] = dlk,
+            };
+
+            await channel.QueueDeclareAsync(
+                queue: qName,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: queueArgs,
+                cancellationToken: ct).ConfigureAwait(false);
+
+            await channel.QueueBindAsync(
+                queue: qName,
+                exchange: exName,
+                routingKey: rKey,
+                arguments: null,
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _pubGate.Release();
+        }
     }
 
     /// <inheritdoc />
@@ -117,41 +301,82 @@ public sealed class RabbitMqChannelSession : IRabbitMqChannelSession
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         string messageId = message.EventId.Value.ToString(CultureInfo.InvariantCulture);
-        string correlationId = Guid.NewGuid().ToString("N");
+        string publishNonce = Guid.NewGuid().ToString("N");
         BasicProperties props = new()
         {
             Persistent = true,
             DeliveryMode = DeliveryModes.Persistent,
             MessageId = messageId,
-            CorrelationId = correlationId,
+            CorrelationId = publishNonce,
             Type = message.EventType,
             ContentType = "application/json",
             Timestamp = new AmqpTimestamp(message.OccurredAtUtc.ToUnixTimeSeconds()),
+            Headers = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["x-maguire-event-id"] = messageId,
+            },
         };
 
-        await _channelGate.WaitAsync(ct).ConfigureAwait(false);
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(_publishTimeout);
+        CancellationToken effectiveCt = timeoutCts.Token;
+
+        await _pubGate.WaitAsync(effectiveCt).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            await _channel.BasicPublishAsync(
-                exchange: exchange ?? string.Empty,
-                routingKey: routingKey,
-                mandatory: true,
-                basicProperties: props,
-                body: message.PayloadUtf8Json,
-                cancellationToken: ct).ConfigureAwait(false);
+            IChannel channel = await EnsurePublisherChannelLockedAsync(effectiveCt).ConfigureAwait(false);
 
-            string? returnReason = null;
-            using (_returnGate.EnterScope())
+            using (_returnLatchGate.EnterScope())
             {
-                if (_returnedByCorrelationId.Remove(correlationId, out string? byCorr))
+                _activePublishNonce = publishNonce;
+                _activeReturnReason = null;
+            }
+
+            try
+            {
+                await channel.BasicPublishAsync(
+                    exchange: exchange ?? string.Empty,
+                    routingKey: routingKey,
+                    mandatory: true,
+                    basicProperties: props,
+                    body: message.PayloadUtf8Json,
+                    cancellationToken: effectiveCt).ConfigureAwait(false);
+            }
+            catch (PublishReturnException pex)
+            {
+                ClearReturnLatch();
+                return new RabbitMqPublishResult(
+                    Confirmed: false,
+                    WasReturnedUnroutable: true,
+                    FailureReason: $"BasicReturn ({pex.ReplyCode}): {pex.ReplyText} [exchange='{exchange}', routingKey='{routingKey}']");
+            }
+            catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                ClearReturnLatch();
+                await ResetPublisherLockedAsync().ConfigureAwait(false);
+                return new RabbitMqPublishResult(
+                    Confirmed: false,
+                    WasReturnedUnroutable: false,
+                    FailureReason: $"RabbitMQ publish confirmation timed out after {_publishTimeout}.");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                ClearReturnLatch();
+                if (!channel.IsOpen)
                 {
-                    returnReason = byCorr;
+                    await ResetPublisherLockedAsync().ConfigureAwait(false);
                 }
-                else if (_returnedByCorrelationId.Remove(messageId, out string? byMsg))
-                {
-                    returnReason = byMsg;
-                }
+
+                return new RabbitMqPublishResult(Confirmed: false, WasReturnedUnroutable: false, ex.Message);
+            }
+
+            string? returnReason;
+            using (_returnLatchGate.EnterScope())
+            {
+                returnReason = _activeReturnReason;
+                _activePublishNonce = null;
+                _activeReturnReason = null;
             }
 
             if (returnReason is not null)
@@ -161,13 +386,10 @@ public sealed class RabbitMqChannelSession : IRabbitMqChannelSession
 
             return new RabbitMqPublishResult(Confirmed: true, WasReturnedUnroutable: false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-        {
-            return new RabbitMqPublishResult(Confirmed: false, WasReturnedUnroutable: false, ex.Message);
-        }
         finally
         {
-            _channelGate.Release();
+            ClearReturnLatch();
+            _pubGate.Release();
         }
     }
 
@@ -176,15 +398,17 @@ public sealed class RabbitMqChannelSession : IRabbitMqChannelSession
     {
         ArgumentOutOfRangeException.ThrowIfZero(prefetchCount);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        await _channelGate.WaitAsync(ct).ConfigureAwait(false);
+        await _subGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            await _channel.BasicQosAsync(0, prefetchCount, global: false, cancellationToken: ct).ConfigureAwait(false);
+            _prefetchCount = prefetchCount;
+            IChannel channel = await EnsureConsumerChannelLockedAsync(ct).ConfigureAwait(false);
+            await channel.BasicQosAsync(0, prefetchCount, global: false, cancellationToken: ct).ConfigureAwait(false);
         }
         finally
         {
-            _channelGate.Release();
+            _subGate.Release();
         }
     }
 
@@ -198,26 +422,123 @@ public sealed class RabbitMqChannelSession : IRabbitMqChannelSession
         ArgumentNullException.ThrowIfNull(onMessage);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        await _channelGate.WaitAsync(ct).ConfigureAwait(false);
+        await _subGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            AsyncEventingBasicConsumer consumer = new(_channel);
-            consumer.ReceivedAsync += async (_, ea) =>
-            {
-                bool hasValidEventId = TryParseEventId(ea.BasicProperties, out EventId eventId);
-                string eventType = ea.BasicProperties?.Type ?? "unknown";
-                RabbitMqReceivedMessage msg = new(ea.DeliveryTag, eventId, eventType, ea.Body, hasValidEventId);
-                await onMessage(msg, ea.CancellationToken).ConfigureAwait(false);
-            };
-
-            await _channel.BasicConsumeAsync(queueName, autoAck: false, consumer: consumer, cancellationToken: ct)
-                .ConfigureAwait(false);
+            _activeQueueName = queueName.Trim();
+            _activeHandler = onMessage;
+            await StartConsumerOnChannelLockedAsync(_activeQueueName, onMessage, ct).ConfigureAwait(false);
         }
         finally
         {
-            _channelGate.Release();
+            _subGate.Release();
         }
+    }
+
+    /// <inheritdoc />
+    public ValueTask AckAsync(ulong deliveryTag, CancellationToken ct = default) =>
+        AckAsync(deliveryTag, channelGeneration: 0, ct);
+
+    /// <inheritdoc />
+    public async ValueTask AckAsync(ulong deliveryTag, long channelGeneration, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        await _subGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            ValidateConsumerChannelGenerationLocked(channelGeneration);
+            await _subChannel!.BasicAckAsync(deliveryTag, multiple: false, cancellationToken: ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _subGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask NackAsync(ulong deliveryTag, bool requeue, CancellationToken ct = default) =>
+        NackAsync(deliveryTag, channelGeneration: 0, requeue, ct);
+
+    /// <inheritdoc />
+    public async ValueTask NackAsync(ulong deliveryTag, long channelGeneration, bool requeue, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        await _subGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            ValidateConsumerChannelGenerationLocked(channelGeneration);
+            await _subChannel!.BasicNackAsync(deliveryTag, multiple: false, requeue: requeue, cancellationToken: ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _subGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Re-establishes ONLY the dedicated publisher connection/channel without disturbing active consumers or
+    /// bumping <see cref="CurrentChannelGeneration"/> (<c>U3-14</c>).
+    /// </summary>
+    public async ValueTask ReconnectPublisherOnlyAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        await _pubGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            await ResetPublisherLockedAsync().ConfigureAwait(false);
+            _ = await EnsurePublisherChannelLockedAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _pubGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Re-establishes ONLY the dedicated consumer connection/channel without disturbing the publisher connection (<c>U3-14</c>).
+    /// </summary>
+    public async ValueTask ReconnectConsumerOnlyAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        await _subGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            bool hadConsumer = _subChannel is not null || !string.IsNullOrEmpty(_activeQueueName);
+            await ResetConsumerLockedAsync().ConfigureAwait(false);
+            if (hadConsumer)
+            {
+                _ = await EnsureConsumerChannelLockedAsync(ct).ConfigureAwait(false);
+                if (_prefetchCount > 0)
+                {
+                    await _subChannel!.BasicQosAsync(0, _prefetchCount, global: false, cancellationToken: ct).ConfigureAwait(false);
+                }
+
+                if (!string.IsNullOrEmpty(_activeQueueName) && _activeHandler is not null)
+                {
+                    await StartConsumerOnChannelLockedAsync(_activeQueueName, _activeHandler, ct).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                Interlocked.Increment(ref _channelGeneration);
+            }
+        }
+        finally
+        {
+            _subGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask ReconnectAsync(CancellationToken ct = default)
+    {
+        await ReconnectPublisherOnlyAsync(ct).ConfigureAwait(false);
+        await ReconnectConsumerOnlyAsync(ct).ConfigureAwait(false);
     }
 
     internal static bool TryParseEventId(IReadOnlyBasicProperties? props, out EventId eventId)
@@ -253,16 +574,16 @@ public sealed class RabbitMqChannelSession : IRabbitMqChannelSession
                     eventId = new EventId(sVal);
                     return true;
                 case byte[] bytes:
-                    return TryParseEventIdBytes(bytes, out eventId);
+                    return TryParseEventIdUtf8Decimal(bytes, out eventId);
                 case ReadOnlyMemory<byte> mem:
-                    return TryParseEventIdBytes(mem.Span, out eventId);
+                    return TryParseEventIdUtf8Decimal(mem.Span, out eventId);
             }
         }
 
         return false;
     }
 
-    private static bool TryParseEventIdBytes(ReadOnlySpan<byte> bytes, out EventId eventId)
+    private static bool TryParseEventIdUtf8Decimal(ReadOnlySpan<byte> bytes, out EventId eventId)
     {
         eventId = default;
         if (bytes.IsEmpty)
@@ -270,87 +591,231 @@ public sealed class RabbitMqChannelSession : IRabbitMqChannelSession
             return false;
         }
 
-        bool isAsciiPrintable = true;
-        foreach (byte b in bytes)
+        try
         {
-            if (b is not ((>= 0x20 and <= 0x7E) or 0x09 or 0x0A or 0x0D))
+            string text = StrictUtf8.GetString(bytes).Trim();
+            if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long val) && val > 0)
             {
-                isAsciiPrintable = false;
-                break;
-            }
-        }
-
-        if (isAsciiPrintable)
-        {
-            string text = Encoding.UTF8.GetString(bytes).Trim();
-            if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long textVal) && textVal > 0)
-            {
-                eventId = new EventId(textVal);
+                eventId = new EventId(val);
                 return true;
             }
-
-            return false;
         }
-
-        if (bytes.Length == 8)
+        catch (DecoderFallbackException)
         {
-            long binVal = BinaryPrimitives.ReadInt64LittleEndian(bytes);
-            if (binVal > 0)
-            {
-                eventId = new EventId(binVal);
-                return true;
-            }
+            // Non-UTF-8 bytes fail closed.
         }
 
         return false;
     }
 
-    /// <inheritdoc />
-    public async ValueTask AckAsync(ulong deliveryTag, CancellationToken ct = default)
+    private async ValueTask<IChannel> EnsurePublisherChannelLockedAsync(CancellationToken ct)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        await _channelGate.WaitAsync(ct).ConfigureAwait(false);
+        if (_pubConnection is { IsOpen: true } && _pubChannel is { IsOpen: true })
+        {
+            return _pubChannel;
+        }
+
+        await ResetPublisherLockedAsync().ConfigureAwait(false);
         try
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            await _channel.BasicAckAsync(deliveryTag, multiple: false, cancellationToken: ct).ConfigureAwait(false);
+            _pubConnection = await _factory.CreateConnectionAsync(ct).ConfigureAwait(false);
+            _pubChannel = await _pubConnection.CreateChannelAsync(
+                new CreateChannelOptions(
+                    publisherConfirmationsEnabled: true,
+                    publisherConfirmationTrackingEnabled: true),
+                ct).ConfigureAwait(false);
+            _pubChannel.BasicReturnAsync += OnBasicReturnAsync;
+            return _pubChannel;
         }
-        finally
+        catch
         {
-            _channelGate.Release();
+            await ResetPublisherLockedAsync().ConfigureAwait(false);
+            throw;
         }
     }
 
-    /// <inheritdoc />
-    public async ValueTask NackAsync(ulong deliveryTag, bool requeue, CancellationToken ct = default)
+    private async ValueTask<IChannel> EnsureConsumerChannelLockedAsync(CancellationToken ct)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        await _channelGate.WaitAsync(ct).ConfigureAwait(false);
+        if (_subConnection is { IsOpen: true } && _subChannel is { IsOpen: true })
+        {
+            return _subChannel;
+        }
+
+        await ResetConsumerLockedAsync().ConfigureAwait(false);
+        Interlocked.Increment(ref _channelGeneration);
         try
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            await _channel.BasicNackAsync(deliveryTag, multiple: false, requeue: requeue, cancellationToken: ct).ConfigureAwait(false);
+            _subConnection = await _factory.CreateConnectionAsync(ct).ConfigureAwait(false);
+            _subChannel = await _subConnection.CreateChannelAsync(cancellationToken: ct).ConfigureAwait(false);
+            return _subChannel;
         }
-        finally
+        catch
         {
-            _channelGate.Release();
+            await ResetConsumerLockedAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async ValueTask StartConsumerOnChannelLockedAsync(
+        string queueName,
+        Func<RabbitMqReceivedMessage, CancellationToken, ValueTask> onMessage,
+        CancellationToken ct)
+    {
+        IChannel channel = await EnsureConsumerChannelLockedAsync(ct).ConfigureAwait(false);
+        if (_prefetchCount > 0)
+        {
+            await channel.BasicQosAsync(0, _prefetchCount, global: false, cancellationToken: ct).ConfigureAwait(false);
+        }
+
+        long generation = Volatile.Read(ref _channelGeneration);
+        AsyncEventingBasicConsumer consumer = new(channel);
+        consumer.ReceivedAsync += async (_, ea) =>
+        {
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _channelGeneration) != generation)
+            {
+                return;
+            }
+
+            // Copy frame body bytes immediately because RabbitMQ.Client reuses its frame buffer after callback returns.
+            byte[] payloadCopy = ea.Body.ToArray();
+            bool hasValidEventId = TryParseEventId(ea.BasicProperties, out EventId eventId);
+            string eventType = ea.BasicProperties?.Type ?? "unknown";
+            RabbitMqReceivedMessage msg = new(
+                ea.DeliveryTag,
+                eventId,
+                eventType,
+                payloadCopy,
+                hasValidEventId,
+                ChannelGeneration: generation);
+            await onMessage(msg, ea.CancellationToken).ConfigureAwait(false);
+        };
+
+        _consumerTag = await channel
+            .BasicConsumeAsync(queueName, autoAck: false, consumer: consumer, cancellationToken: ct)
+            .ConfigureAwait(false);
+    }
+
+    private void ValidateConsumerChannelGenerationLocked(long channelGeneration)
+    {
+        long activeGen = Volatile.Read(ref _channelGeneration);
+        if (channelGeneration > 0 && channelGeneration != activeGen)
+        {
+            throw new InvalidOperationException(
+                $"Stale RabbitMQ delivery tag from channel generation {channelGeneration} rejected (active channel generation is {activeGen}).");
+        }
+
+        if (_subChannel is null || !_subChannel.IsOpen)
+        {
+            throw new InvalidOperationException("RabbitMQ consumer channel is closed; cannot acknowledge or reject delivery.");
+        }
+    }
+
+    private void ClearReturnLatch()
+    {
+        using (_returnLatchGate.EnterScope())
+        {
+            _activePublishNonce = null;
+            _activeReturnReason = null;
         }
     }
 
     private Task OnBasicReturnAsync(object? sender, BasicReturnEventArgs ea)
     {
-        string? key = !string.IsNullOrWhiteSpace(ea.BasicProperties?.CorrelationId)
-            ? ea.BasicProperties.CorrelationId
-            : ea.BasicProperties?.MessageId;
-        if (!string.IsNullOrWhiteSpace(key))
+        string? nonce = ea.BasicProperties?.CorrelationId;
+        if (!string.IsNullOrWhiteSpace(nonce))
         {
-            using (_returnGate.EnterScope())
+            using (_returnLatchGate.EnterScope())
             {
-                _returnedByCorrelationId[key] = $"BasicReturn ({ea.ReplyCode}): {ea.ReplyText} [exchange='{ea.Exchange}', routingKey='{ea.RoutingKey}']";
+                if (string.Equals(_activePublishNonce, nonce, StringComparison.Ordinal))
+                {
+                    _activeReturnReason = $"BasicReturn ({ea.ReplyCode}): {ea.ReplyText} [exchange='{ea.Exchange}', routingKey='{ea.RoutingKey}']";
+                }
             }
         }
 
         return Task.CompletedTask;
+    }
+
+    private async ValueTask ResetPublisherLockedAsync()
+    {
+        ClearReturnLatch();
+
+        if (_pubChannel is not null)
+        {
+            try
+            {
+                _pubChannel.BasicReturnAsync -= OnBasicReturnAsync;
+                await _pubChannel.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cleanup on broken publisher channel.
+            }
+
+            _pubChannel = null;
+        }
+
+        if (_pubConnection is not null)
+        {
+            try
+            {
+                await _pubConnection.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cleanup on broken publisher connection.
+            }
+
+            _pubConnection = null;
+        }
+    }
+
+    private async ValueTask ResetConsumerLockedAsync()
+    {
+        if (_subChannel is not null)
+        {
+            if (!string.IsNullOrEmpty(_consumerTag) && _subChannel.IsOpen)
+            {
+                try
+                {
+                    await _subChannel.BasicCancelAsync(_consumerTag).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort cancel.
+                }
+            }
+
+            _consumerTag = null;
+            try
+            {
+                await _subChannel.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cleanup on broken consumer channel.
+            }
+
+            _subChannel = null;
+        }
+        else
+        {
+            _consumerTag = null;
+        }
+
+        if (_subConnection is not null)
+        {
+            try
+            {
+                await _subConnection.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cleanup on broken consumer connection.
+            }
+
+            _subConnection = null;
+        }
     }
 
     /// <inheritdoc />
@@ -361,20 +826,24 @@ public sealed class RabbitMqChannelSession : IRabbitMqChannelSession
             return;
         }
 
-        await _channelGate.WaitAsync().ConfigureAwait(false);
+        await _pubGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            _channel.BasicReturnAsync -= OnBasicReturnAsync;
-            await _channel.DisposeAsync().ConfigureAwait(false);
-            if (_ownsConnection)
-            {
-                await _connection.DisposeAsync().ConfigureAwait(false);
-            }
+            await ResetPublisherLockedAsync().ConfigureAwait(false);
         }
         finally
         {
-            _channelGate.Release();
-            _channelGate.Dispose();
+            _pubGate.Release();
+        }
+
+        await _subGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await ResetConsumerLockedAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _subGate.Release();
         }
     }
 }

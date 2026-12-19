@@ -45,25 +45,40 @@ public sealed class LocalObjectStoreOptions
 
 /// <summary>
 /// Hardened local filesystem <see cref="IObjectStore"/> enforcing a strict root directory jail,
-/// incremental SHA-256 verification, <c>Flush(flushToDisk: true)</c> durability, atomic staging-to-target rename,
-/// <see cref="RandomAccess"/> range reads, multipart staging, disk-ceiling backpressure, and orphan staging GC
-/// (<c>TECHNICAL-SPEC.md</c> §7.3, §11.2, §12.5.2, §13.3, §15.7).
+/// symlink/NTFS-junction reparse-point rejection across every directory segment, Windows reserved device-name
+/// rejection, bijective collision-free segment escaping, O(1) incremental quota accounting,
+/// incremental SHA-256 verification, <c>Flush(flushToDisk: true)</c> durability, immutable versioned blobs with
+/// atomic sidecar pointer publication, <see cref="RandomAccess"/> range reads, multipart staging, disk-ceiling
+/// backpressure, and orphan staging GC (<c>TECHNICAL-SPEC.md</c> §7.3, §11.2, §12.5.2, §13.3, §15.7).
 /// </summary>
 public sealed class LocalObjectStore : IObjectStore
 {
     private const string StagingFolderName = ".staging";
     private const string SidecarSuffix = ".maguire.meta.json";
 
+    private static readonly SearchValues<char> ForbiddenSegmentChars = SearchValues.Create("\0:*?\"<>|");
+
+    private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
+
     private readonly LocalObjectStoreOptions _options;
+    private readonly string _rootDirTrimmed;
     private readonly string _rootPath;
     private readonly string _stagingPath;
     private readonly string _stagingPathWithSeparator;
     private readonly ConcurrentDictionary<string, MultipartSession> _activeMultiparts = new(StringComparer.Ordinal);
-    private readonly SemaphoreSlim _quotaGate = new(1, 1);
+    private readonly Lock _quotaLock = new();
     private readonly SemaphoreSlim[] _keyLocks = Enumerable.Range(0, 64).Select(static _ => new SemaphoreSlim(1, 1)).ToArray();
     private long _reservedInFlightBytes;
+    private long _trackedCommittedBytes;
+    private int _directoryUsageWalks;
 
     internal Action<string>? BeforeMetadataPublishHook { get; set; }
+
+    internal int DirectoryUsageWalkCount => Volatile.Read(ref _directoryUsageWalks);
+
+    internal long TrackedCommittedBytes => Volatile.Read(ref _trackedCommittedBytes);
 
     /// <summary>
     /// Initializes a new <see cref="LocalObjectStore"/> inside <see cref="LocalObjectStoreOptions.RootDirectory"/>.
@@ -88,12 +103,32 @@ public sealed class LocalObjectStore : IObjectStore
         }
 
         _options = options;
-        _rootPath = EnsureTrailingSeparator(Path.GetFullPath(options.RootDirectory));
+        _rootDirTrimmed = Path.GetFullPath(options.RootDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (Directory.Exists(_rootDirTrimmed) && IsReparsePoint(_rootDirTrimmed))
+        {
+            throw new UnauthorizedAccessException(
+                $"LocalObjectStore RootDirectory '{_rootDirTrimmed}' must not be a symbolic link or NTFS junction reparse point.");
+        }
+
+        _rootPath = EnsureTrailingSeparator(_rootDirTrimmed);
         _stagingPath = Path.GetFullPath(Path.Combine(_rootPath, StagingFolderName));
         _stagingPathWithSeparator = EnsureTrailingSeparator(_stagingPath);
 
         Directory.CreateDirectory(_rootPath);
+        if (IsReparsePoint(_rootDirTrimmed))
+        {
+            throw new UnauthorizedAccessException(
+                $"LocalObjectStore RootDirectory '{_rootDirTrimmed}' must not be a symbolic link or NTFS junction reparse point.");
+        }
+
+        if (Directory.Exists(_stagingPath) && IsReparsePoint(_stagingPath))
+        {
+            throw new UnauthorizedAccessException(
+                $"LocalObjectStore staging directory '{_stagingPath}' must not be a symbolic link or NTFS junction reparse point.");
+        }
+
         Directory.CreateDirectory(_stagingPath);
+        _trackedCommittedBytes = ComputeInitialDirectoryUsageBytes(_rootPath);
     }
 
     /// <inheritdoc />
@@ -108,6 +143,19 @@ public sealed class LocalObjectStore : IObjectStore
     /// Gets the resolved full root jail path.
     /// </summary>
     public string RootPath => _rootPath;
+
+    /// <summary>
+    /// Bijectively escapes a <see cref="TenantId"/> into a collision-free filesystem-safe path segment.
+    /// </summary>
+    public static string EscapeTenantKey(TenantId tenantId)
+    {
+        if (!tenantId.IsValid)
+        {
+            throw new ArgumentException("TenantId must be valid.", nameof(tenantId));
+        }
+
+        return ObjectStoreKeyUtility.EscapeTenantSegment(tenantId.Value);
+    }
 
     /// <inheritdoc />
     public ValueTask<ObjectMetadata> PutAsync(
@@ -142,6 +190,7 @@ public sealed class LocalObjectStore : IObjectStore
     {
         ArgumentNullException.ThrowIfNull(content);
         (string normalizedBucket, string normalizedKey, string finalPath) = ResolveSafeObjectPath(bucket, key);
+        EnsureExistingPathChainSafe(finalPath);
 
         if (!overwrite)
         {
@@ -170,7 +219,7 @@ public sealed class LocalObjectStore : IObjectStore
         {
             if (initialHint > 0)
             {
-                reservedBytes += await ReserveWriteCapacityAsync(initialHint, excludePath: null, ct).ConfigureAwait(false);
+                reservedBytes += await ReserveWriteCapacityAsync(initialHint, excludedBytes: 0, ct).ConfigureAwait(false);
             }
 
             long totalBytes = 0;
@@ -196,7 +245,7 @@ public sealed class LocalObjectStore : IObjectStore
                     totalBytes += read;
                     if (totalBytes > reservedBytes)
                     {
-                        reservedBytes += await ReserveWriteCapacityAsync(totalBytes - reservedBytes, excludePath: null, ct).ConfigureAwait(false);
+                        reservedBytes += await ReserveWriteCapacityAsync(totalBytes - reservedBytes, excludedBytes: 0, ct).ConfigureAwait(false);
                     }
 
                     sha.AppendData(buffer.AsSpan(0, read));
@@ -225,7 +274,7 @@ public sealed class LocalObjectStore : IObjectStore
                 actualDigest,
                 contentType,
                 overwrite,
-                () => ReleaseWriteCapacity(ref reservedBytes),
+                oldLengthBytes => CommitWriteCapacity(ref reservedBytes, totalBytes - oldLengthBytes),
                 ct).ConfigureAwait(false);
         }
         finally
@@ -246,6 +295,7 @@ public sealed class LocalObjectStore : IObjectStore
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         (string normalizedBucket, string normalizedKey, string finalPath) = ResolveSafeObjectPath(bucket, key);
+        EnsureExistingPathChainSafe(finalPath);
 
         Microsoft.Win32.SafeHandles.SafeFileHandle? handle = null;
         SemaphoreSlim keyLock = GetKeyLock(normalizedBucket, normalizedKey);
@@ -257,6 +307,8 @@ public sealed class LocalObjectStore : IObjectStore
                 throw new FileNotFoundException($"Object '{bucket}/{key}' does not exist.", finalPath);
             }
 
+            EnsureExistingPathChainSafe(blobPath);
+
             if (destination.IsEmpty)
             {
                 return 0;
@@ -266,7 +318,7 @@ public sealed class LocalObjectStore : IObjectStore
                 blobPath,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.Read,
+                FileShare.Read | FileShare.Delete,
                 FileOptions.RandomAccess);
         }
         finally
@@ -309,6 +361,8 @@ public sealed class LocalObjectStore : IObjectStore
         CancellationToken ct = default)
     {
         (string normalizedBucket, string normalizedKey, string finalPath) = ResolveSafeObjectPath(bucket, key);
+        EnsureExistingPathChainSafe(finalPath);
+
         SemaphoreSlim keyLock = GetKeyLock(normalizedBucket, normalizedKey);
         await keyLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -318,6 +372,8 @@ public sealed class LocalObjectStore : IObjectStore
             {
                 return null;
             }
+
+            EnsureExistingPathChainSafe(blobPath);
 
             if (dto is not null)
             {
@@ -350,13 +406,20 @@ public sealed class LocalObjectStore : IObjectStore
     {
         ct.ThrowIfCancellationRequested();
         (string normalizedBucket, string normalizedKey, string finalPath) = ResolveSafeObjectPath(bucket, key);
+        EnsureExistingPathChainSafe(finalPath);
         string sidecarPath = finalPath + SidecarSuffix;
 
         SemaphoreSlim keyLock = GetKeyLock(normalizedBucket, normalizedKey);
         await keyLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            bool existed = TryResolveLiveObjectLocked(finalPath, out string? blobPath, out _);
+            bool existed = TryResolveLiveObjectLocked(finalPath, out string? blobPath, out SidecarMetadataDto? sidecar);
+            long removedBytes = 0;
+            if (existed)
+            {
+                removedBytes = GetBlobSizeSafe(blobPath, sidecar);
+            }
+
             bool sidecarExisted = File.Exists(sidecarPath);
             TryDeleteFile(sidecarPath);
             if (blobPath is not null)
@@ -366,8 +429,18 @@ public sealed class LocalObjectStore : IObjectStore
 
             if (File.Exists(finalPath))
             {
+                if (!existed)
+                {
+                    removedBytes += GetFileLengthSafe(finalPath);
+                }
+
                 TryDeleteFile(finalPath);
                 existed = true;
+            }
+
+            if (removedBytes > 0)
+            {
+                AdjustTrackedCommittedBytes(-removedBytes);
             }
 
             return existed || sidecarExisted;
@@ -386,11 +459,12 @@ public sealed class LocalObjectStore : IObjectStore
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        (string normalizedBucket, string normalizedKey, _) = ResolveSafeObjectPath(bucket, key);
+        (string normalizedBucket, string normalizedKey, string finalPath) = ResolveSafeObjectPath(bucket, key);
+        EnsureExistingPathChainSafe(finalPath);
 
         string uploadId = Guid.NewGuid().ToString("N");
         string sessionDir = ResolveUploadStagingDir(uploadId);
-        Directory.CreateDirectory(sessionDir);
+        EnsureDirectoryChainSafe(sessionDir);
 
         MultipartSession session = new(uploadId, normalizedBucket, normalizedKey, contentType, sessionDir);
         _activeMultiparts[uploadId] = session;
@@ -411,6 +485,17 @@ public sealed class LocalObjectStore : IObjectStore
 
         _ = ResolveUploadStagingDir(handle.UploadId);
         MultipartSession session = ResolveMultipartSession(handle);
+        lock (session.StateLock)
+        {
+            if (session.State != MultipartSessionState.Uploading)
+            {
+                throw new InvalidOperationException(
+                    $"Multipart upload '{handle.UploadId}' is no longer accepting parts (state={session.State}).");
+            }
+
+            session.ActiveUploads++;
+        }
+
         long hint = content.CanSeek ? Math.Max(0, content.Length - content.Position) : 0;
         long reservedBytes = 0;
 
@@ -422,7 +507,7 @@ public sealed class LocalObjectStore : IObjectStore
         {
             if (hint > 0)
             {
-                reservedBytes += await ReserveWriteCapacityAsync(hint, excludePath: null, ct).ConfigureAwait(false);
+                reservedBytes += await ReserveWriteCapacityAsync(hint, excludedBytes: 0, ct).ConfigureAwait(false);
             }
 
             long length = 0;
@@ -448,7 +533,7 @@ public sealed class LocalObjectStore : IObjectStore
                     length += read;
                     if (length > reservedBytes)
                     {
-                        reservedBytes += await ReserveWriteCapacityAsync(length - reservedBytes, excludePath: null, ct).ConfigureAwait(false);
+                        reservedBytes += await ReserveWriteCapacityAsync(length - reservedBytes, excludedBytes: 0, ct).ConfigureAwait(false);
                     }
 
                     sha.AppendData(buffer.AsSpan(0, read));
@@ -461,15 +546,32 @@ public sealed class LocalObjectStore : IObjectStore
                 partDigest = AssetId.FromHashBytes(hash);
             }
 
-            File.Move(tmpPartFile, partFile, overwrite: true);
-            ReleaseWriteCapacity(ref reservedBytes);
             string etag = $"\"{partDigest.Value}\"";
-            UploadedPart uploaded = new(partNumber, etag, length);
-            session.Parts[partNumber] = (partFile, etag, length);
-            return uploaded;
+            lock (session.StateLock)
+            {
+                if (session.State != MultipartSessionState.Uploading)
+                {
+                    throw new InvalidOperationException(
+                        $"Multipart upload '{handle.UploadId}' transitioned to {session.State} while uploading part {partNumber}.");
+                }
+
+                long previousPartLength = session.Parts.TryGetValue(partNumber, out var existingPart) ? existingPart.Length : 0;
+                File.Move(tmpPartFile, partFile, overwrite: true);
+                long delta = length - previousPartLength;
+                session.Parts[partNumber] = (partFile, etag, length);
+                session.TrackedPartsBytes = Math.Max(0, session.TrackedPartsBytes + delta);
+                CommitWriteCapacity(ref reservedBytes, delta);
+            }
+
+            return new UploadedPart(partNumber, etag, length);
         }
         finally
         {
+            lock (session.StateLock)
+            {
+                session.ActiveUploads = Math.Max(0, session.ActiveUploads - 1);
+            }
+
             ReleaseWriteCapacity(ref reservedBytes);
             ArrayPool<byte>.Shared.Return(buffer);
             TryDeleteFile(tmpPartFile);
@@ -492,10 +594,33 @@ public sealed class LocalObjectStore : IObjectStore
         _ = ResolveUploadStagingDir(handle.UploadId);
         MultipartSession session = ResolveMultipartSession(handle);
         (_, _, string finalPath) = ResolveSafeObjectPath(session.Bucket, session.Key);
+        EnsureExistingPathChainSafe(finalPath);
 
         List<UploadedPart> ordered = [.. parts.OrderBy(static p => p.PartNumber)];
         long expectedTotal = ordered.Sum(static p => p.LengthBytes);
+        long sessionPartsBytes;
+        Dictionary<int, (string FilePath, string ETag, long Length)> partsSnapshot;
+        lock (session.StateLock)
+        {
+            if (session.State != MultipartSessionState.Uploading)
+            {
+                throw new InvalidOperationException(
+                    $"Multipart upload '{handle.UploadId}' cannot be completed in state {session.State}.");
+            }
+
+            if (session.ActiveUploads > 0)
+            {
+                throw new InvalidOperationException(
+                    $"Multipart upload '{handle.UploadId}' still has {session.ActiveUploads} active part upload(s) in flight.");
+            }
+
+            session.State = MultipartSessionState.Completing;
+            sessionPartsBytes = session.TrackedPartsBytes;
+            partsSnapshot = new Dictionary<int, (string FilePath, string ETag, long Length)>(session.Parts);
+        }
+
         long reservedBytes = 0;
+        bool committed = false;
 
         string stagingFile = Path.Combine(_stagingPath, $"{Guid.NewGuid():N}.part");
         byte[] buffer = ArrayPool<byte>.Shared.Rent(_options.StreamBufferSizeBytes);
@@ -504,7 +629,7 @@ public sealed class LocalObjectStore : IObjectStore
         {
             if (expectedTotal > 0)
             {
-                reservedBytes += await ReserveWriteCapacityAsync(expectedTotal, excludePath: session.DirectoryPath, ct).ConfigureAwait(false);
+                reservedBytes += await ReserveWriteCapacityAsync(expectedTotal, excludedBytes: sessionPartsBytes, ct).ConfigureAwait(false);
             }
 
             long actualTotal = 0;
@@ -521,7 +646,7 @@ public sealed class LocalObjectStore : IObjectStore
             {
                 foreach (UploadedPart expectedPart in ordered)
                 {
-                    if (!session.Parts.TryGetValue(expectedPart.PartNumber, out var recorded) ||
+                    if (!partsSnapshot.TryGetValue(expectedPart.PartNumber, out var recorded) ||
                         !string.Equals(recorded.ETag, expectedPart.ETag, StringComparison.Ordinal) ||
                         recorded.Length != expectedPart.LengthBytes ||
                         !File.Exists(recorded.FilePath))
@@ -549,7 +674,7 @@ public sealed class LocalObjectStore : IObjectStore
                         actualTotal += read;
                         if (actualTotal > reservedBytes)
                         {
-                            reservedBytes += await ReserveWriteCapacityAsync(actualTotal - reservedBytes, excludePath: session.DirectoryPath, ct).ConfigureAwait(false);
+                            reservedBytes += await ReserveWriteCapacityAsync(actualTotal - reservedBytes, excludedBytes: sessionPartsBytes, ct).ConfigureAwait(false);
                         }
 
                         sha.AppendData(buffer.AsSpan(0, read));
@@ -572,8 +697,18 @@ public sealed class LocalObjectStore : IObjectStore
                 fullDigest,
                 session.ContentType,
                 overwrite: true,
-                () => ReleaseWriteCapacity(ref reservedBytes),
+                oldLengthBytes =>
+                {
+                    CommitWriteCapacity(ref reservedBytes, actualTotal - oldLengthBytes - sessionPartsBytes);
+                    committed = true;
+                },
                 ct).ConfigureAwait(false);
+
+            lock (session.StateLock)
+            {
+                session.State = MultipartSessionState.Completed;
+                session.TrackedPartsBytes = 0;
+            }
 
             _activeMultiparts.TryRemove(handle.UploadId, out _);
             TryDeleteDirectory(session.DirectoryPath);
@@ -581,6 +716,17 @@ public sealed class LocalObjectStore : IObjectStore
         }
         finally
         {
+            if (!committed)
+            {
+                lock (session.StateLock)
+                {
+                    if (session.State == MultipartSessionState.Completing)
+                    {
+                        session.State = MultipartSessionState.Uploading;
+                    }
+                }
+            }
+
             ReleaseWriteCapacity(ref reservedBytes);
             ArrayPool<byte>.Shared.Return(buffer);
             TryDeleteFile(stagingFile);
@@ -596,13 +742,44 @@ public sealed class LocalObjectStore : IObjectStore
         ct.ThrowIfCancellationRequested();
 
         string canonicalDir = ResolveUploadStagingDir(handle.UploadId);
-        if (_activeMultiparts.TryRemove(handle.UploadId, out MultipartSession? session))
+        if (_activeMultiparts.TryGetValue(handle.UploadId, out MultipartSession? session))
         {
-            TryDeleteDirectory(session.DirectoryPath);
+            long sessionBytes = 0;
+            bool shouldCleanup = false;
+            lock (session.StateLock)
+            {
+                if (session.State == MultipartSessionState.Uploading)
+                {
+                    session.State = MultipartSessionState.Aborted;
+                    sessionBytes = session.TrackedPartsBytes;
+                    session.TrackedPartsBytes = 0;
+                    shouldCleanup = true;
+                }
+                else if (session.State == MultipartSessionState.Completing)
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot abort multipart upload '{handle.UploadId}' while completion is in progress.");
+                }
+            }
+
+            if (shouldCleanup)
+            {
+                _activeMultiparts.TryRemove(handle.UploadId, out _);
+                TryDeleteDirectory(session.DirectoryPath);
+                if (sessionBytes > 0)
+                {
+                    AdjustTrackedCommittedBytes(-sessionBytes);
+                }
+            }
         }
         else
         {
+            long dirBytes = SumDirectoryFileBytesSafe(canonicalDir);
             TryDeleteDirectory(canonicalDir);
+            if (dirBytes > 0)
+            {
+                AdjustTrackedCommittedBytes(-dirBytes);
+            }
         }
 
         return ValueTask.CompletedTask;
@@ -622,7 +799,7 @@ public sealed class LocalObjectStore : IObjectStore
 
         ct.ThrowIfCancellationRequested();
 
-        if (!Directory.Exists(_stagingPath))
+        if (!Directory.Exists(_stagingPath) || IsReparsePoint(_stagingPath))
         {
             return ValueTask.FromResult(0);
         }
@@ -633,6 +810,11 @@ public sealed class LocalObjectStore : IObjectStore
         foreach (string file in Directory.EnumerateFiles(_stagingPath))
         {
             ct.ThrowIfCancellationRequested();
+            if (IsReparsePoint(file))
+            {
+                continue;
+            }
+
             FileInfo info = new(file);
             if (info.LastWriteTimeUtc <= cutoff.UtcDateTime)
             {
@@ -644,6 +826,11 @@ public sealed class LocalObjectStore : IObjectStore
         foreach (string dir in Directory.EnumerateDirectories(_stagingPath))
         {
             ct.ThrowIfCancellationRequested();
+            if (IsReparsePoint(dir))
+            {
+                continue;
+            }
+
             string name = Path.GetFileName(dir);
             if (name.StartsWith("mp-", StringComparison.Ordinal))
             {
@@ -657,7 +844,13 @@ public sealed class LocalObjectStore : IObjectStore
             DirectoryInfo info = new(dir);
             if (info.LastWriteTimeUtc <= cutoff.UtcDateTime)
             {
+                long orphanDirBytes = SumDirectoryFileBytesSafe(dir);
                 TryDeleteDirectory(dir);
+                if (orphanDirBytes > 0)
+                {
+                    AdjustTrackedCommittedBytes(-orphanDirBytes);
+                }
+
                 removed++;
             }
         }
@@ -667,7 +860,8 @@ public sealed class LocalObjectStore : IObjectStore
 
     /// <summary>
     /// Resolves and validates a bucket/key pair strictly inside <see cref="RootPath"/>.
-    /// Rejects path traversal (<c>..</c>), null bytes, rooted paths, and directory escapes.
+    /// Rejects path traversal (<c>..</c>), null bytes, rooted paths, Windows reserved device names,
+    /// symlink/junction reparse points, and directory escapes, with bijective collision-free segment escaping.
     /// </summary>
     public string ResolveSafePath(string bucket, string key) => ResolveSafeObjectPath(bucket, key).FinalPath;
 
@@ -680,12 +874,12 @@ public sealed class LocalObjectStore : IObjectStore
         AssetId digest,
         string? contentType,
         bool overwrite,
-        Action? onCommitted,
+        Action<long>? onCommittedWithOldLength,
         CancellationToken ct)
     {
         string parentDir = Path.GetDirectoryName(finalPath)
             ?? throw new InvalidOperationException($"Target path '{finalPath}' has no parent directory.");
-        Directory.CreateDirectory(parentDir);
+        EnsureDirectoryChainSafe(parentDir);
 
         string baseName = Path.GetFileName(finalPath);
         string versionToken = Guid.NewGuid().ToString("N");
@@ -693,6 +887,16 @@ public sealed class LocalObjectStore : IObjectStore
         string newBlobPath = Path.Combine(parentDir, blobFileName);
         string metaPath = finalPath + SidecarSuffix;
         string metaTempPath = $"{metaPath}.{versionToken}.tmp";
+
+        if (Path.Exists(metaPath) && IsReparsePoint(metaPath))
+        {
+            throw new UnauthorizedAccessException($"Metadata sidecar path '{metaPath}' is a forbidden reparse point.");
+        }
+
+        if (Path.Exists(finalPath) && IsReparsePoint(finalPath))
+        {
+            throw new UnauthorizedAccessException($"Target object path '{finalPath}' is a forbidden reparse point.");
+        }
 
         string etag = $"\"{digest.Value}\"";
         string versionId = $"v1-{digest.Value[..16]}";
@@ -719,16 +923,25 @@ public sealed class LocalObjectStore : IObjectStore
             await keyLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                bool existed = TryResolveLiveObjectLocked(finalPath, out string? oldBlobPath, out _);
+                bool existed = TryResolveLiveObjectLocked(finalPath, out string? oldBlobPath, out SidecarMetadataDto? oldSidecar);
                 if (!overwrite && existed)
                 {
                     throw new IOException($"Object '{bucket}/{key}' already exists (ConditionalCreate failed).");
                 }
 
+                long oldLengthBytes = existed ? GetBlobSizeSafe(oldBlobPath, oldSidecar) : 0;
+
                 BeforeMetadataPublishHook?.Invoke(metaPath);
 
+                // On Windows, File.Move onto an existing directory throws UnauthorizedAccessException instead of POSIX IOException.
+                if (Directory.Exists(metaPath) || Directory.Exists(finalPath))
+                {
+                    throw new IOException(
+                        $"Cannot publish object '{bucket}/{key}': destination path conflicts with an existing directory.");
+                }
+
                 // SINGLE ATOMIC COMMIT: update the metadata pointer to the new immutable versioned blob.
-                File.Move(metaTempPath, metaPath, overwrite: true);
+                MoveFileOverwriteWithWindowsRetry(metaTempPath, metaPath, finalPath, bucket, key);
 
                 if (!string.IsNullOrEmpty(oldBlobPath) &&
                     !string.Equals(oldBlobPath, newBlobPath, StringComparison.Ordinal))
@@ -742,7 +955,7 @@ public sealed class LocalObjectStore : IObjectStore
                     TryDeleteFile(finalPath);
                 }
 
-                onCommitted?.Invoke();
+                onCommittedWithOldLength?.Invoke(oldLengthBytes);
             }
             finally
             {
@@ -765,7 +978,7 @@ public sealed class LocalObjectStore : IObjectStore
         out SidecarMetadataDto? sidecar)
     {
         string sidecarPath = finalPath + SidecarSuffix;
-        if (File.Exists(sidecarPath))
+        if (File.Exists(sidecarPath) && !IsReparsePoint(sidecarPath))
         {
             try
             {
@@ -777,7 +990,7 @@ public sealed class LocalObjectStore : IObjectStore
                     {
                         string parentDir = Path.GetDirectoryName(finalPath)!;
                         string candidate = Path.GetFullPath(Path.Combine(parentDir, dto.BlobFileName));
-                        if (IsPathInsideRoot(candidate) && File.Exists(candidate))
+                        if (IsPathInsideRoot(candidate) && File.Exists(candidate) && !IsReparsePoint(candidate))
                         {
                             blobPath = candidate;
                             sidecar = dto;
@@ -789,7 +1002,7 @@ public sealed class LocalObjectStore : IObjectStore
                         return false;
                     }
 
-                    if (File.Exists(finalPath))
+                    if (File.Exists(finalPath) && !IsReparsePoint(finalPath))
                     {
                         blobPath = finalPath;
                         sidecar = dto;
@@ -802,7 +1015,7 @@ public sealed class LocalObjectStore : IObjectStore
             }
         }
 
-        if (File.Exists(finalPath))
+        if (File.Exists(finalPath) && !IsReparsePoint(finalPath))
         {
             blobPath = finalPath;
             sidecar = null;
@@ -814,15 +1027,15 @@ public sealed class LocalObjectStore : IObjectStore
         return false;
     }
 
-    private async ValueTask<long> ReserveWriteCapacityAsync(long additionalBytes, string? excludePath, CancellationToken ct)
+    private ValueTask<long> ReserveWriteCapacityAsync(long additionalBytes, long excludedBytes, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (additionalBytes <= 0 || (_options.MaxDiskUsageBytes is null && _options.MinFreeSpaceBytes is null))
         {
-            return 0;
+            return ValueTask.FromResult(0L);
         }
 
-        await _quotaGate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        lock (_quotaLock)
         {
             long inFlight = _reservedInFlightBytes;
             if (_options.MinFreeSpaceBytes is long minFree)
@@ -839,7 +1052,8 @@ public sealed class LocalObjectStore : IObjectStore
 
             if (_options.MaxDiskUsageBytes is long maxUsage)
             {
-                long currentUsage = ComputeDirectoryUsageBytes(_rootPath, excludePath);
+                // O(1) incremental byte tracking — zero SearchOption.AllDirectories walk inside _quotaLock!
+                long currentUsage = Math.Max(0, _trackedCommittedBytes - Math.Max(0, excludedBytes));
                 if (currentUsage + inFlight + additionalBytes > maxUsage)
                 {
                     throw new IOException(
@@ -848,11 +1062,26 @@ public sealed class LocalObjectStore : IObjectStore
             }
 
             _reservedInFlightBytes = inFlight + additionalBytes;
-            return additionalBytes;
+            return ValueTask.FromResult(additionalBytes);
         }
-        finally
+    }
+
+    private void CommitWriteCapacity(ref long reservedBytes, long committedDeltaBytes)
+    {
+        long toRelease = reservedBytes;
+        reservedBytes = 0;
+
+        lock (_quotaLock)
         {
-            _quotaGate.Release();
+            if (committedDeltaBytes != 0)
+            {
+                _trackedCommittedBytes = Math.Max(0, _trackedCommittedBytes + committedDeltaBytes);
+            }
+
+            if (toRelease > 0)
+            {
+                _reservedInFlightBytes = Math.Max(0, _reservedInFlightBytes - toRelease);
+            }
         }
     }
 
@@ -865,75 +1094,140 @@ public sealed class LocalObjectStore : IObjectStore
         }
 
         reservedBytes = 0;
-        _quotaGate.Wait();
-        try
+        lock (_quotaLock)
         {
             _reservedInFlightBytes = Math.Max(0, _reservedInFlightBytes - toRelease);
         }
-        finally
+    }
+
+    private void AdjustTrackedCommittedBytes(long deltaBytes)
+    {
+        if (deltaBytes == 0)
         {
-            _quotaGate.Release();
+            return;
+        }
+
+        lock (_quotaLock)
+        {
+            _trackedCommittedBytes = Math.Max(0, _trackedCommittedBytes + deltaBytes);
         }
     }
 
-    private long ComputeDirectoryUsageBytes(string dirPath, string? excludePath)
+    private long ComputeInitialDirectoryUsageBytes(string dirPath)
     {
+        Interlocked.Increment(ref _directoryUsageWalks);
         if (!Directory.Exists(dirPath))
         {
             return 0;
         }
 
-        string? normalizedExclude = string.IsNullOrEmpty(excludePath) ? null : Path.GetFullPath(excludePath);
-        string? normalizedExcludeDir = normalizedExclude is null ? null : EnsureTrailingSeparator(normalizedExclude);
-        StringComparison comparison = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-
         long total = 0;
-        foreach (string file in Directory.EnumerateFiles(dirPath, "*", SearchOption.AllDirectories))
+        Stack<string> pending = new();
+        pending.Push(dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+
+        while (pending.Count > 0)
         {
-            if (file.EndsWith(SidecarSuffix, StringComparison.Ordinal) ||
-                file.EndsWith(".meta.part", StringComparison.Ordinal) ||
-                file.EndsWith(".tmp", StringComparison.Ordinal))
+            string current = pending.Pop();
+            IEnumerable<string> subDirs;
+            IEnumerable<string> files;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(current, "*", SearchOption.TopDirectoryOnly);
+                files = Directory.EnumerateFiles(current, "*", SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 continue;
             }
 
-            // Active top-level staging .part files are accounted via _reservedInFlightBytes.
-            if (file.StartsWith(_stagingPathWithSeparator, comparison))
+            foreach (string subDir in subDirs)
             {
-                string rel = file[_stagingPathWithSeparator.Length..];
-                if (!rel.Contains(Path.DirectorySeparatorChar) &&
-                    !rel.Contains(Path.AltDirectorySeparatorChar) &&
-                    rel.EndsWith(".part", StringComparison.Ordinal))
+                if (!IsReparsePoint(subDir))
+                {
+                    pending.Push(subDir);
+                }
+            }
+
+            foreach (string file in files)
+            {
+                if (IsReparsePoint(file) ||
+                    file.EndsWith(SidecarSuffix, StringComparison.Ordinal) ||
+                    file.EndsWith(".meta.part", StringComparison.Ordinal) ||
+                    file.EndsWith(".tmp", StringComparison.Ordinal))
                 {
                     continue;
                 }
-            }
-            else if (TryGetVersionedBlobOwnerSidecar(file, out string? ownerSidecar) &&
-                     !IsLiveReferencedBlob(file, ownerSidecar!))
-            {
-                // Ignore uncommitted or orphan versioned blobs not pointed to by the live sidecar.
-                continue;
-            }
 
-            if (normalizedExclude is not null &&
-                (string.Equals(file, normalizedExclude, comparison) ||
-                 file.StartsWith(normalizedExcludeDir!, comparison)))
-            {
-                continue;
-            }
+                // Active top-level staging .part files are ephemeral in-flight buffers.
+                if (file.StartsWith(_stagingPathWithSeparator, PathComparison))
+                {
+                    string rel = file[_stagingPathWithSeparator.Length..];
+                    if (!rel.Contains(Path.DirectorySeparatorChar) &&
+                        !rel.Contains(Path.AltDirectorySeparatorChar) &&
+                        rel.EndsWith(".part", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                }
+                else if (TryGetVersionedBlobOwnerSidecar(file, out string? ownerSidecar) &&
+                         !IsLiveReferencedBlob(file, ownerSidecar!))
+                {
+                    continue;
+                }
 
-            try
-            {
-                total += new FileInfo(file).Length;
-            }
-            catch (FileNotFoundException)
-            {
+                total += GetFileLengthSafe(file);
             }
         }
 
         return total;
+    }
+
+    private static long SumDirectoryFileBytesSafe(string dirPath)
+    {
+        if (!Directory.Exists(dirPath) || IsReparsePoint(dirPath))
+        {
+            return 0;
+        }
+
+        long total = 0;
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(dirPath, "*", SearchOption.TopDirectoryOnly))
+            {
+                if (!IsReparsePoint(file) && !file.EndsWith(".tmp", StringComparison.Ordinal))
+                {
+                    total += GetFileLengthSafe(file);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return total;
+    }
+
+    private static long GetBlobSizeSafe(string? blobPath, SidecarMetadataDto? sidecar)
+    {
+        if (sidecar is not null && sidecar.LengthBytes >= 0)
+        {
+            return sidecar.LengthBytes;
+        }
+
+        return blobPath is null ? 0 : GetFileLengthSafe(blobPath);
+    }
+
+    private static long GetFileLengthSafe(string filePath)
+    {
+        try
+        {
+            FileInfo info = new(filePath);
+            return info.Exists ? info.Length : 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
     }
 
     private static bool TryGetVersionedBlobOwnerSidecar(string filePath, out string? sidecarPath)
@@ -958,7 +1252,7 @@ public sealed class LocalObjectStore : IObjectStore
 
     private static bool IsLiveReferencedBlob(string blobFilePath, string sidecarPath)
     {
-        if (!File.Exists(sidecarPath))
+        if (!File.Exists(sidecarPath) || IsReparsePoint(sidecarPath))
         {
             return false;
         }
@@ -993,29 +1287,169 @@ public sealed class LocalObjectStore : IObjectStore
         ValidateSegmentToken(key, nameof(key), allowSlash: true);
 
         string normalizedBucket = bucket.Trim();
-        string normalizedKey = key.Trim().Replace('\\', '/').TrimStart('/');
+        ValidateSingleSegmentStrict(normalizedBucket, nameof(bucket));
 
+        string normalizedKey = key.Trim().Replace('\\', '/').TrimStart('/');
         string[] keySegments = normalizedKey.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (keySegments.Length == 0)
         {
             throw new ArgumentException("Object key cannot be empty.", nameof(key));
         }
 
-        foreach (string seg in keySegments)
+        string[] escapedFsSegments = new string[keySegments.Length];
+        for (int i = 0; i < keySegments.Length; i++)
         {
-            if (seg is "." or ".." || seg.Contains(':', StringComparison.Ordinal))
-            {
-                throw new UnauthorizedAccessException($"Unsafe path segment '{seg}' in object key '{key}'.");
-            }
+            string seg = keySegments[i];
+            ValidateSingleSegmentStrict(seg, nameof(key));
+            escapedFsSegments[i] = ObjectStoreKeyUtility.EscapeFilesystemSegmentBijective(seg);
         }
 
-        string candidate = Path.GetFullPath(Path.Combine(_rootPath, normalizedBucket, Path.Combine(keySegments)));
+        string escapedBucket = ObjectStoreKeyUtility.EscapeFilesystemSegmentBijective(normalizedBucket);
+        string candidate = Path.GetFullPath(Path.Combine(_rootPath, escapedBucket, Path.Combine(escapedFsSegments)));
         if (!IsPathInsideRoot(candidate))
         {
             throw new UnauthorizedAccessException($"Resolved path for '{bucket}/{key}' escapes LocalObjectStore jail '{_rootPath}'.");
         }
 
         return (normalizedBucket, string.Join('/', keySegments), candidate);
+    }
+
+    private void EnsureDirectoryChainSafe(string targetDirectory)
+    {
+        string fullDir = Path.GetFullPath(targetDirectory);
+        if (!fullDir.StartsWith(_rootPath, PathComparison) &&
+            !string.Equals(fullDir, _rootDirTrimmed, PathComparison))
+        {
+            throw new UnauthorizedAccessException($"Directory '{targetDirectory}' escapes LocalObjectStore jail '{_rootPath}'.");
+        }
+
+        if (IsReparsePoint(_rootDirTrimmed))
+        {
+            throw new UnauthorizedAccessException($"LocalObjectStore RootDirectory '{_rootDirTrimmed}' is a forbidden reparse point.");
+        }
+
+        string relative = Path.GetRelativePath(_rootDirTrimmed, fullDir);
+        if (relative == ".")
+        {
+            return;
+        }
+
+        string current = _rootDirTrimmed;
+        foreach (string segment in relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (ObjectStoreKeyUtility.IsWindowsReservedSegment(segment))
+            {
+                throw new UnauthorizedAccessException($"Windows reserved device name '{segment}' is forbidden.");
+            }
+
+            current = Path.Combine(current, segment);
+            if (IsReparsePoint(current))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Forbidden symlink or NTFS junction reparse point detected at segment '{segment}'.");
+            }
+
+            if (!Path.Exists(current))
+            {
+                Directory.CreateDirectory(current);
+            }
+        }
+    }
+
+    private void EnsureExistingPathChainSafe(string fullTargetPath)
+    {
+        if (IsReparsePoint(_rootDirTrimmed))
+        {
+            throw new UnauthorizedAccessException($"LocalObjectStore RootDirectory '{_rootDirTrimmed}' is a forbidden reparse point.");
+        }
+
+        string canonical = Path.GetFullPath(fullTargetPath);
+        if (!canonical.StartsWith(_rootPath, PathComparison))
+        {
+            throw new UnauthorizedAccessException($"Path '{fullTargetPath}' escapes LocalObjectStore jail '{_rootPath}'.");
+        }
+
+        string relative = Path.GetRelativePath(_rootDirTrimmed, canonical);
+        string current = _rootDirTrimmed;
+        foreach (string segment in relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            if (IsReparsePoint(current))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Forbidden symlink or NTFS junction reparse point detected along path segment '{segment}'.");
+            }
+
+            if (!Path.Exists(current))
+            {
+                break;
+            }
+        }
+    }
+
+    private static void MoveFileOverwriteWithWindowsRetry(
+        string sourcePath,
+        string destPath,
+        string finalPath,
+        string bucket,
+        string key)
+    {
+        const int maxAttempts = 8;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                File.Move(sourcePath, destPath, overwrite: true);
+                return;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                if (Directory.Exists(destPath) || Directory.Exists(finalPath))
+                {
+                    throw new IOException(
+                        $"Cannot publish object '{bucket}/{key}': destination path conflicts with an existing directory.",
+                        ex);
+                }
+
+                if (!OperatingSystem.IsWindows() || attempt == maxAttempts)
+                {
+                    throw;
+                }
+
+                Thread.Sleep(attempt * 5);
+            }
+            catch (IOException) when (OperatingSystem.IsWindows() && attempt < maxAttempts && !Directory.Exists(destPath) && !Directory.Exists(finalPath))
+            {
+                Thread.Sleep(attempt * 5);
+            }
+        }
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // On Unix, GetAttributes/stat fails with ENOENT on dangling symlinks; check LinkTarget (lstat).
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    if (new FileInfo(path).LinkTarget is not null || new DirectoryInfo(path).LinkTarget is not null)
+                    {
+                        return true;
+                    }
+                }
+                catch (Exception linkEx) when (linkEx is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            return false;
+        }
     }
 
     private SemaphoreSlim GetKeyLock(string bucket, string key)
@@ -1029,13 +1463,23 @@ public sealed class LocalObjectStore : IObjectStore
     private string ResolveUploadStagingDir(string uploadId)
     {
         ValidateSegmentToken(uploadId, nameof(uploadId), allowSlash: false);
-        string canonical = Path.GetFullPath(Path.Combine(_stagingPath, $"mp-{uploadId.Trim()}"));
-        StringComparison comparison = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-        if (!canonical.StartsWith(_stagingPathWithSeparator, comparison))
+        string trimmed = uploadId.Trim();
+        ValidateSingleSegmentStrict(trimmed, nameof(uploadId));
+
+        if (Path.Exists(_stagingPath) && IsReparsePoint(_stagingPath))
+        {
+            throw new UnauthorizedAccessException("LocalObjectStore staging root is a forbidden reparse point.");
+        }
+
+        string canonical = Path.GetFullPath(Path.Combine(_stagingPath, $"mp-{trimmed}"));
+        if (!canonical.StartsWith(_stagingPathWithSeparator, PathComparison))
         {
             throw new UnauthorizedAccessException($"Multipart upload '{uploadId}' escapes staging jail '{_stagingPath}'.");
+        }
+
+        if (Path.Exists(canonical) && IsReparsePoint(canonical))
+        {
+            throw new UnauthorizedAccessException($"Multipart upload directory for '{uploadId}' is a forbidden reparse point.");
         }
 
         return canonical;
@@ -1044,10 +1488,38 @@ public sealed class LocalObjectStore : IObjectStore
     private bool IsPathInsideRoot(string candidatePath)
     {
         string canonical = Path.GetFullPath(candidatePath);
-        StringComparison comparison = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-        return canonical.StartsWith(_rootPath, comparison);
+        return canonical.StartsWith(_rootPath, PathComparison);
+    }
+
+    private static void ValidateSingleSegmentStrict(string seg, string paramName)
+    {
+        if (seg is "." or "..")
+        {
+            throw new UnauthorizedAccessException($"Unsafe path traversal segment '{seg}' in {paramName}.");
+        }
+
+        if (seg.AsSpan().IndexOfAny(ForbiddenSegmentChars) >= 0)
+        {
+            throw new UnauthorizedAccessException($"Forbidden character in segment '{seg}' of {paramName}.");
+        }
+
+        for (int i = 0; i < seg.Length; i++)
+        {
+            if (char.IsControl(seg[i]))
+            {
+                throw new UnauthorizedAccessException($"Control character detected in segment of {paramName}.");
+            }
+        }
+
+        if (seg.EndsWith('.') || seg.EndsWith(' '))
+        {
+            throw new UnauthorizedAccessException($"Segment '{seg}' in {paramName} must not end with a dot or space.");
+        }
+
+        if (ObjectStoreKeyUtility.IsWindowsReservedSegment(seg))
+        {
+            throw new UnauthorizedAccessException($"Windows reserved device name '{seg}' is forbidden in {paramName}.");
+        }
     }
 
     private static void ValidateSegmentToken(string value, string paramName, bool allowSlash)
@@ -1070,7 +1542,7 @@ public sealed class LocalObjectStore : IObjectStore
 
         if (!allowSlash && (value.Contains('/', StringComparison.Ordinal) || value.Contains('\\', StringComparison.Ordinal)))
         {
-            throw new UnauthorizedAccessException($"Directory separators are forbidden in bucket name '{value}'.");
+            throw new UnauthorizedAccessException($"Directory separators are forbidden in {paramName} '{value}'.");
         }
 
         if (string.Equals(value.Trim(), StagingFolderName, StringComparison.OrdinalIgnoreCase))
@@ -1117,6 +1589,14 @@ public sealed class LocalObjectStore : IObjectStore
         }
     }
 
+    private enum MultipartSessionState
+    {
+        Uploading = 0,
+        Completing = 1,
+        Completed = 2,
+        Aborted = 3,
+    }
+
     private sealed class MultipartSession(
         string uploadId,
         string bucket,
@@ -1129,6 +1609,10 @@ public sealed class LocalObjectStore : IObjectStore
         public string Key { get; } = key;
         public string? ContentType { get; } = contentType;
         public string DirectoryPath { get; } = directoryPath;
+        public Lock StateLock { get; } = new();
+        public MultipartSessionState State { get; set; } = MultipartSessionState.Uploading;
+        public int ActiveUploads { get; set; }
+        public long TrackedPartsBytes { get; set; }
         public ConcurrentDictionary<int, (string FilePath, string ETag, long Length)> Parts { get; } = new();
     }
 

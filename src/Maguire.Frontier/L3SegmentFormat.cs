@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.IO.Hashing;
@@ -82,6 +83,26 @@ public static class L3SegmentFormat
     /// Maximum allowed target uncompressed page size (1 MiB).
     /// </summary>
     public const int MaxPageTargetBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Hard upper bound on decompressed page payload bytes protecting against decompression bombs (16 MiB).
+    /// </summary>
+    public const int DefaultMaxUncompressedPageBytes = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum allowed header template/metadata section size (4 MiB).
+    /// </summary>
+    public const int MaxHeaderMetadataBytes = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum allowed serialized sparse page index byte size (64 MiB).
+    /// </summary>
+    public const int MaxPageIndexBytes = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum allowed serialized cold filter byte size (128 MiB).
+    /// </summary>
+    public const int MaxColdFilterBytes = 128 * 1024 * 1024;
 
     /// <summary>
     /// Parsed fixed 64-byte L3 segment header.
@@ -174,6 +195,21 @@ public static class L3SegmentFormat
             throw new InvalidDataException($"Unknown L3 layout kind: {src[12]}.");
         }
 
+        if (!Enum.IsDefined(codec))
+        {
+            throw new InvalidDataException($"Unknown L3 default codec: {src[13]}.");
+        }
+
+        if (pageTargetBytes < MinPageTargetBytes || pageTargetBytes > MaxPageTargetBytes)
+        {
+            throw new InvalidDataException($"Invalid L3 PageTargetBytes: {pageTargetBytes}.");
+        }
+
+        if (templateLen < 0 || templateLen > MaxHeaderMetadataBytes)
+        {
+            throw new InvalidDataException($"L3 template/metadata length ({templateLen}) exceeds MaxHeaderMetadataBytes ({MaxHeaderMetadataBytes}).");
+        }
+
         return new SegmentHeader(version, partitionId, layout, codec, segmentId, creationEpoch, pageTargetBytes, templateLen);
     }
 
@@ -216,8 +252,12 @@ public static class L3SegmentFormat
         return frame;
     }
 
-    internal static (PageHeader Header, byte[] UncompressedPayload) DecodeAndVerifyPage(ReadOnlySpan<byte> pageFrame)
+    internal static (PageHeader Header, byte[] UncompressedPayload) DecodeAndVerifyPage(
+        ReadOnlySpan<byte> pageFrame,
+        int maxUncompressedPageBytes = DefaultMaxUncompressedPageBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxUncompressedPageBytes);
+
         if (pageFrame.Length < PageHeaderSize)
         {
             throw new InvalidDataException("L3 page frame is truncated.");
@@ -242,9 +282,26 @@ public static class L3SegmentFormat
         int compressedLen = BinaryPrimitives.ReadInt32LittleEndian(pageFrame[24..28]);
         uint expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(pageFrame[28..32]);
 
-        if (pageFrame.Length < PageHeaderSize + compressedLen)
+        if (startOrd < 0)
         {
-            throw new InvalidDataException("L3 page frame payload length truncated.");
+            throw new InvalidDataException($"Invalid negative L3 page StartLocalOrdinal {startOrd}.");
+        }
+
+        if (recordCount < 0)
+        {
+            throw new InvalidDataException($"Invalid negative L3 page RecordCount {recordCount}.");
+        }
+
+        if (uncompressedLen < 0 || uncompressedLen > maxUncompressedPageBytes)
+        {
+            throw new InvalidDataException(
+                $"L3 page uncompressed length ({uncompressedLen}) is outside allowed bounds [0, {maxUncompressedPageBytes}].");
+        }
+
+        if (compressedLen < 0 || (long)PageHeaderSize + compressedLen > pageFrame.Length)
+        {
+            throw new InvalidDataException(
+                $"L3 page frame compressed length ({compressedLen}) is invalid or truncated (frame={pageFrame.Length}).");
         }
 
         ReadOnlySpan<byte> payloadSlice = pageFrame.Slice(PageHeaderSize, compressedLen);
@@ -267,13 +324,7 @@ public static class L3SegmentFormat
         }
         else if (codec == L3CompressionCodec.Brotli)
         {
-            uncompressed = new byte[uncompressedLen];
-            if (!BrotliDecoder.TryDecompress(payloadSlice, uncompressed, out int written) ||
-                written != uncompressedLen)
-            {
-                throw new InvalidDataException(
-                    $"L3 Brotli decompression failed at ordinal {startOrd}: expected {uncompressedLen}, decoded {written}.");
-            }
+            uncompressed = DecompressBrotliBounded(payloadSlice, uncompressedLen, maxUncompressedPageBytes, startOrd);
         }
         else
         {
@@ -281,6 +332,66 @@ public static class L3SegmentFormat
         }
 
         return (new PageHeader(codec, startOrd, recordCount, uncompressedLen, compressedLen, expectedCrc), uncompressed);
+    }
+
+    private static byte[] DecompressBrotliBounded(
+        ReadOnlySpan<byte> compressed,
+        int expectedUncompressedLen,
+        int maxUncompressedPageBytes,
+        long startOrd)
+    {
+        if (expectedUncompressedLen < 0 || expectedUncompressedLen > maxUncompressedPageBytes)
+        {
+            throw new InvalidDataException(
+                $"L3 page at ordinal {startOrd} exceeds decompression cap ({maxUncompressedPageBytes} bytes).");
+        }
+
+        using BrotliDecoder decoder = new();
+        byte[] output = expectedUncompressedLen == 0 ? [] : new byte[expectedUncompressedLen];
+        ReadOnlySpan<byte> src = compressed;
+        int totalWritten = 0;
+
+        while (true)
+        {
+            OperationStatus status = decoder.Decompress(
+                src,
+                output.AsSpan(totalWritten),
+                out int consumed,
+                out int written);
+            src = src[consumed..];
+            totalWritten += written;
+
+            if (status == OperationStatus.Done)
+            {
+                if (!src.IsEmpty)
+                {
+                    throw new InvalidDataException(
+                        $"L3 Brotli page at ordinal {startOrd} contains trailing garbage bytes.");
+                }
+
+                break;
+            }
+
+            if (status == OperationStatus.DestinationTooSmall)
+            {
+                throw new InvalidDataException(
+                    $"L3 Brotli page at ordinal {startOrd} exceeded declared uncompressed length ({expectedUncompressedLen}) — possible decompression bomb.");
+            }
+
+            if (status != OperationStatus.NeedMoreData || (consumed == 0 && written == 0))
+            {
+                throw new InvalidDataException(
+                    $"L3 Brotli decompression failed at ordinal {startOrd}: status={status}.");
+            }
+        }
+
+        if (totalWritten != expectedUncompressedLen)
+        {
+            throw new InvalidDataException(
+                $"L3 Brotli decompression failed at ordinal {startOrd}: expected {expectedUncompressedLen}, decoded {totalWritten}.");
+        }
+
+        return output;
     }
 
     internal static void WriteDirectoryEntry(Span<byte> dst, in PageDirectoryEntry entry)
@@ -322,13 +433,64 @@ public static class L3SegmentFormat
             throw new InvalidDataException($"Invalid L3 segment footer magic: 0x{magic:X8}.");
         }
 
+        long directoryOffset = BinaryPrimitives.ReadInt64LittleEndian(src[0..8]);
+        int directoryCount = BinaryPrimitives.ReadInt32LittleEndian(src[8..12]);
+        long filterOffset = BinaryPrimitives.ReadInt64LittleEndian(src[12..20]);
+        int filterLength = BinaryPrimitives.ReadInt32LittleEndian(src[20..24]);
+        long totalRecordCount = BinaryPrimitives.ReadInt64LittleEndian(src[24..32]);
+        long totalByteLength = BinaryPrimitives.ReadInt64LittleEndian(src[32..40]);
+
+        if (totalByteLength < SegmentHeaderSize + FooterSize)
+        {
+            throw new InvalidDataException($"Invalid L3 footer TotalByteLength {totalByteLength}.");
+        }
+
+        long bodyEnd = totalByteLength - FooterSize;
+
+        if (directoryCount < 0 || (long)directoryCount * DirectoryEntrySize > MaxPageIndexBytes)
+        {
+            throw new InvalidDataException($"L3 footer DirectoryCount ({directoryCount}) exceeds MaxPageIndexBytes ({MaxPageIndexBytes}).");
+        }
+
+        long directoryBytes = (long)directoryCount * DirectoryEntrySize;
+        if (directoryOffset < SegmentHeaderSize ||
+            directoryOffset > bodyEnd ||
+            directoryBytes > bodyEnd - directoryOffset)
+        {
+            throw new InvalidDataException("L3 footer Directory range is out of bounds.");
+        }
+
+        if (filterLength < 0 || filterLength > MaxColdFilterBytes)
+        {
+            throw new InvalidDataException($"L3 footer FilterLength ({filterLength}) exceeds MaxColdFilterBytes ({MaxColdFilterBytes}).");
+        }
+
+        if (filterLength > 0)
+        {
+            if (filterOffset < directoryOffset + directoryBytes ||
+                filterOffset > bodyEnd ||
+                filterLength > bodyEnd - filterOffset)
+            {
+                throw new InvalidDataException("L3 footer Filter range is out of bounds.");
+            }
+        }
+        else if (filterOffset != 0)
+        {
+            throw new InvalidDataException("L3 footer FilterOffset must be 0 when FilterLength is 0.");
+        }
+
+        if (totalRecordCount < 0)
+        {
+            throw new InvalidDataException($"Invalid negative L3 footer TotalRecordCount {totalRecordCount}.");
+        }
+
         return new SegmentFooter(
-            BinaryPrimitives.ReadInt64LittleEndian(src[0..8]),
-            BinaryPrimitives.ReadInt32LittleEndian(src[8..12]),
-            BinaryPrimitives.ReadInt64LittleEndian(src[12..20]),
-            BinaryPrimitives.ReadInt32LittleEndian(src[20..24]),
-            BinaryPrimitives.ReadInt64LittleEndian(src[24..32]),
-            BinaryPrimitives.ReadInt64LittleEndian(src[32..40]),
+            directoryOffset,
+            directoryCount,
+            filterOffset,
+            filterLength,
+            totalRecordCount,
+            totalByteLength,
             src.Slice(44, 32).ToArray());
     }
 }

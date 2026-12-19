@@ -452,10 +452,65 @@ public interface IOutboxStore
 }
 
 /// <summary>
+/// Outcome of attempting to acquire a two-phase processing lease in <c>events.inbox</c>.
+/// </summary>
+public enum InboxClaimOutcome
+{
+    /// <summary>
+    /// Caller acquired the <c>Processing</c> lease with a monotonic <see cref="InboxProcessingClaim.ProcessingEpoch"/>.
+    /// </summary>
+    Acquired = 0,
+
+    /// <summary>
+    /// Event was already <c>Completed</c> for this consumer; caller should skip duplicate side effects.
+    /// </summary>
+    AlreadyCompleted = 1,
+
+    /// <summary>
+    /// Event is currently <c>Processing</c> under another unexpired lease; caller should retry later without skipping.
+    /// </summary>
+    CurrentlyInProgress = 2,
+}
+
+/// <summary>
+/// Result of <see cref="IInboxStore.TryBeginProcessingAsync"/> carrying the fenced monotonic epoch.
+/// </summary>
+/// <param name="Outcome">Claim acquisition outcome.</param>
+/// <param name="ProcessingEpoch">Monotonic fencing epoch assigned when <see cref="Outcome"/> is <see cref="InboxClaimOutcome.Acquired"/>.</param>
+public readonly record struct InboxProcessingClaim(
+    InboxClaimOutcome Outcome,
+    long ProcessingEpoch = 0);
+
+/// <summary>
+/// Transient concurrency exception thrown when an <see cref="IInboxStore"/> entry is currently held under
+/// another worker's active unexpired <c>Processing</c> lease or its monotonic <c>ProcessingEpoch</c> was lost.
+/// Callers (e.g., RabbitMQ/Kafka consumers) MUST treat this as a transient conflict (requeue/retry) rather than
+/// dead-lettering or silently deduplicating the event (<c>TECHNICAL-SPEC.md</c> §11.3, <c>R08</c>).
+/// </summary>
+public sealed class InboxLeaseConflictException : IOException
+{
+    /// <summary>
+    /// Initializes a new <see cref="InboxLeaseConflictException"/>.
+    /// </summary>
+    public InboxLeaseConflictException(string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
 /// Idempotent consumer inbox port keyed by <c>(consumer_id, event_id)</c> (<c>TECHNICAL-SPEC.md</c> §11.3, <c>R08</c>).
+/// Supports both single-phase compatible execution and crash-safe two-phase <c>Processing</c> leases with monotonic
+/// <c>ProcessingEpoch</c> fencing.
 /// </summary>
 public interface IInboxStore
 {
+    /// <summary>
+    /// Gets whether this store implements crash-safe two-phase <c>Processing</c> leases
+    /// (<see cref="TryBeginProcessingAsync"/>, <see cref="TryAbortProcessingAsync"/>, <see cref="CompleteProcessingAsync"/>).
+    /// </summary>
+    bool SupportsTwoPhaseProcessing => false;
+
     /// <summary>
     /// Atomically executes <paramref name="handler"/> and persists <c>(consumerId, eventId)</c> into <c>events.inbox</c>
     /// so duplicate deliveries produce zero duplicate business side effects.
@@ -468,7 +523,48 @@ public interface IInboxStore
         CancellationToken ct = default);
 
     /// <summary>
-    /// Checks whether <c>(consumerId, eventId)</c> has already been recorded in <c>events.inbox</c>.
+    /// Single-phase compatibility helper recording <c>(consumerId, eventId)</c> directly as completed.
+    /// Returns <see langword="true"/> if newly recorded; <see langword="false"/> if already present.
+    /// </summary>
+    ValueTask<bool> TryRecordAsync(
+        string consumerId,
+        EventId eventId,
+        CancellationToken ct = default) =>
+        TryExecuteIdempotentAsync(consumerId, eventId, static _ => ValueTask.CompletedTask, ct);
+
+    /// <summary>
+    /// Acquires (or reclaims after lease expiry) a fenced two-phase <c>Processing</c> lease for <c>(consumerId, eventId)</c>.
+    /// </summary>
+    ValueTask<InboxProcessingClaim> TryBeginProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        TimeSpan leaseDuration,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("This IInboxStore does not support two-phase processing leases.");
+
+    /// <summary>
+    /// Fenced abort removing an in-progress row ONLY when it is still in <c>Processing</c> state and matches
+    /// <paramref name="processingEpoch"/> (never deleting a newer worker's lease or a <c>Completed</c> row).
+    /// </summary>
+    ValueTask<bool> TryAbortProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        long processingEpoch,
+        CancellationToken ct = default) =>
+        ValueTask.FromResult(false);
+
+    /// <summary>
+    /// Fenced commit transitioning an in-progress row matching <paramref name="processingEpoch"/> to <c>Completed</c>.
+    /// </summary>
+    ValueTask<bool> CompleteProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        long processingEpoch,
+        CancellationToken ct = default) =>
+        ValueTask.FromResult(false);
+
+    /// <summary>
+    /// Checks whether <c>(consumerId, eventId)</c> has already been completed in <c>events.inbox</c>.
     /// </summary>
     ValueTask<bool> HasProcessedAsync(
         string consumerId,

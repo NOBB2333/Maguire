@@ -1,7 +1,8 @@
-using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using Confluent.Kafka;
+using Confluent.Kafka.Admin;
 using Maguire.Abstractions.Identifiers;
 
 namespace Maguire.Messaging.Kafka;
@@ -105,6 +106,7 @@ public interface IKafkaConsumerSession : IDisposable
 public sealed class ConfluentKafkaProducerSession : IKafkaProducerSession
 {
     private readonly IProducer<string, byte[]> _producer;
+    private int _disposed;
 
     /// <summary>
     /// Initializes a new <see cref="ConfluentKafkaProducerSession"/> enforcing idempotent <c>Acks.All</c> settings.
@@ -115,6 +117,45 @@ public sealed class ConfluentKafkaProducerSession : IKafkaProducerSession
         config.EnableIdempotence = true;
         config.Acks = Acks.All;
         _producer = new ProducerBuilder<string, byte[]>(config).Build();
+    }
+
+    /// <summary>
+    /// Idempotently creates a Kafka topic via <see cref="IAdminClient"/>.
+    /// </summary>
+    public static async ValueTask EnsureTopicExistsAsync(
+        string bootstrapServers,
+        string topic,
+        int numPartitions = 1,
+        short replicationFactor = 1,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(bootstrapServers);
+        ArgumentException.ThrowIfNullOrWhiteSpace(topic);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(numPartitions);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(replicationFactor);
+        ct.ThrowIfCancellationRequested();
+
+        using IAdminClient admin = new AdminClientBuilder(new AdminClientConfig
+        {
+            BootstrapServers = bootstrapServers.Trim(),
+        }).Build();
+
+        try
+        {
+            await admin.CreateTopicsAsync(
+            [
+                new TopicSpecification
+                {
+                    Name = topic.Trim(),
+                    NumPartitions = numPartitions,
+                    ReplicationFactor = replicationFactor,
+                },
+            ]).ConfigureAwait(false);
+        }
+        catch (CreateTopicsException ex) when (ex.Results.All(static r => r.Error.Code == ErrorCode.TopicAlreadyExists))
+        {
+            // Topic already exists.
+        }
     }
 
     /// <inheritdoc />
@@ -132,13 +173,15 @@ public sealed class ConfluentKafkaProducerSession : IKafkaProducerSession
         ReadOnlyMemory<byte> payloadUtf8Json,
         CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(topic);
         ArgumentException.ThrowIfNullOrWhiteSpace(partitionKey);
 
+        // Always encode x-maguire-event-id as unambiguous UTF-8 decimal text (zero endianness or binary/ASCII collision).
         Headers headers = new()
         {
-            { "x-maguire-event-id", BitConverter.GetBytes(eventId.Value) },
-            { "x-maguire-event-type", System.Text.Encoding.UTF8.GetBytes(eventType) },
+            { "x-maguire-event-id", Encoding.UTF8.GetBytes(eventId.Value.ToString(CultureInfo.InvariantCulture)) },
+            { "x-maguire-event-type", Encoding.UTF8.GetBytes(eventType) },
         };
 
         try
@@ -220,16 +263,39 @@ public sealed class ConfluentKafkaProducerSession : IKafkaProducerSession
     }
 
     /// <inheritdoc />
-    public void Dispose() => _producer.Dispose();
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _producer.Flush(TimeSpan.FromSeconds(5));
+        }
+        catch
+        {
+            // Ignore flush error on shutdown.
+        }
+
+        _producer.Dispose();
+    }
 }
 
 /// <summary>
 /// Production <see cref="IKafkaConsumerSession"/> backed by <c>Confluent.Kafka</c> <see cref="IConsumer{TKey,TValue}"/>
-/// configured with <c>EnableAutoCommit = false</c>.
+/// configured with <c>EnableAutoCommit = false</c>, bounded cancellable slice polling (never permanently blocking
+/// thread-pool threads), partition-assignment synchronization before <see cref="SeekAsync"/> preserving prefetched
+/// sibling-partition records, and unambiguous strict UTF-8 decimal <c>x-maguire-event-id</c> parsing.
 /// </summary>
 public sealed class ConfluentKafkaConsumerSession : IKafkaConsumerSession
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     private readonly IConsumer<string, byte[]> _consumer;
+    private readonly SemaphoreSlim _consumerGate = new(1, 1);
+    private readonly Queue<(TopicPartition Partition, KafkaConsumedRecord Record)> _prefetched = new();
     private int _disposed;
 
     /// <summary>
@@ -239,6 +305,7 @@ public sealed class ConfluentKafkaConsumerSession : IKafkaConsumerSession
     {
         ArgumentNullException.ThrowIfNull(config);
         config.EnableAutoCommit = false;
+        config.EnableAutoOffsetStore = false;
         _consumer = new ConsumerBuilder<string, byte[]>(config).Build();
     }
 
@@ -248,61 +315,97 @@ public sealed class ConfluentKafkaConsumerSession : IKafkaConsumerSession
     /// <inheritdoc />
     public void Subscribe(string topic)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(topic);
-        _consumer.Subscribe(topic);
+        _consumerGate.Wait();
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            _consumer.Subscribe(topic.Trim());
+        }
+        finally
+        {
+            _consumerGate.Release();
+        }
     }
 
     /// <inheritdoc />
-    public ValueTask<KafkaConsumedRecord?> ConsumeAsync(TimeSpan timeout, CancellationToken ct = default)
+    public async ValueTask<KafkaConsumedRecord?> ConsumeAsync(TimeSpan timeout, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ct.ThrowIfCancellationRequested();
 
-        ConsumeResult<string, byte[]>? res;
-        if (timeout <= TimeSpan.Zero)
+        await _consumerGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            res = _consumer.Consume(TimeSpan.Zero);
-        }
-        else
-        {
-            using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            if (timeout != Timeout.InfiniteTimeSpan)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (_prefetched.Count > 0)
             {
-                linked.CancelAfter(timeout);
+                return _prefetched.Dequeue().Record;
             }
 
-            try
+            bool isInfinite = timeout == Timeout.InfiniteTimeSpan;
+            Stopwatch sw = Stopwatch.StartNew();
+            while (true)
             {
-                res = _consumer.Consume(linked.Token);
+                ct.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+                TimeSpan slice;
+                if (timeout <= TimeSpan.Zero && !isInfinite)
+                {
+                    slice = TimeSpan.Zero;
+                }
+                else if (isInfinite)
+                {
+                    slice = TimeSpan.FromMilliseconds(50);
+                }
+                else
+                {
+                    TimeSpan remaining = timeout - sw.Elapsed;
+                    if (remaining <= TimeSpan.Zero && sw.Elapsed > TimeSpan.Zero)
+                    {
+                        return null;
+                    }
+
+                    slice = remaining <= TimeSpan.Zero
+                        ? TimeSpan.FromMilliseconds(1)
+                        : (remaining < TimeSpan.FromMilliseconds(50) ? remaining : TimeSpan.FromMilliseconds(50));
+                }
+
+                ConsumeResult<string, byte[]>? res;
+                try
+                {
+                    res = _consumer.Consume(slice);
+                }
+                catch (ConsumeException ex) when (IsTransientConsumeException(ex))
+                {
+                    if (!isInfinite && (timeout <= TimeSpan.Zero || sw.Elapsed >= timeout))
+                    {
+                        return null;
+                    }
+
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (res is not null && !res.IsPartitionEOF && res.Message is not null)
+                {
+                    return MapRecord(res);
+                }
+
+                if (!isInfinite && (timeout <= TimeSpan.Zero || sw.Elapsed >= timeout))
+                {
+                    return null;
+                }
+
+                await Task.Yield();
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                return ValueTask.FromResult<KafkaConsumedRecord?>(null);
-            }
         }
-
-        if (res is null || res.IsPartitionEOF)
+        finally
         {
-            return ValueTask.FromResult<KafkaConsumedRecord?>(null);
+            _consumerGate.Release();
         }
-
-        bool hasValidEventId = TryParseEventIdHeader(res.Message.Headers, out EventId eventId);
-        string eventType = "unknown";
-        if (res.Message.Headers is not null &&
-            res.Message.Headers.TryGetLastBytes("x-maguire-event-type", out byte[]? typeBytes))
-        {
-            eventType = Encoding.UTF8.GetString(typeBytes);
-        }
-
-        return ValueTask.FromResult<KafkaConsumedRecord?>(new KafkaConsumedRecord(
-            res.Topic,
-            res.Partition.Value,
-            res.Offset.Value,
-            res.Message.Key ?? string.Empty,
-            eventId,
-            eventType,
-            res.Message.Value ?? Array.Empty<byte>(),
-            hasValidEventId));
     }
 
     internal static bool TryParseEventIdHeader(Headers? headers, out EventId eventId)
@@ -313,63 +416,183 @@ public sealed class ConfluentKafkaConsumerSession : IKafkaConsumerSession
             return false;
         }
 
-        if (IsAsciiPrintableText(idBytes))
+        // Strict unambiguous UTF-8 decimal parsing (zero binary/ASCII collision or endianness ambiguity).
+        try
         {
-            string raw = Encoding.UTF8.GetString(idBytes).Trim();
-            if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long textVal) && textVal > 0)
+            string raw = StrictUtf8.GetString(idBytes).Trim();
+            if (raw.Length == 0)
+            {
+                return false;
+            }
+
+            if (long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out long textVal) && textVal > 0)
             {
                 eventId = new EventId(textVal);
                 return true;
             }
-
-            return false;
         }
-
-        if (idBytes.Length == 8)
+        catch (DecoderFallbackException)
         {
-            long binaryVal = BinaryPrimitives.ReadInt64LittleEndian(idBytes);
-            if (binaryVal > 0)
-            {
-                eventId = new EventId(binaryVal);
-                return true;
-            }
+            // Reject invalid UTF-8 / raw binary header values fail-closed.
         }
 
         return false;
     }
 
-    private static bool IsAsciiPrintableText(ReadOnlySpan<byte> bytes)
-    {
-        foreach (byte b in bytes)
-        {
-            if (b is not ((>= 0x20 and <= 0x7E) or 0x09 or 0x0A or 0x0D))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     /// <inheritdoc />
-    public ValueTask CommitOffsetAsync(KafkaConsumedRecord record, CancellationToken ct = default)
+    public async ValueTask CommitOffsetAsync(KafkaConsumedRecord record, CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(record);
         ct.ThrowIfCancellationRequested();
-        _consumer.Commit(
-        [
-            new TopicPartitionOffset(record.Topic, new Partition(record.Partition), new Offset(record.Offset + 1)),
-        ]);
-        return ValueTask.CompletedTask;
+
+        await _consumerGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            _consumer.Commit(
+            [
+                new TopicPartitionOffset(record.Topic, new Partition(record.Partition), new Offset(record.Offset + 1)),
+            ]);
+        }
+        finally
+        {
+            _consumerGate.Release();
+        }
     }
 
     /// <inheritdoc />
-    public ValueTask SeekAsync(string topic, int partition, long offset, CancellationToken ct = default)
+    public async ValueTask SeekAsync(string topic, int partition, long offset, CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(topic);
+        ArgumentOutOfRangeException.ThrowIfNegative(partition);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ct.ThrowIfCancellationRequested();
-        _consumer.Seek(new TopicPartitionOffset(topic, new Partition(partition), new Offset(offset)));
-        return ValueTask.CompletedTask;
+
+        string trimmedTopic = topic.Trim();
+        TopicPartition targetTp = new(trimmedTopic, new Partition(partition));
+
+        await _consumerGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            List<TopicPartition> assignment = await EnsurePartitionsAssignedLockedAsync(ct).ConfigureAwait(false);
+
+            bool assigned = false;
+            for (int i = 0; i < assignment.Count; i++)
+            {
+                if (assignment[i].Equals(targetTp))
+                {
+                    assigned = true;
+                    break;
+                }
+            }
+
+            if (!assigned)
+            {
+                throw new InvalidOperationException(
+                    $"Kafka partition '{trimmedTopic}[{partition}]' is not assigned to this consumer.");
+            }
+
+            PurgePrefetchedForPartitionLocked(targetTp);
+            _consumer.Seek(new TopicPartitionOffset(targetTp, new Offset(offset)));
+        }
+        finally
+        {
+            _consumerGate.Release();
+        }
+    }
+
+    private async ValueTask<List<TopicPartition>> EnsurePartitionsAssignedLockedAsync(CancellationToken ct)
+    {
+        List<TopicPartition> assignment = _consumer.Assignment;
+        Stopwatch sw = Stopwatch.StartNew();
+        while (assignment.Count == 0 && sw.Elapsed < TimeSpan.FromSeconds(15))
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            try
+            {
+                ConsumeResult<string, byte[]>? polled = _consumer.Consume(TimeSpan.FromMilliseconds(50));
+                if (polled is not null && !polled.IsPartitionEOF && polled.Message is not null)
+                {
+                    // Preserve prefetched sibling-partition records so seeking one partition never drops records on others.
+                    _prefetched.Enqueue((polled.TopicPartition, MapRecord(polled)));
+                }
+            }
+            catch (ConsumeException ex) when (IsTransientConsumeException(ex))
+            {
+                await Task.Delay(50, ct).ConfigureAwait(false);
+            }
+
+            assignment = _consumer.Assignment;
+            await Task.Yield();
+        }
+
+        if (assignment.Count == 0)
+        {
+            throw new InvalidOperationException("Kafka consumer has no assigned partitions to seek.");
+        }
+
+        return assignment;
+    }
+
+    private void PurgePrefetchedForPartitionLocked(TopicPartition targetPartition)
+    {
+        if (_prefetched.Count == 0)
+        {
+            return;
+        }
+
+        int remaining = _prefetched.Count;
+        for (int i = 0; i < remaining; i++)
+        {
+            (TopicPartition part, KafkaConsumedRecord rec) = _prefetched.Dequeue();
+            if (!part.Equals(targetPartition))
+            {
+                _prefetched.Enqueue((part, rec));
+            }
+        }
+    }
+
+    private static KafkaConsumedRecord MapRecord(ConsumeResult<string, byte[]> res)
+    {
+        bool hasValidEventId = TryParseEventIdHeader(res.Message.Headers, out EventId eventId);
+        string eventType = "unknown";
+        if (res.Message.Headers is not null &&
+            res.Message.Headers.TryGetLastBytes("x-maguire-event-type", out byte[]? typeBytes) &&
+            typeBytes is not null)
+        {
+            eventType = Encoding.UTF8.GetString(typeBytes);
+        }
+
+        return new KafkaConsumedRecord(
+            res.Topic,
+            res.Partition.Value,
+            res.Offset.Value,
+            res.Message.Key ?? string.Empty,
+            eventId,
+            eventType,
+            res.Message.Value ?? Array.Empty<byte>(),
+            hasValidEventId);
+    }
+
+    private static bool IsTransientConsumeException(ConsumeException ex)
+    {
+        if (ex.Error is null || ex.Error.IsFatal)
+        {
+            return false;
+        }
+
+        return ex.Error.Code is
+            ErrorCode.UnknownTopicOrPart or
+            ErrorCode.NotLeaderForPartition or
+            ErrorCode.LeaderNotAvailable or
+            ErrorCode.GroupCoordinatorNotAvailable or
+            ErrorCode.BrokerNotAvailable or
+            ErrorCode.Local_Transport;
     }
 
     /// <inheritdoc />
@@ -380,7 +603,24 @@ public sealed class ConfluentKafkaConsumerSession : IKafkaConsumerSession
             return;
         }
 
-        _consumer.Close();
-        _consumer.Dispose();
+        _consumerGate.Wait();
+        try
+        {
+            _prefetched.Clear();
+            try
+            {
+                _consumer.Close();
+            }
+            catch
+            {
+                // Best-effort close.
+            }
+
+            _consumer.Dispose();
+        }
+        finally
+        {
+            _consumerGate.Release();
+        }
     }
 }

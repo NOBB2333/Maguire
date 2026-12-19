@@ -13,7 +13,7 @@ namespace Maguire.Tests.Unit.Execution;
 public sealed class MqMissingEventIdDlqTests
 {
     [Fact]
-    public void Kafka_TryParseEventIdHeader_Rejects_Missing_NonNumeric_Zero_And_Negative_And_Accepts_Binary_Or_Decimal()
+    public void Kafka_TryParseEventIdHeader_Rejects_Missing_NonNumeric_Zero_Negative_And_RawBinary_And_Accepts_Unambiguous_Utf8Decimal()
     {
         Assert.False(ConfluentKafkaConsumerSession.TryParseEventIdHeader(null, out EventId missingHeadersId));
         Assert.False(missingHeadersId.IsValid);
@@ -39,15 +39,21 @@ public sealed class MqMissingEventIdDlqTests
         Confluent.Kafka.Headers negBinary = new() { { "x-maguire-event-id", BitConverter.GetBytes(-99L) } };
         Assert.False(ConfluentKafkaConsumerSession.TryParseEventIdHeader(negBinary, out _));
 
+        // Raw 8-byte binary is strictly rejected (eliminates ASCII-vs-binary collision on IDs like 0x3132333435363738).
+        byte[] binBytes = new byte[8];
+        BinaryPrimitives.WriteInt64LittleEndian(binBytes, 9876543210L);
+        Confluent.Kafka.Headers rawBinary = new() { { "x-maguire-event-id", binBytes } };
+        Assert.False(ConfluentKafkaConsumerSession.TryParseEventIdHeader(rawBinary, out _));
+
         Confluent.Kafka.Headers validText = new() { { "x-maguire-event-id", "12345678"u8.ToArray() } };
         Assert.True(ConfluentKafkaConsumerSession.TryParseEventIdHeader(validText, out EventId parsedText));
         Assert.Equal(new EventId(12345678), parsedText);
 
-        byte[] binBytes = new byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(binBytes, 9876543210L);
-        Confluent.Kafka.Headers validBinary = new() { { "x-maguire-event-id", binBytes } };
-        Assert.True(ConfluentKafkaConsumerSession.TryParseEventIdHeader(validBinary, out EventId parsedBin));
-        Assert.Equal(new EventId(9876543210L), parsedBin);
+        // Collision-prone 64-bit ID (0x3132333435363738 = 3544952156018063160) round-trips unambiguously as UTF-8 decimal.
+        const long collisionProneId = 0x3132333435363738L;
+        Confluent.Kafka.Headers utf8CollisionProne = new() { { "x-maguire-event-id", Encoding.UTF8.GetBytes(collisionProneId.ToString(System.Globalization.CultureInfo.InvariantCulture)) } };
+        Assert.True(ConfluentKafkaConsumerSession.TryParseEventIdHeader(utf8CollisionProne, out EventId parsedCollisionProne));
+        Assert.Equal(new EventId(collisionProneId), parsedCollisionProne);
     }
 
     [Fact]

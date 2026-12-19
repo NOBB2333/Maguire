@@ -720,6 +720,11 @@ public static class SqliteDatabaseMigrator
         await EnsureColumnExistsAsync(connection, "runtime_attempt", "commit_idempotency_key", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "runtime_attempt", "resulting_state", "INTEGER NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "cluster_resource_policy", "is_inherited_default", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "assets_download_checkpoint", "version", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "frontier_segment_read_lease", "lease_until_utc", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "events_inbox", "status", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "events_inbox", "processing_epoch", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "events_inbox", "lease_until_utc", "TEXT NULL", ct).ConfigureAwait(false);
 
         await using SqliteCommand idxCmd = connection.CreateCommand();
         idxCmd.CommandText = """
@@ -753,6 +758,9 @@ public static class SqliteDatabaseMigrator
             CREATE INDEX IF NOT EXISTS ix_assets_reference_run
                 ON assets_reference (tenant_id, run_id, reference_id)
                 WHERE run_id IS NOT NULL;
+
+            CREATE INDEX IF NOT EXISTS ix_frontier_segment_read_lease_seg_gen_until
+                ON frontier_segment_read_lease (segment_id, manifest_generation, lease_until_utc);
 
             UPDATE events_outbox
             SET tenant_id = (

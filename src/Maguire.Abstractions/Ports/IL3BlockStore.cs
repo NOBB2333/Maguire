@@ -250,6 +250,7 @@ public sealed record SwitchSegmentManifestRequest(
 /// <param name="ObjectKey">Object key holding the pinned generation.</param>
 /// <param name="ByteLength">Verified byte length.</param>
 /// <param name="Checksum">Verified SHA-256 checksum.</param>
+/// <param name="LeaseUntilUtc">Optional UTC expiration deadline preventing crashed readers from permanently pinning retired segments.</param>
 public sealed record SegmentReadLeaseRecord(
     long LeaseId,
     SegmentId SegmentId,
@@ -257,7 +258,8 @@ public sealed record SegmentReadLeaseRecord(
     string StoreId,
     string ObjectKey,
     long ByteLength,
-    AssetId Checksum);
+    AssetId Checksum,
+    DateTimeOffset? LeaseUntilUtc = null);
 
 /// <summary>
 /// Authoritative L2 control store for L3 segment manifests, block expansion, ordinal overrides,
@@ -322,6 +324,26 @@ public interface IL3BlockStore
     ValueTask<SegmentReadLeaseRecord?> AcquireSegmentReadLeaseAsync(
         SegmentId segmentId,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Acquires a reader lease with an explicit TTL pinning the current active manifest generation of <paramref name="segmentId"/> (<c>R16</c>).
+    /// Expired leases do not permanently block <see cref="SweepRetiredSegmentsAsync"/> after reader crashes.
+    /// </summary>
+    ValueTask<SegmentReadLeaseRecord?> AcquireSegmentReadLeaseAsync(
+        SegmentId segmentId,
+        TimeSpan leaseDuration,
+        CancellationToken ct = default) =>
+        AcquireSegmentReadLeaseAsync(segmentId, ct);
+
+    /// <summary>
+    /// Renews an active (unexpired) segment reader lease by <paramref name="leaseDuration"/>.
+    /// Returns <see langword="false"/> if the lease was already released or has already expired.
+    /// </summary>
+    ValueTask<bool> RenewSegmentReadLeaseAsync(
+        long leaseId,
+        TimeSpan leaseDuration,
+        CancellationToken ct = default) =>
+        ValueTask.FromResult(false);
 
     /// <summary>
     /// Releases a previously acquired <see cref="SegmentReadLeaseRecord"/>.

@@ -9,11 +9,14 @@ namespace Maguire.Frontier;
 
 /// <summary>
 /// Shared immutable task/request template used by <c>TemplateBlock</c> and <c>RangeBlock</c> L3 layouts
-/// (<c>TECHNICAL-SPEC.md</c> §7.4). Parameter substitution replaces <c>{id}</c> deterministically so
-/// materialized <see cref="TaskSpec"/> instances are byte-identical to <c>ExplicitTask</c>.
+/// (<c>TECHNICAL-SPEC.md</c> §7.4). Supports both single-parameter <c>{id}</c> substitution and multi-column
+/// named parameter substitution via single-pass rendering so materialized <see cref="TaskSpec"/> instances are
+/// byte-identical to <c>ExplicitTask</c>.
 /// </summary>
 public sealed record L3TaskTemplate
 {
+    private static readonly IReadOnlyList<string> DefaultParameterNames = Array.AsReadOnly(["id"]);
+
     /// <summary>
     /// Initializes a new <see cref="L3TaskTemplate"/>.
     /// </summary>
@@ -21,7 +24,8 @@ public sealed record L3TaskTemplate
         TaskSpec prototype,
         string? uriTemplate = null,
         string? businessKeyTemplate = null,
-        string? inputJsonTemplate = null)
+        string? inputJsonTemplate = null,
+        IReadOnlyList<string>? parameterNames = null)
     {
         ArgumentNullException.ThrowIfNull(prototype);
         Prototype = prototype;
@@ -29,19 +33,23 @@ public sealed record L3TaskTemplate
         BusinessKeyTemplate = businessKeyTemplate ?? prototype.BusinessKey;
         InputJsonTemplate = inputJsonTemplate ??
             (prototype.InputUtf8Json.IsEmpty ? null : Encoding.UTF8.GetString(prototype.InputUtf8Json.Span));
+        ParameterNames = ValidateParameterNames(parameterNames);
     }
 
     /// <summary>Gets the base prototype <see cref="TaskSpec"/>.</summary>
     public TaskSpec Prototype { get; }
 
-    /// <summary>Gets the optional URI template supporting <c>{id}</c> substitution.</summary>
+    /// <summary>Gets the optional URI template supporting <c>{id}</c> or named <c>{param}</c> substitution.</summary>
     public string? UriTemplate { get; }
 
-    /// <summary>Gets the optional business-key template supporting <c>{id}</c> substitution.</summary>
+    /// <summary>Gets the optional business-key template supporting <c>{id}</c> or named <c>{param}</c> substitution.</summary>
     public string? BusinessKeyTemplate { get; }
 
-    /// <summary>Gets the optional UTF-8 JSON input template supporting <c>{id}</c> substitution.</summary>
+    /// <summary>Gets the optional UTF-8 JSON input template supporting <c>{id}</c> or named <c>{param}</c> substitution.</summary>
     public string? InputJsonTemplate { get; }
+
+    /// <summary>Gets the ordered parameter names used by multi-column <c>TemplateBlock</c> substitution (defaults to <c>["id"]</c>).</summary>
+    public IReadOnlyList<string> ParameterNames { get; }
 
     /// <summary>
     /// Materializes a <see cref="TaskSpec"/> for a 64-bit numeric parameter (<c>TemplateBlock</c> or <c>RangeBlock</c>).
@@ -50,21 +58,84 @@ public sealed record L3TaskTemplate
         Materialize(numericId.ToString(CultureInfo.InvariantCulture));
 
     /// <summary>
-    /// Materializes a <see cref="TaskSpec"/> for a string parameter.
+    /// Materializes a <see cref="TaskSpec"/> for a single string parameter (substituting <c>{id}</c> or the single declared parameter name).
     /// </summary>
     public TaskSpec Materialize(string paramValue)
     {
         ArgumentNullException.ThrowIfNull(paramValue);
+        if (ParameterNames.Count == 1 && !string.Equals(ParameterNames[0], "id", StringComparison.Ordinal))
+        {
+            return Materialize([paramValue]);
+        }
 
         string? bk = BusinessKeyTemplate?.Replace("{id}", paramValue, StringComparison.Ordinal);
         ReadOnlyMemory<byte> inputBytes = InputJsonTemplate is null
             ? Prototype.InputUtf8Json
             : Encoding.UTF8.GetBytes(InputJsonTemplate.Replace("{id}", paramValue, StringComparison.Ordinal));
 
-        RequestSpec? req = Prototype.DeclarativeRequest;
-        if (req is not null && UriTemplate is not null)
+        string? formattedUri = UriTemplate?.Replace("{id}", paramValue, StringComparison.Ordinal);
+        return BuildMaterializedSpec(formattedUri, bk, inputBytes);
+    }
+
+    /// <summary>
+    /// Materializes a <see cref="TaskSpec"/> from ordered parameter values aligned with <see cref="ParameterNames"/>
+    /// using single-pass placeholder substitution.
+    /// </summary>
+    public TaskSpec Materialize(IReadOnlyList<string> orderedValues)
+    {
+        ArgumentNullException.ThrowIfNull(orderedValues);
+        if (orderedValues.Count != ParameterNames.Count)
         {
-            string formattedUri = UriTemplate.Replace("{id}", paramValue, StringComparison.Ordinal);
+            throw new ArgumentException(
+                $"Parameter value count ({orderedValues.Count}) does not match ParameterNames count ({ParameterNames.Count}).",
+                nameof(orderedValues));
+        }
+
+        for (int i = 0; i < orderedValues.Count; i++)
+        {
+            ArgumentNullException.ThrowIfNull(orderedValues[i], nameof(orderedValues));
+        }
+
+        string? bk = BusinessKeyTemplate is null
+            ? null
+            : SubstituteSinglePass(BusinessKeyTemplate, ParameterNames, orderedValues);
+        ReadOnlyMemory<byte> inputBytes = InputJsonTemplate is null
+            ? Prototype.InputUtf8Json
+            : Encoding.UTF8.GetBytes(SubstituteSinglePass(InputJsonTemplate, ParameterNames, orderedValues));
+        string? formattedUri = UriTemplate is null
+            ? null
+            : SubstituteSinglePass(UriTemplate, ParameterNames, orderedValues);
+
+        return BuildMaterializedSpec(formattedUri, bk, inputBytes);
+    }
+
+    /// <summary>
+    /// Materializes a <see cref="TaskSpec"/> from named parameter values matching <see cref="ParameterNames"/>
+    /// using single-pass placeholder substitution.
+    /// </summary>
+    public TaskSpec Materialize(IReadOnlyDictionary<string, string> namedValues)
+    {
+        ArgumentNullException.ThrowIfNull(namedValues);
+        string[] ordered = new string[ParameterNames.Count];
+        for (int i = 0; i < ParameterNames.Count; i++)
+        {
+            string name = ParameterNames[i];
+            if (!namedValues.TryGetValue(name, out string? value) || value is null)
+            {
+                throw new KeyNotFoundException($"Missing required template parameter '{name}'.");
+            }
+
+            ordered[i] = value;
+        }
+
+        return Materialize(ordered);
+    }
+
+    private TaskSpec BuildMaterializedSpec(string? formattedUri, string? businessKey, ReadOnlyMemory<byte> inputBytes)
+    {
+        RequestSpec? req = Prototype.DeclarativeRequest;
+        if (req is not null && formattedUri is not null)
+        {
             req = new RequestSpec(
                 req.Method,
                 new Uri(formattedUri, UriKind.RelativeOrAbsolute),
@@ -92,7 +163,7 @@ public sealed record L3TaskTemplate
             inputBytes,
             Prototype.LargeInputRef,
             req,
-            bk,
+            businessKey,
             Prototype.TenantId,
             Prototype.SolutionId,
             Prototype.SourceId,
@@ -104,6 +175,78 @@ public sealed record L3TaskTemplate
             Prototype.DedupPolicy,
             Prototype.RetryPolicy,
             Prototype.ParentTaskId);
+    }
+
+    private static IReadOnlyList<string> ValidateParameterNames(IReadOnlyList<string>? parameterNames)
+    {
+        if (parameterNames is null)
+        {
+            return DefaultParameterNames;
+        }
+
+        if (parameterNames.Count == 0 || parameterNames.Count > 255)
+        {
+            throw new ArgumentOutOfRangeException(nameof(parameterNames), "ParameterNames must contain between 1 and 255 names.");
+        }
+
+        string[] copy = new string[parameterNames.Count];
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        for (int i = 0; i < parameterNames.Count; i++)
+        {
+            string name = parameterNames[i];
+            ArgumentException.ThrowIfNullOrWhiteSpace(name, nameof(parameterNames));
+            string trimmed = name.Trim();
+            if (!seen.Add(trimmed))
+            {
+                throw new ArgumentException($"Duplicate template parameter name '{trimmed}'.", nameof(parameterNames));
+            }
+
+            copy[i] = trimmed;
+        }
+
+        return Array.AsReadOnly(copy);
+    }
+
+    internal static string SubstituteSinglePass(
+        string template,
+        IReadOnlyList<string> parameterNames,
+        IReadOnlyList<string> values)
+    {
+        StringBuilder sb = new(template.Length + 32);
+        int i = 0;
+        while (i < template.Length)
+        {
+            char ch = template[i];
+            if (ch == '{')
+            {
+                int close = template.IndexOf('}', i + 1);
+                if (close > i + 1)
+                {
+                    ReadOnlySpan<char> token = template.AsSpan(i + 1, close - i - 1);
+                    int matchedIndex = -1;
+                    for (int p = 0; p < parameterNames.Count; p++)
+                    {
+                        if (token.SequenceEqual(parameterNames[p].AsSpan()))
+                        {
+                            matchedIndex = p;
+                            break;
+                        }
+                    }
+
+                    if (matchedIndex >= 0)
+                    {
+                        sb.Append(values[matchedIndex]);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+
+            sb.Append(ch);
+            i++;
+        }
+
+        return sb.ToString();
     }
 }
 
@@ -126,6 +269,15 @@ public readonly record struct L3RangeDefinition
         Start = start;
         EndInclusive = endInclusive;
         Step = step;
+
+        ulong span = unchecked((ulong)endInclusive - (ulong)start);
+        ulong steps = span / (ulong)step;
+        if (steps >= (ulong)long.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(endInclusive), "RangeBlock ordinal count overflows Int64.");
+        }
+
+        Count = (long)(steps + 1UL);
     }
 
     /// <summary>Gets the inclusive start value.</summary>
@@ -138,7 +290,7 @@ public readonly record struct L3RangeDefinition
     public long Step { get; }
 
     /// <summary>Gets the exact total number of generated tasks.</summary>
-    public long Count => ((EndInclusive - Start) / Step) + 1;
+    public long Count { get; }
 
     /// <summary>Computes the parameter value for 0-based <paramref name="localOrdinal"/>.</summary>
     public long ValueAt(long localOrdinal)
@@ -149,7 +301,8 @@ public readonly record struct L3RangeDefinition
             throw new ArgumentOutOfRangeException(nameof(localOrdinal));
         }
 
-        return Start + (localOrdinal * Step);
+        ulong delta = checked((ulong)localOrdinal * (ulong)Step);
+        return unchecked((long)((ulong)Start + delta));
     }
 }
 
@@ -162,6 +315,19 @@ internal static class L3BinaryCodec
         WriteOptionalString(w, template.UriTemplate);
         WriteOptionalString(w, template.BusinessKeyTemplate);
         WriteOptionalString(w, template.InputJsonTemplate);
+
+        bool isDefaultSingleId = template.ParameterNames.Count == 1 &&
+                                 string.Equals(template.ParameterNames[0], "id", StringComparison.Ordinal);
+        if (!isDefaultSingleId)
+        {
+            WriteByte(w, 1); // Extended parameter-names trailer version 1
+            WriteByte(w, checked((byte)template.ParameterNames.Count));
+            for (int i = 0; i < template.ParameterNames.Count; i++)
+            {
+                WriteString(w, template.ParameterNames[i]);
+            }
+        }
+
         return w.WrittenSpan.ToArray();
     }
 
@@ -172,7 +338,32 @@ internal static class L3BinaryCodec
         string? uriTpl = ReadOptionalString(data, ref pos);
         string? bkTpl = ReadOptionalString(data, ref pos);
         string? inputTpl = ReadOptionalString(data, ref pos);
-        return new L3TaskTemplate(proto, uriTpl, bkTpl, inputTpl);
+
+        IReadOnlyList<string>? paramNames = null;
+        if (pos < data.Length)
+        {
+            byte extVersion = ReadByte(data, ref pos);
+            if (extVersion != 1)
+            {
+                throw new InvalidDataException($"Unsupported L3TaskTemplate extension version {extVersion}.");
+            }
+
+            int paramCount = ReadByte(data, ref pos);
+            if (paramCount <= 0 || (long)paramCount * 4L > data.Length - pos)
+            {
+                throw new InvalidDataException($"Invalid L3TaskTemplate parameter count {paramCount}.");
+            }
+
+            string[] names = new string[paramCount];
+            for (int i = 0; i < paramCount; i++)
+            {
+                names[i] = ReadString(data, ref pos);
+            }
+
+            paramNames = names;
+        }
+
+        return new L3TaskTemplate(proto, uriTpl, bkTpl, inputTpl, paramNames);
     }
 
     internal static byte[] SerializeRangePayload(in L3RangeDefinition range)
@@ -213,8 +404,24 @@ internal static class L3BinaryCodec
 
     internal static TaskSpec[] DeserializeExplicitPage(ReadOnlySpan<byte> pageData)
     {
+        if (pageData.Length < 4)
+        {
+            throw new InvalidDataException("ExplicitTask page is truncated.");
+        }
+
         int count = BinaryPrimitives.ReadInt32LittleEndian(pageData[0..4]);
-        int tableBytes = 4 + ((count + 1) * 4);
+        if (count < 0)
+        {
+            throw new InvalidDataException($"Invalid ExplicitTask page item count {count}.");
+        }
+
+        long tableBytesLong = 4L + (((long)count + 1L) * 4L);
+        if (tableBytesLong > pageData.Length)
+        {
+            throw new InvalidDataException("ExplicitTask page offset table exceeds page bounds.");
+        }
+
+        int tableBytes = (int)tableBytesLong;
         ReadOnlySpan<byte> arena = pageData[tableBytes..];
 
         TaskSpec[] result = new TaskSpec[count];
@@ -222,6 +429,11 @@ internal static class L3BinaryCodec
         {
             int start = BinaryPrimitives.ReadInt32LittleEndian(pageData.Slice(4 + (i * 4), 4));
             int end = BinaryPrimitives.ReadInt32LittleEndian(pageData.Slice(4 + ((i + 1) * 4), 4));
+            if (start < 0 || end < start || end > arena.Length)
+            {
+                throw new InvalidDataException($"ExplicitTask page item {i} slice [{start}, {end}) is out of bounds.");
+            }
+
             int pos = 0;
             result[i] = ReadTaskSpec(arena.Slice(start, end - start), ref pos);
         }
@@ -263,12 +475,65 @@ internal static class L3BinaryCodec
         return page;
     }
 
+    internal static byte[] SerializeMultiColumnTemplatePage(
+        IReadOnlyList<IReadOnlyList<string>> parameterRows,
+        int expectedColumnCount)
+    {
+        if (expectedColumnCount is <= 0 or > 255)
+        {
+            throw new ArgumentOutOfRangeException(nameof(expectedColumnCount), "ExpectedColumnCount must be in [1, 255].");
+        }
+
+        ArrayBufferWriter<byte> arena = new(parameterRows.Count * expectedColumnCount * 16);
+        int[] offsets = new int[parameterRows.Count + 1];
+        for (int i = 0; i < parameterRows.Count; i++)
+        {
+            IReadOnlyList<string> row = parameterRows[i];
+            if (row.Count != expectedColumnCount)
+            {
+                throw new ArgumentException(
+                    $"Multi-column template row {i} has {row.Count} values; expected {expectedColumnCount}.",
+                    nameof(parameterRows));
+            }
+
+            offsets[i] = arena.WrittenCount;
+            WriteByte(arena, checked((byte)expectedColumnCount));
+            for (int c = 0; c < expectedColumnCount; c++)
+            {
+                ArgumentNullException.ThrowIfNull(row[c], nameof(parameterRows));
+                WriteString(arena, row[c]);
+            }
+        }
+
+        offsets[parameterRows.Count] = arena.WrittenCount;
+        byte[] body = BuildOffsetTablePage(parameterRows.Count, offsets, arena.WrittenSpan);
+        byte[] page = new byte[1 + body.Length];
+        page[0] = 2; // Multi-column named parameter row mode
+        body.CopyTo(page.AsSpan(1));
+        return page;
+    }
+
     internal static TaskSpec[] DeserializeTemplatePage(ReadOnlySpan<byte> pageData, L3TaskTemplate template)
     {
+        if (pageData.Length < 1)
+        {
+            throw new InvalidDataException("TemplateBlock page is empty.");
+        }
+
         byte mode = pageData[0];
         if (mode == 0)
         {
+            if (pageData.Length < 5)
+            {
+                throw new InvalidDataException("Numeric TemplateBlock page header is truncated.");
+            }
+
             int count = BinaryPrimitives.ReadInt32LittleEndian(pageData[1..5]);
+            if (count < 0 || 5L + ((long)count * 8L) > pageData.Length)
+            {
+                throw new InvalidDataException($"Invalid Numeric TemplateBlock page count {count}.");
+            }
+
             TaskSpec[] result = new TaskSpec[count];
             for (int i = 0; i < count; i++)
             {
@@ -282,8 +547,24 @@ internal static class L3BinaryCodec
         if (mode == 1)
         {
             ReadOnlySpan<byte> body = pageData[1..];
+            if (body.Length < 4)
+            {
+                throw new InvalidDataException("String TemplateBlock page header is truncated.");
+            }
+
             int count = BinaryPrimitives.ReadInt32LittleEndian(body[0..4]);
-            int tableBytes = 4 + ((count + 1) * 4);
+            if (count < 0)
+            {
+                throw new InvalidDataException($"Invalid String TemplateBlock page count {count}.");
+            }
+
+            long tableBytesLong = 4L + (((long)count + 1L) * 4L);
+            if (tableBytesLong > body.Length)
+            {
+                throw new InvalidDataException("String TemplateBlock page offset table exceeds bounds.");
+            }
+
+            int tableBytes = (int)tableBytesLong;
             ReadOnlySpan<byte> arena = body[tableBytes..];
 
             TaskSpec[] result = new TaskSpec[count];
@@ -291,8 +572,68 @@ internal static class L3BinaryCodec
             {
                 int start = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(4 + (i * 4), 4));
                 int end = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(4 + ((i + 1) * 4), 4));
+                if (start < 0 || end < start || end > arena.Length)
+                {
+                    throw new InvalidDataException($"String TemplateBlock item {i} slice [{start}, {end}) is out of bounds.");
+                }
+
                 string param = Encoding.UTF8.GetString(arena.Slice(start, end - start));
                 result[i] = template.Materialize(param);
+            }
+
+            return result;
+        }
+
+        if (mode == 2)
+        {
+            ReadOnlySpan<byte> body = pageData[1..];
+            if (body.Length < 4)
+            {
+                throw new InvalidDataException("Multi-column TemplateBlock page header is truncated.");
+            }
+
+            int count = BinaryPrimitives.ReadInt32LittleEndian(body[0..4]);
+            if (count < 0)
+            {
+                throw new InvalidDataException($"Invalid Multi-column TemplateBlock page count {count}.");
+            }
+
+            long tableBytesLong = 4L + (((long)count + 1L) * 4L);
+            if (tableBytesLong > body.Length)
+            {
+                throw new InvalidDataException("Multi-column TemplateBlock page offset table exceeds bounds.");
+            }
+
+            int tableBytes = (int)tableBytesLong;
+            ReadOnlySpan<byte> arena = body[tableBytes..];
+
+            TaskSpec[] result = new TaskSpec[count];
+            int expectedColumns = template.ParameterNames.Count;
+            string[] rowValues = new string[expectedColumns];
+            for (int i = 0; i < count; i++)
+            {
+                int start = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(4 + (i * 4), 4));
+                int end = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(4 + ((i + 1) * 4), 4));
+                if (start < 0 || end < start || end > arena.Length)
+                {
+                    throw new InvalidDataException($"Multi-column TemplateBlock row {i} slice [{start}, {end}) is out of bounds.");
+                }
+
+                ReadOnlySpan<byte> rowSpan = arena.Slice(start, end - start);
+                int rowPos = 0;
+                int colCount = ReadByte(rowSpan, ref rowPos);
+                if (colCount != expectedColumns)
+                {
+                    throw new InvalidDataException(
+                        $"Multi-column TemplateBlock row {i} column count ({colCount}) does not match template ParameterNames count ({expectedColumns}).");
+                }
+
+                for (int c = 0; c < colCount; c++)
+                {
+                    rowValues[c] = ReadString(rowSpan, ref rowPos);
+                }
+
+                result[i] = template.Materialize(rowValues);
             }
 
             return result;
@@ -372,7 +713,7 @@ internal static class L3BinaryCodec
             templateOffset = 4;
         }
 
-        if (sharedTemplateLen <= 0 || templateOffset + sharedTemplateLen + 4 > pageData.Length)
+        if (sharedTemplateLen <= 0 || (long)templateOffset + sharedTemplateLen + 4L > pageData.Length)
         {
             throw new InvalidDataException($"Invalid PackedSpecPage shared template length {sharedTemplateLen}.");
         }
@@ -388,12 +729,13 @@ internal static class L3BinaryCodec
             throw new InvalidDataException($"Invalid PackedSpecPage item count {count}.");
         }
 
-        int tableBytes = 4 + ((count + 1) * 4);
-        if (tableBytes > body.Length)
+        long tableBytesLong = 4L + (((long)count + 1L) * 4L);
+        if (tableBytesLong > body.Length)
         {
             throw new InvalidDataException("PackedSpecPage offset table exceeds page bounds.");
         }
 
+        int tableBytes = (int)tableBytesLong;
         ReadOnlySpan<byte> arena = body[tableBytes..];
 
         TaskSpec[] result = new TaskSpec[count];
@@ -752,11 +1094,21 @@ internal static class L3BinaryCodec
             targetPath);
 
         int headerCount = ReadInt32(d, ref pos);
+        if (headerCount < 0 || (long)headerCount * 8L > d.Length - pos)
+        {
+            throw new InvalidDataException($"Invalid RequestSpec header count {headerCount} for remaining payload ({d.Length - pos} bytes).");
+        }
+
         Dictionary<string, IReadOnlyList<string>> headers = new(headerCount, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < headerCount; i++)
         {
             string key = ReadString(d, ref pos);
             int valCount = ReadInt32(d, ref pos);
+            if (valCount < 0 || (long)valCount * 4L > d.Length - pos)
+            {
+                throw new InvalidDataException($"Invalid RequestSpec header value count {valCount} for remaining payload ({d.Length - pos} bytes).");
+            }
+
             string[] vals = new string[valCount];
             for (int j = 0; j < valCount; j++)
             {
@@ -849,6 +1201,11 @@ internal static class L3BinaryCodec
             case RequestBodyKind.FormUrlEncoded:
             {
                 int count = ReadInt32(d, ref pos);
+                if (count < 0 || (long)count * 8L > d.Length - pos)
+                {
+                    throw new InvalidDataException($"Invalid FormUrlEncoded field count {count} for remaining payload ({d.Length - pos} bytes).");
+                }
+
                 KeyValuePair<string, string>[] fields = new KeyValuePair<string, string>[count];
                 for (int i = 0; i < count; i++)
                 {
@@ -940,7 +1297,15 @@ internal static class L3BinaryCodec
         w.Advance(1);
     }
 
-    private static byte ReadByte(ReadOnlySpan<byte> d, ref int pos) => d[pos++];
+    private static byte ReadByte(ReadOnlySpan<byte> d, ref int pos)
+    {
+        if (pos < 0 || d.Length - pos < 1)
+        {
+            throw new InvalidDataException("Unexpected end of L3 binary payload while reading Byte.");
+        }
+
+        return d[pos++];
+    }
 
     private static void WriteInt32(ArrayBufferWriter<byte> w, int v)
     {
@@ -951,6 +1316,11 @@ internal static class L3BinaryCodec
 
     private static int ReadInt32(ReadOnlySpan<byte> d, ref int pos)
     {
+        if (pos < 0 || d.Length - pos < 4)
+        {
+            throw new InvalidDataException("Unexpected end of L3 binary payload while reading Int32.");
+        }
+
         int v = BinaryPrimitives.ReadInt32LittleEndian(d.Slice(pos, 4));
         pos += 4;
         return v;
@@ -965,6 +1335,11 @@ internal static class L3BinaryCodec
 
     private static long ReadInt64(ReadOnlySpan<byte> d, ref int pos)
     {
+        if (pos < 0 || d.Length - pos < 8)
+        {
+            throw new InvalidDataException("Unexpected end of L3 binary payload while reading Int64.");
+        }
+
         long v = BinaryPrimitives.ReadInt64LittleEndian(d.Slice(pos, 8));
         pos += 8;
         return v;
@@ -979,6 +1354,11 @@ internal static class L3BinaryCodec
 
     private static double ReadDouble(ReadOnlySpan<byte> d, ref int pos)
     {
+        if (pos < 0 || d.Length - pos < 8)
+        {
+            throw new InvalidDataException("Unexpected end of L3 binary payload while reading Double.");
+        }
+
         double v = BinaryPrimitives.ReadDoubleLittleEndian(d.Slice(pos, 8));
         pos += 8;
         return v;
@@ -1028,6 +1408,11 @@ internal static class L3BinaryCodec
     private static byte[] ReadBytes(ReadOnlySpan<byte> d, ref int pos)
     {
         int len = ReadInt32(d, ref pos);
+        if (len < 0 || len > d.Length - pos)
+        {
+            throw new InvalidDataException($"Invalid L3 byte-array length {len} for remaining payload ({d.Length - pos} bytes).");
+        }
+
         if (len == 0)
         {
             return [];
@@ -1053,6 +1438,11 @@ internal static class L3BinaryCodec
     private static string ReadString(ReadOnlySpan<byte> d, ref int pos)
     {
         int len = ReadInt32(d, ref pos);
+        if (len < 0 || len > d.Length - pos)
+        {
+            throw new InvalidDataException($"Invalid L3 UTF-8 string byte length {len} for remaining payload ({d.Length - pos} bytes).");
+        }
+
         if (len == 0)
         {
             return string.Empty;

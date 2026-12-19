@@ -235,6 +235,18 @@ public sealed class OutboxInboxWebhookR08IntegrationTests
         EventId eventId,
         CancellationToken ct)
     {
+        if (store is PostgresDeliveryStore)
+        {
+            // PostgresDeliveryStore uses authoritative PG clock_timestamp() for available_at; wait past the 50ms test backoff.
+            OutboxEventRecord? pgRec = await store.GetEventAsync(eventId, ct);
+            if (pgRec is not null && pgRec.DeliveryState == OutboxDeliveryState.RetryWait)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(80), ct);
+            }
+
+            return;
+        }
+
         OutboxEventRecord? record = await store.GetEventAsync(eventId, ct);
         DateTimeOffset floor = DateTimeOffset.UtcNow;
         if (record is not null && record.AvailableAtUtc > floor)

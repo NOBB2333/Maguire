@@ -425,13 +425,17 @@ public sealed class Round9AdversarialDeliveryAndPolicyTests
                 return new DeliveryResult(true, false);
             });
 
+            TimeSpan claimLease = backend == StoreBackend.PostgreSql
+                ? TimeSpan.FromMilliseconds(200)
+                : TimeSpan.FromSeconds(30);
+
             OutboxDispatcher dispatcher1 = new(outbox, subs, [transport], new OutboxDispatcherOptions
             {
                 MaxAttempts = 3,
                 BaseRetryDelay = TimeSpan.FromMilliseconds(10),
                 MaxRetryDelay = TimeSpan.FromMilliseconds(20),
                 MaxJitter = TimeSpan.Zero,
-                ClaimLeaseDuration = TimeSpan.FromSeconds(30),
+                ClaimLeaseDuration = claimLease,
                 TimeProvider = clock,
             });
             OutboxDispatcher dispatcher2 = new(outbox, subs, [transport], new OutboxDispatcherOptions
@@ -440,7 +444,7 @@ public sealed class Round9AdversarialDeliveryAndPolicyTests
                 BaseRetryDelay = TimeSpan.FromMilliseconds(10),
                 MaxRetryDelay = TimeSpan.FromMilliseconds(20),
                 MaxJitter = TimeSpan.Zero,
-                ClaimLeaseDuration = TimeSpan.FromSeconds(30),
+                ClaimLeaseDuration = claimLease,
                 TimeProvider = clock,
             });
 
@@ -453,8 +457,15 @@ public sealed class Round9AdversarialDeliveryAndPolicyTests
             Assert.Equal(OutboxDeliveryState.InFlight, mid1.DeliveryState);
             Assert.Equal(1, mid1.ClaimEpoch);
 
-            // Advance clock +31s -> Round 2 reclaims (claim_epoch == 2) and succeeds!
-            clock.Advance(TimeSpan.FromSeconds(31));
+            // Wait/advance past lease -> Round 2 reclaims (claim_epoch == 2) and succeeds!
+            if (backend == StoreBackend.PostgreSql)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(300), ct);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromSeconds(31));
+            }
             OutboxDispatchSummary round2Summary = await dispatcher2.DispatchDueOnceAsync(ct);
             Assert.Equal(1, round2Summary.Claimed);
             Assert.Equal(1, round2Summary.Succeeded);
@@ -507,7 +518,15 @@ public sealed class Round9AdversarialDeliveryAndPolicyTests
 
             OutboxDispatchSummary n1 = await normalDispatcher.DispatchDueOnceAsync(ct);
             Assert.Equal(1, n1.Retrying);
-            clock.Advance(TimeSpan.FromSeconds(1));
+            if (backend == StoreBackend.PostgreSql)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(40), ct);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+            }
+
             OutboxDispatchSummary n2 = await normalDispatcher.DispatchDueOnceAsync(ct);
             Assert.Equal(1, n2.DeadLettered);
             Assert.Equal(OutboxDeliveryState.DeadLetter, (await outbox.GetEventAsync(evRetryId, ct))!.DeliveryState);

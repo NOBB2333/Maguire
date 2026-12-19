@@ -21,6 +21,8 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
     private readonly PlaywrightTransportOptions _options;
     private readonly IBrowserSessionTracker _sessionTracker;
     private readonly bool _ownsProvider;
+    private readonly SemaphoreSlim _proxyGate = new(1, 1);
+    private PlaywrightEgressProxy? _egressProxy;
     private long _totalMeteredSubrequests;
     private long _totalBlockedSubrequests;
     private bool _disposed;
@@ -57,6 +59,45 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
     /// </summary>
     public long TotalBlockedSubrequests => Interlocked.Read(ref _totalBlockedSubrequests);
 
+    /// <summary>
+    /// Probes whether the Chromium browser executable is installed and available on disk without faking execution.
+    /// </summary>
+    public ValueTask<BrowserAvailabilityProbeResult> ProbeBrowserAvailabilityAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _browserProvider.ProbeBrowserAvailabilityAsync(ct);
+    }
+
+    /// <summary>
+    /// Lazily starts and returns the embedded pure-BCL loopback validating HTTP/CONNECT egress proxy.
+    /// </summary>
+    public async ValueTask<PlaywrightEgressProxy> GetOrStartEgressProxyAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (Volatile.Read(ref _egressProxy) is PlaywrightEgressProxy existing)
+        {
+            return existing;
+        }
+
+        await _proxyGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (Volatile.Read(ref _egressProxy) is PlaywrightEgressProxy started)
+            {
+                return started;
+            }
+
+            PlaywrightEgressProxy proxy = new(_resourceGovernor, _options.DnsResolver);
+            Volatile.Write(ref _egressProxy, proxy);
+            return proxy;
+        }
+        finally
+        {
+            _proxyGate.Release();
+        }
+    }
+
     /// <inheritdoc />
     public async ValueTask<TransportResponse> SendAsync(
         PreparedRequest request,
@@ -83,7 +124,8 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
             request.ResolvedUri,
             _options.AllowedLoopbackAuthorities,
             _options.EnforceSsrfProtection,
-            ct).ConfigureAwait(false);
+            ct,
+            _options.DnsResolver).ConfigureAwait(false);
         if (!allowed)
         {
             throw new UnauthorizedAccessException(reason ?? $"Target URI '{request.ResolvedUri}' is blocked.");
@@ -97,15 +139,40 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
             .ConfigureAwait(false);
 
         string isolationKey = $"{effectiveTenant.Value}:{context.Target.AuthorizationScope}:{context.SessionId ?? Guid.NewGuid().ToString("N")}";
+        PlaywrightProxySessionLease? proxyLease = null;
         IPlaywrightBrowserSession session;
         try
         {
+            if (_browserProvider.UsesEgressProxy)
+            {
+                PlaywrightEgressProxy proxy = await GetOrStartEgressProxyAsync(ct).ConfigureAwait(false);
+                PlaywrightProxySessionPolicy proxyPolicy = new(
+                    context.Target,
+                    context.Worker,
+                    effectiveTenant,
+                    context.SolutionId ?? SolutionId.Create("default"),
+                    context.SpiderId ?? SpiderId.Create("playwright"),
+                    context.RunId ?? RunId.FromInt64(1),
+                    _options.AllowedLoopbackAuthorities,
+                    _options.EnforceSsrfProtection,
+                    request.Spec.Timeout > TimeSpan.Zero ? request.Spec.Timeout : _options.OverallDeadline,
+                    context.MaxResponseBytes > 0 ? context.MaxResponseBytes : _options.DefaultMaxResponseBytes,
+                    TryTakePreAcquiredPrimaryPermit: context.TryTakePreAcquiredPrimaryPermit,
+                    TryConsumePreAcquiredPrimaryPermit: context.TryConsumePreAcquiredPrimaryPermit,
+                    OnMetered: () => Interlocked.Increment(ref _totalMeteredSubrequests));
+
+                proxyLease = proxy.RegisterSession(
+                    proxyPolicy,
+                    onBlocked: _ => Interlocked.Increment(ref _totalBlockedSubrequests));
+            }
+
             session = await _browserProvider
-                .CreateIsolatedSessionAsync(isolationKey, ct)
+                .CreateIsolatedSessionAsync(isolationKey, proxyLease, ct)
                 .ConfigureAwait(false);
         }
         catch
         {
+            proxyLease?.Dispose();
             _sessionTracker.RecordCreateFailure();
             throw;
         }
@@ -128,10 +195,11 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
                 ? request.Spec.Timeout
                 : _options.NavigationTimeout;
 
+            bool proxyOwnsHttpMetering = proxyLease is not null;
             navResult = await session.NavigateAsync(
                 request.ResolvedUri,
                 request.EffectiveHeaders,
-                (routeReq, routeCt) => EvaluateAndMeterRouteAsync(routeReq, context, effectiveTenant, routeCt),
+                (routeReq, routeCt) => EvaluateAndMeterRouteAsync(routeReq, context, effectiveTenant, proxyOwnsHttpMetering, routeCt),
                 navTimeout,
                 ct).ConfigureAwait(false);
         }
@@ -148,6 +216,7 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
             }
             finally
             {
+                proxyLease?.Dispose();
                 sessionRegistration.Dispose();
             }
         }
@@ -163,7 +232,8 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
             navResult.FinalUri,
             _options.AllowedLoopbackAuthorities,
             _options.EnforceSsrfProtection,
-            ct).ConfigureAwait(false);
+            ct,
+            _options.DnsResolver).ConfigureAwait(false);
         if (!finalAllowed)
         {
             Interlocked.Increment(ref _totalBlockedSubrequests);
@@ -207,6 +277,12 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
         }
 
         _disposed = true;
+        PlaywrightEgressProxy? proxy = Interlocked.Exchange(ref _egressProxy, null);
+        if (proxy is not null)
+        {
+            await proxy.DisposeAsync().ConfigureAwait(false);
+        }
+
         if (_ownsProvider)
         {
             await _browserProvider.DisposeAsync().ConfigureAwait(false);
@@ -217,6 +293,7 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
         PlaywrightRouteRequest routeRequest,
         TransportContext context,
         TenantId effectiveTenant,
+        bool proxyOwnsHttpMetering,
         CancellationToken ct)
     {
         if (!Uri.TryCreate(routeRequest.Url, UriKind.Absolute, out Uri? subUri))
@@ -256,11 +333,20 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
             subUri,
             _options.AllowedLoopbackAuthorities,
             _options.EnforceSsrfProtection,
-            ct).ConfigureAwait(false);
+            ct,
+            _options.DnsResolver).ConfigureAwait(false);
         if (!allowed)
         {
             Interlocked.Increment(ref _totalBlockedSubrequests);
             return new PlaywrightRouteDecision(false, DenialReason: reason);
+        }
+
+        // U3-01: Single-authoritative HTTP permit metering! When PlaywrightEgressProxy is bound to this
+        // browser context, the proxy acquires/consumes the exact single HTTP permit per physical egress request
+        // (eliminating nested routeInterceptor -> proxy double-metering self-deadlock under MaxConcurrency = 1).
+        if (proxyOwnsHttpMetering)
+        {
+            return new PlaywrightRouteDecision(true);
         }
 
         // A04 P0: Every physical browser document & subresource request acquires its own governor HTTP permit

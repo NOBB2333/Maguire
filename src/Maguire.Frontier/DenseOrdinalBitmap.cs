@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.IO.Hashing;
 using System.Numerics;
 
 namespace Maguire.Frontier;
@@ -8,6 +10,11 @@ namespace Maguire.Frontier;
 /// </summary>
 public sealed class DenseOrdinalBitmap
 {
+    private const ulong Magic = 0x314D424F5547414DUL; // "MAGUOBM1"
+    private const int FormatVersion = 1;
+    private const int HeaderBytes = 8 + 4 + 8; // magic(8) + version(4) + capacity(8)
+    private const int TrailerBytes = 4; // crc32
+
     private readonly ulong[] _words;
 
     /// <summary>
@@ -17,14 +24,20 @@ public sealed class DenseOrdinalBitmap
     public DenseOrdinalBitmap(long capacity)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
-        long wordCountLong = (capacity + 63) >> 6;
-        if (wordCountLong > int.MaxValue)
+        ulong wordCountU = ((ulong)capacity + 63UL) / 64UL;
+        if (wordCountU > int.MaxValue)
         {
             throw new ArgumentOutOfRangeException(nameof(capacity), "Bitmap word count exceeds array limits.");
         }
 
         Capacity = capacity;
-        _words = new ulong[(int)wordCountLong];
+        _words = new ulong[(int)wordCountU];
+    }
+
+    private DenseOrdinalBitmap(long capacity, ulong[] words)
+    {
+        Capacity = capacity;
+        _words = words;
     }
 
     /// <summary>
@@ -145,6 +158,114 @@ public sealed class DenseOrdinalBitmap
         }
 
         return total;
+    }
+
+    /// <summary>
+    /// Serializes this bitmap into a portable little-endian binary payload protected by a trailing CRC-32 checksum.
+    /// </summary>
+    public byte[] Serialize()
+    {
+        int payloadByteLength = checked(_words.Length * sizeof(ulong));
+        int totalLength = checked(HeaderBytes + payloadByteLength + TrailerBytes);
+        byte[] buffer = new byte[totalLength];
+        Span<byte> span = buffer.AsSpan();
+
+        BinaryPrimitives.WriteUInt64LittleEndian(span[..8], Magic);
+        BinaryPrimitives.WriteInt32LittleEndian(span[8..12], FormatVersion);
+        BinaryPrimitives.WriteInt64LittleEndian(span[12..20], Capacity);
+
+        int offset = HeaderBytes;
+        for (int i = 0; i < _words.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(offset, 8), Volatile.Read(ref _words[i]));
+            offset += 8;
+        }
+
+        uint crc = Crc32.HashToUInt32(span[..offset]);
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(offset, 4), crc);
+        return buffer;
+    }
+
+    /// <summary>
+    /// Deserializes and cryptographically/structurally validates a portable <see cref="DenseOrdinalBitmap"/> payload,
+    /// enforcing overflow-safe capacity bounds, CRC-32 integrity, and zero out-of-range tail bits.
+    /// </summary>
+    public static DenseOrdinalBitmap Deserialize(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < HeaderBytes + TrailerBytes)
+        {
+            throw new InvalidDataException("DenseOrdinalBitmap payload is truncated.");
+        }
+
+        ulong magic = BinaryPrimitives.ReadUInt64LittleEndian(data[..8]);
+        if (magic != Magic)
+        {
+            throw new InvalidDataException("DenseOrdinalBitmap magic header mismatch.");
+        }
+
+        int version = BinaryPrimitives.ReadInt32LittleEndian(data[8..12]);
+        if (version != FormatVersion)
+        {
+            throw new InvalidDataException($"Unsupported DenseOrdinalBitmap format version {version}.");
+        }
+
+        long capacity = BinaryPrimitives.ReadInt64LittleEndian(data[12..20]);
+        if (capacity <= 0)
+        {
+            throw new InvalidDataException($"Invalid non-positive DenseOrdinalBitmap capacity {capacity}.");
+        }
+
+        int payloadBytesAvailable = data.Length - HeaderBytes - TrailerBytes;
+        if (payloadBytesAvailable < 0 || (payloadBytesAvailable % sizeof(ulong)) != 0)
+        {
+            throw new InvalidDataException("DenseOrdinalBitmap payload byte alignment is invalid.");
+        }
+
+        // Overflow-safe validation against crafted huge capacity values (e.g., long.MaxValue).
+        ulong wordCountU = ((ulong)capacity + 63UL) / 64UL;
+        if (wordCountU > (ulong)(payloadBytesAvailable / sizeof(ulong)))
+        {
+            throw new InvalidDataException(
+                $"DenseOrdinalBitmap capacity ({capacity}) exceeds available payload size ({payloadBytesAvailable} bytes).");
+        }
+
+        int expectedWordCount = (int)wordCountU;
+        int expectedTotalLength = HeaderBytes + (expectedWordCount * sizeof(ulong)) + TrailerBytes;
+        if (data.Length != expectedTotalLength)
+        {
+            throw new InvalidDataException(
+                $"DenseOrdinalBitmap payload length {data.Length} does not match expected length {expectedTotalLength}.");
+        }
+
+        int payloadEnd = data.Length - TrailerBytes;
+        uint storedCrc = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(payloadEnd, 4));
+        uint computedCrc = Crc32.HashToUInt32(data[..payloadEnd]);
+        if (storedCrc != computedCrc)
+        {
+            throw new InvalidDataException(
+                $"DenseOrdinalBitmap CRC-32 checksum mismatch: expected 0x{storedCrc:X8}, computed 0x{computedCrc:X8}.");
+        }
+
+        ulong[] words = new ulong[expectedWordCount];
+        int offset = HeaderBytes;
+        for (int i = 0; i < words.Length; i++)
+        {
+            words[i] = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(offset, 8));
+            offset += 8;
+        }
+
+        // Reject dirty out-of-range tail bits in the final word so PopCount remains exact.
+        int remainderBits = (int)(capacity & 63);
+        if (remainderBits != 0 && words.Length > 0)
+        {
+            ulong validMask = (1UL << remainderBits) - 1UL;
+            if ((words[^1] & ~validMask) != 0)
+            {
+                throw new InvalidDataException("DenseOrdinalBitmap contains set bits beyond Capacity.");
+            }
+        }
+
+        return new DenseOrdinalBitmap(capacity, words);
     }
 
     private void ValidateOrdinal(long ordinal)

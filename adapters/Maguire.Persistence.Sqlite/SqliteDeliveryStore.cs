@@ -15,19 +15,24 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
     private static readonly TimeSpan ClaimLeaseDuration = TimeSpan.FromSeconds(30);
 
     private readonly string _connectionString;
+    private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private bool _disposed;
 
     /// <summary>
     /// Initializes a new <see cref="SqliteDeliveryStore"/>.
     /// </summary>
-    public SqliteDeliveryStore(string connectionString)
+    public SqliteDeliveryStore(string connectionString, TimeProvider? timeProvider = null)
     {
         _connectionString = SqliteDatabaseMigrator.NormalizeWalConnectionString(connectionString);
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <inheritdoc />
     public bool SupportsPerSubscriptionTracking => true;
+
+    /// <inheritdoc />
+    public bool SupportsTwoPhaseProcessing => true;
 
     /// <summary>
     /// Applies idempotent Schema V10 WAL migrations.
@@ -56,7 +61,6 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(eventType);
-        string nowIso = FormatIso(DateTimeOffset.UtcNow);
         string? explicitTenant = tenantId is { } t && !string.IsNullOrWhiteSpace(t.Value)
             ? t.Value
             : null;
@@ -66,6 +70,7 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
             await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            string nowIso = FormatIso(_timeProvider.GetUtcNow());
 
             string? runTenantId = null;
             await using (SqliteCommand runCmd = conn.CreateCommand())
@@ -891,36 +896,321 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
         ArgumentNullException.ThrowIfNull(handler);
 
+        string trimmed = consumerId.Trim();
+        InboxProcessingClaim claim = await TryBeginProcessingAsync(trimmed, eventId, ClaimLeaseDuration, ct)
+            .ConfigureAwait(false);
+
+        if (claim.Outcome == InboxClaimOutcome.AlreadyCompleted)
+        {
+            return false;
+        }
+
+        if (claim.Outcome == InboxClaimOutcome.CurrentlyInProgress)
+        {
+            throw new InboxLeaseConflictException(
+                $"Event '{eventId}' is currently being processed under an active lease for consumer '{trimmed}'.");
+        }
+
+        try
+        {
+            await handler(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                _ = await TryAbortProcessingAsync(trimmed, eventId, claim.ProcessingEpoch, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+
+            throw;
+        }
+
+        bool completed = await CompleteProcessingAsync(trimmed, eventId, claim.ProcessingEpoch, ct)
+            .ConfigureAwait(false);
+        if (!completed)
+        {
+            throw new InboxLeaseConflictException(
+                $"Inbox processing lease epoch {claim.ProcessingEpoch} for ({trimmed}, {eventId}) was lost before completion.");
+        }
+
+        return true;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> TryRecordAsync(
+        string consumerId,
+        EventId eventId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+
+        string trimmed = consumerId.Trim();
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            string nowIso = FormatIso(_timeProvider.GetUtcNow());
+
+            int? existingStatus = null;
+            long existingEpoch = 0;
+            string? existingLeaseUntil = null;
+
+            await using (SqliteCommand check = conn.CreateCommand())
+            {
+                check.Transaction = tx;
+                check.CommandText = """
+                    SELECT status, processing_epoch, lease_until_utc
+                    FROM events_inbox
+                    WHERE consumer_id = @consumer_id AND event_id = @event_id;
+                    """;
+                check.Parameters.AddWithValue("@consumer_id", trimmed);
+                check.Parameters.AddWithValue("@event_id", eventId.Value);
+                await using SqliteDataReader reader = await check.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    existingStatus = reader.GetInt32(0);
+                    existingEpoch = reader.GetInt64(1);
+                    existingLeaseUntil = reader.IsDBNull(2) ? null : reader.GetString(2);
+                }
+            }
+
+            if (!existingStatus.HasValue)
+            {
+                await using SqliteCommand ins = conn.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText = """
+                    INSERT INTO events_inbox (consumer_id, event_id, processed_at_utc, status, processing_epoch, lease_until_utc)
+                    VALUES (@consumer_id, @event_id, @now, 1, 1, NULL);
+                    """;
+                ins.Parameters.AddWithValue("@consumer_id", trimmed);
+                ins.Parameters.AddWithValue("@event_id", eventId.Value);
+                ins.Parameters.AddWithValue("@now", nowIso);
+                await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return true;
+            }
+
+            if (existingStatus.Value == 1)
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return false;
+            }
+
+            if (existingLeaseUntil is not null &&
+                string.Compare(existingLeaseUntil, nowIso, StringComparison.Ordinal) <= 0)
+            {
+                await using SqliteCommand upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = """
+                    UPDATE events_inbox
+                    SET status = 1,
+                        processing_epoch = @next_epoch,
+                        lease_until_utc = NULL,
+                        processed_at_utc = @now
+                    WHERE consumer_id = @consumer_id
+                      AND event_id = @event_id
+                      AND status = 0;
+                    """;
+                upd.Parameters.AddWithValue("@next_epoch", existingEpoch + 1);
+                upd.Parameters.AddWithValue("@now", nowIso);
+                upd.Parameters.AddWithValue("@consumer_id", trimmed);
+                upd.Parameters.AddWithValue("@event_id", eventId.Value);
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return true;
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            throw new InboxLeaseConflictException(
+                $"Event '{eventId}' is currently being processed under an active lease for consumer '{trimmed}'.");
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<InboxProcessingClaim> TryBeginProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        TimeSpan leaseDuration,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+        if (leaseDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(leaseDuration), "Lease duration must be positive.");
+        }
+
+        string trimmed = consumerId.Trim();
         await _writeGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
             await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
-            int inserted;
-            await using (SqliteCommand cmd = conn.CreateCommand())
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            string nowIso = FormatIso(now);
+            string leaseUntilIso = FormatIso(now + leaseDuration);
+
+            int? existingStatus = null;
+            long existingEpoch = 0;
+            string? existingLeaseUntil = null;
+
+            await using (SqliteCommand check = conn.CreateCommand())
             {
-                cmd.Transaction = tx;
-                cmd.CommandText = """
-                    INSERT INTO events_inbox (consumer_id, event_id, processed_at_utc)
-                    VALUES (@consumer_id, @event_id, @now)
-                    ON CONFLICT (consumer_id, event_id) DO NOTHING;
+                check.Transaction = tx;
+                check.CommandText = """
+                    SELECT status, processing_epoch, lease_until_utc
+                    FROM events_inbox
+                    WHERE consumer_id = @consumer_id AND event_id = @event_id;
                     """;
-                cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
-                cmd.Parameters.AddWithValue("@event_id", eventId.Value);
-                cmd.Parameters.AddWithValue("@now", FormatIso(DateTimeOffset.UtcNow));
-                inserted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                check.Parameters.AddWithValue("@consumer_id", trimmed);
+                check.Parameters.AddWithValue("@event_id", eventId.Value);
+                await using SqliteDataReader reader = await check.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    existingStatus = reader.GetInt32(0);
+                    existingEpoch = reader.GetInt64(1);
+                    existingLeaseUntil = reader.IsDBNull(2) ? null : reader.GetString(2);
+                }
             }
 
-            if (inserted == 0)
+            if (!existingStatus.HasValue)
+            {
+                await using SqliteCommand ins = conn.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText = """
+                    INSERT INTO events_inbox (consumer_id, event_id, processed_at_utc, status, processing_epoch, lease_until_utc)
+                    VALUES (@consumer_id, @event_id, @now, 0, 1, @lease_until);
+                    """;
+                ins.Parameters.AddWithValue("@consumer_id", trimmed);
+                ins.Parameters.AddWithValue("@event_id", eventId.Value);
+                ins.Parameters.AddWithValue("@now", nowIso);
+                ins.Parameters.AddWithValue("@lease_until", leaseUntilIso);
+                await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return new InboxProcessingClaim(InboxClaimOutcome.Acquired, 1);
+            }
+
+            if (existingStatus.Value == 1)
             {
                 await tx.CommitAsync(ct).ConfigureAwait(false);
-                return false;
+                return new InboxProcessingClaim(InboxClaimOutcome.AlreadyCompleted, 0);
             }
 
-            await handler(ct).ConfigureAwait(false);
+            if (existingLeaseUntil is not null &&
+                string.Compare(existingLeaseUntil, nowIso, StringComparison.Ordinal) <= 0)
+            {
+                long nextEpoch = existingEpoch + 1;
+                await using SqliteCommand upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = """
+                    UPDATE events_inbox
+                    SET status = 0,
+                        processing_epoch = @next_epoch,
+                        lease_until_utc = @lease_until,
+                        processed_at_utc = @now
+                    WHERE consumer_id = @consumer_id
+                      AND event_id = @event_id
+                      AND status = 0;
+                    """;
+                upd.Parameters.AddWithValue("@next_epoch", nextEpoch);
+                upd.Parameters.AddWithValue("@lease_until", leaseUntilIso);
+                upd.Parameters.AddWithValue("@now", nowIso);
+                upd.Parameters.AddWithValue("@consumer_id", trimmed);
+                upd.Parameters.AddWithValue("@event_id", eventId.Value);
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return new InboxProcessingClaim(InboxClaimOutcome.Acquired, nextEpoch);
+            }
+
             await tx.CommitAsync(ct).ConfigureAwait(false);
-            return true;
+            return new InboxProcessingClaim(InboxClaimOutcome.CurrentlyInProgress, 0);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> TryAbortProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        long processingEpoch,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processingEpoch);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                DELETE FROM events_inbox
+                WHERE consumer_id = @consumer_id
+                  AND event_id = @event_id
+                  AND status = 0
+                  AND processing_epoch = @epoch;
+                """;
+            cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
+            cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+            cmd.Parameters.AddWithValue("@epoch", processingEpoch);
+            int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return affected > 0;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> CompleteProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        long processingEpoch,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processingEpoch);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE events_inbox
+                SET status = 1,
+                    lease_until_utc = NULL,
+                    processed_at_utc = @now
+                WHERE consumer_id = @consumer_id
+                  AND event_id = @event_id
+                  AND status = 0
+                  AND processing_epoch = @epoch;
+                """;
+            cmd.Parameters.AddWithValue("@now", FormatIso(_timeProvider.GetUtcNow()));
+            cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
+            cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+            cmd.Parameters.AddWithValue("@epoch", processingEpoch);
+            int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return affected > 0;
         }
         finally
         {
@@ -938,7 +1228,9 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         cmd.CommandText = """
             SELECT 1
             FROM events_inbox
-            WHERE consumer_id = @consumer_id AND event_id = @event_id;
+            WHERE consumer_id = @consumer_id
+              AND event_id = @event_id
+              AND status = 1;
             """;
         cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
         cmd.Parameters.AddWithValue("@event_id", eventId.Value);

@@ -159,6 +159,76 @@ public sealed class PostgresAssetCatalogStore : IAssetCatalogStore, IAsyncDispos
     }
 
     /// <inheritdoc />
+    public async ValueTask<AssetObjectRecord?> TryAddReferenceToExistingObjectAsync(
+        AssetCommitRequest request,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(request);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        AssetObjectRecord? existing;
+        await using (NpgsqlCommand readCmd = new("""
+            SELECT tenant_id, sha256_digest, store_id, bucket, object_key, length_bytes, content_type, created_at
+            FROM assets.object
+            WHERE tenant_id = @tenant_id AND sha256_digest = @digest
+            FOR KEY SHARE;
+            """, conn, tx))
+        {
+            readCmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
+            readCmd.Parameters.AddWithValue("@digest", request.Digest.Value);
+            await using NpgsqlDataReader reader = await readCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                await reader.CloseAsync().ConfigureAwait(false);
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+
+            existing = new AssetObjectRecord(
+                new TenantId(reader.GetString(0)),
+                new AssetId(reader.GetString(1)),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetInt64(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetFieldValue<DateTimeOffset>(7));
+            await reader.CloseAsync().ConfigureAwait(false);
+        }
+
+        await using (NpgsqlCommand refCmd = new("""
+            INSERT INTO assets.reference (
+                tenant_id, run_id, task_id, sha256_digest, source_uri, authorization_scope, etag,
+                business_key, file_name, idempotency_key, created_at)
+            VALUES (
+                @tenant_id, @run_id, @task_id, @digest, @source_uri, @auth_scope, @etag,
+                @business_key, @file_name, @idempotency_key, clock_timestamp())
+            ON CONFLICT (tenant_id, run_id, idempotency_key)
+                WHERE run_id IS NOT NULL AND idempotency_key IS NOT NULL
+                DO NOTHING;
+            """, conn, tx))
+        {
+            refCmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
+            refCmd.Parameters.AddWithValue("@run_id", request.RunId.HasValue ? request.RunId.Value.Value : DBNull.Value);
+            refCmd.Parameters.AddWithValue("@task_id", request.TaskId.HasValue ? request.TaskId.Value.Value : DBNull.Value);
+            refCmd.Parameters.AddWithValue("@digest", request.Digest.Value);
+            refCmd.Parameters.AddWithValue("@source_uri", request.SourceUri);
+            refCmd.Parameters.AddWithValue("@auth_scope", request.AuthorizationScope);
+            refCmd.Parameters.AddWithValue("@etag", (object?)request.ETag ?? DBNull.Value);
+            refCmd.Parameters.Add(new NpgsqlParameter("@business_key", NpgsqlDbType.Text) { Value = string.IsNullOrWhiteSpace(request.BusinessKey) ? DBNull.Value : request.BusinessKey.Trim() });
+            refCmd.Parameters.Add(new NpgsqlParameter("@file_name", NpgsqlDbType.Text) { Value = string.IsNullOrWhiteSpace(request.FileName) ? DBNull.Value : request.FileName.Trim() });
+            refCmd.Parameters.Add(new NpgsqlParameter("@idempotency_key", NpgsqlDbType.Text) { Value = string.IsNullOrWhiteSpace(request.IdempotencyKey) ? DBNull.Value : request.IdempotencyKey.Trim() });
+            await refCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return existing;
+    }
+
+    /// <inheritdoc />
     public async ValueTask<IReadOnlyList<AssetReferenceRecord>> GetReferencesByTaskAsync(
         TenantId tenantId,
         GlobalTaskId taskId,
@@ -228,7 +298,7 @@ public sealed class PostgresAssetCatalogStore : IAssetCatalogStore, IAsyncDispos
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
             SELECT asset_key, tenant_id, source_uri, authorization_scope, strong_etag,
-                   total_length, flushed_bytes, partial_chunk_hashes_json, updated_at
+                   total_length, flushed_bytes, partial_chunk_hashes_json, updated_at, version
             FROM assets.download_checkpoint
             WHERE tenant_id = @tenant_id AND asset_key = @asset_key;
             """, conn);
@@ -251,11 +321,25 @@ public sealed class PostgresAssetCatalogStore : IAssetCatalogStore, IAsyncDispos
             reader.IsDBNull(5) ? null : reader.GetInt64(5),
             reader.GetInt64(6),
             hashes,
-            reader.GetFieldValue<DateTimeOffset>(8));
+            reader.GetFieldValue<DateTimeOffset>(8),
+            reader.GetInt64(9));
     }
 
     /// <inheritdoc />
     public async ValueTask SaveCheckpointAsync(
+        AssetDownloadCheckpoint checkpoint,
+        CancellationToken ct = default)
+    {
+        bool saved = await TrySaveCheckpointAsync(checkpoint, ct).ConfigureAwait(false);
+        if (!saved)
+        {
+            throw new InvalidOperationException(
+                $"Stale asset download checkpoint version conflict for '{checkpoint.TenantId.Value}/{checkpoint.AssetKey}' (version {checkpoint.Version}).");
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> TrySaveCheckpointAsync(
         AssetDownloadCheckpoint checkpoint,
         CancellationToken ct = default)
     {
@@ -266,10 +350,10 @@ public sealed class PostgresAssetCatalogStore : IAssetCatalogStore, IAsyncDispos
         await using NpgsqlCommand cmd = new("""
             INSERT INTO assets.download_checkpoint (
                 tenant_id, asset_key, source_uri, authorization_scope, strong_etag,
-                total_length, flushed_bytes, partial_chunk_hashes_json, updated_at)
+                total_length, flushed_bytes, partial_chunk_hashes_json, updated_at, version)
             VALUES (
                 @tenant_id, @asset_key, @source_uri, @auth_scope, @strong_etag,
-                @total_length, @flushed_bytes, @hashes_json, @updated_at)
+                @total_length, @flushed_bytes, @hashes_json, @updated_at, @version)
             ON CONFLICT (tenant_id, asset_key) DO UPDATE SET
                 source_uri = EXCLUDED.source_uri,
                 authorization_scope = EXCLUDED.authorization_scope,
@@ -277,7 +361,9 @@ public sealed class PostgresAssetCatalogStore : IAssetCatalogStore, IAsyncDispos
                 total_length = EXCLUDED.total_length,
                 flushed_bytes = EXCLUDED.flushed_bytes,
                 partial_chunk_hashes_json = EXCLUDED.partial_chunk_hashes_json,
-                updated_at = EXCLUDED.updated_at;
+                updated_at = EXCLUDED.updated_at,
+                version = EXCLUDED.version
+            WHERE EXCLUDED.version = 0 OR EXCLUDED.version > assets.download_checkpoint.version;
             """, conn);
         cmd.Parameters.AddWithValue("@tenant_id", checkpoint.TenantId.Value);
         cmd.Parameters.AddWithValue("@asset_key", checkpoint.AssetKey);
@@ -288,8 +374,10 @@ public sealed class PostgresAssetCatalogStore : IAssetCatalogStore, IAsyncDispos
         cmd.Parameters.AddWithValue("@flushed_bytes", checkpoint.FlushedBytes);
         cmd.Parameters.AddWithValue("@hashes_json", JsonSerializer.Serialize(checkpoint.PartialChunkHashes));
         cmd.Parameters.AddWithValue("@updated_at", checkpoint.UpdatedAtUtc);
+        cmd.Parameters.AddWithValue("@version", checkpoint.Version);
 
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return affected > 0;
     }
 
     /// <inheritdoc />

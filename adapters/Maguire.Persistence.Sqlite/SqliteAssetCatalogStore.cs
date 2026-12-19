@@ -165,6 +165,86 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
     }
 
     /// <inheritdoc />
+    public async ValueTask<AssetObjectRecord?> TryAddReferenceToExistingObjectAsync(
+        AssetCommitRequest request,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(request);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+
+            AssetObjectRecord? existing;
+            await using (SqliteCommand readCmd = conn.CreateCommand())
+            {
+                readCmd.Transaction = tx;
+                readCmd.CommandText = """
+                    SELECT tenant_id, sha256_digest, store_id, bucket, object_key, length_bytes, content_type, created_at_utc
+                    FROM assets_object
+                    WHERE tenant_id = @tenant_id AND sha256_digest = @digest;
+                    """;
+                readCmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
+                readCmd.Parameters.AddWithValue("@digest", request.Digest.Value);
+                await using SqliteDataReader reader = await readCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    await reader.CloseAsync().ConfigureAwait(false);
+                    await tx.RollbackAsync(ct).ConfigureAwait(false);
+                    return null;
+                }
+
+                existing = new AssetObjectRecord(
+                    new TenantId(reader.GetString(0)),
+                    new AssetId(reader.GetString(1)),
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    reader.GetString(4),
+                    reader.GetInt64(5),
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    DateTimeOffset.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
+                await reader.CloseAsync().ConfigureAwait(false);
+            }
+
+            string nowIso = _timeProvider.GetUtcNow().ToString("O", CultureInfo.InvariantCulture);
+            await using (SqliteCommand refCmd = conn.CreateCommand())
+            {
+                refCmd.Transaction = tx;
+                refCmd.CommandText = """
+                    INSERT OR IGNORE INTO assets_reference (
+                        tenant_id, run_id, task_id, sha256_digest, source_uri, authorization_scope, etag,
+                        business_key, file_name, idempotency_key, created_at_utc)
+                    VALUES (
+                        @tenant_id, @run_id, @task_id, @digest, @source_uri, @auth_scope, @etag,
+                        @business_key, @file_name, @idempotency_key, @now);
+                    """;
+                refCmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
+                refCmd.Parameters.AddWithValue("@run_id", request.RunId.HasValue ? request.RunId.Value.Value : DBNull.Value);
+                refCmd.Parameters.AddWithValue("@task_id", request.TaskId.HasValue ? request.TaskId.Value.Value : DBNull.Value);
+                refCmd.Parameters.AddWithValue("@digest", request.Digest.Value);
+                refCmd.Parameters.AddWithValue("@source_uri", request.SourceUri);
+                refCmd.Parameters.AddWithValue("@auth_scope", request.AuthorizationScope);
+                refCmd.Parameters.AddWithValue("@etag", (object?)request.ETag ?? DBNull.Value);
+                refCmd.Parameters.AddWithValue("@business_key", string.IsNullOrWhiteSpace(request.BusinessKey) ? DBNull.Value : request.BusinessKey.Trim());
+                refCmd.Parameters.AddWithValue("@file_name", string.IsNullOrWhiteSpace(request.FileName) ? DBNull.Value : request.FileName.Trim());
+                refCmd.Parameters.AddWithValue("@idempotency_key", string.IsNullOrWhiteSpace(request.IdempotencyKey) ? DBNull.Value : request.IdempotencyKey.Trim());
+                refCmd.Parameters.AddWithValue("@now", nowIso);
+                await refCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return existing;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
     public async ValueTask<IReadOnlyList<AssetReferenceRecord>> GetReferencesByTaskAsync(
         TenantId tenantId,
         GlobalTaskId taskId,
@@ -237,7 +317,7 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
         await using SqliteCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT asset_key, tenant_id, source_uri, authorization_scope, strong_etag,
-                   total_length, flushed_bytes, partial_chunk_hashes_json, updated_at_utc
+                   total_length, flushed_bytes, partial_chunk_hashes_json, updated_at_utc, version
             FROM assets_download_checkpoint
             WHERE tenant_id = @tenant_id AND asset_key = @asset_key;
             """;
@@ -260,11 +340,25 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
             reader.IsDBNull(5) ? null : reader.GetInt64(5),
             reader.GetInt64(6),
             hashes,
-            DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
+            DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            reader.GetInt64(9));
     }
 
     /// <inheritdoc />
     public async ValueTask SaveCheckpointAsync(
+        AssetDownloadCheckpoint checkpoint,
+        CancellationToken ct = default)
+    {
+        bool saved = await TrySaveCheckpointAsync(checkpoint, ct).ConfigureAwait(false);
+        if (!saved)
+        {
+            throw new InvalidOperationException(
+                $"Stale asset download checkpoint version conflict for '{checkpoint.TenantId.Value}/{checkpoint.AssetKey}' (version {checkpoint.Version}).");
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> TrySaveCheckpointAsync(
         AssetDownloadCheckpoint checkpoint,
         CancellationToken ct = default)
     {
@@ -279,10 +373,10 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
             cmd.CommandText = """
                 INSERT INTO assets_download_checkpoint (
                     tenant_id, asset_key, source_uri, authorization_scope, strong_etag,
-                    total_length, flushed_bytes, partial_chunk_hashes_json, updated_at_utc)
+                    total_length, flushed_bytes, partial_chunk_hashes_json, updated_at_utc, version)
                 VALUES (
                     @tenant_id, @asset_key, @source_uri, @auth_scope, @strong_etag,
-                    @total_length, @flushed_bytes, @hashes_json, @updated_at_utc)
+                    @total_length, @flushed_bytes, @hashes_json, @updated_at_utc, @version)
                 ON CONFLICT (tenant_id, asset_key) DO UPDATE SET
                     source_uri = excluded.source_uri,
                     authorization_scope = excluded.authorization_scope,
@@ -290,7 +384,9 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
                     total_length = excluded.total_length,
                     flushed_bytes = excluded.flushed_bytes,
                     partial_chunk_hashes_json = excluded.partial_chunk_hashes_json,
-                    updated_at_utc = excluded.updated_at_utc;
+                    updated_at_utc = excluded.updated_at_utc,
+                    version = excluded.version
+                WHERE excluded.version = 0 OR excluded.version > assets_download_checkpoint.version;
                 """;
             cmd.Parameters.AddWithValue("@tenant_id", checkpoint.TenantId.Value);
             cmd.Parameters.AddWithValue("@asset_key", checkpoint.AssetKey);
@@ -301,7 +397,9 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
             cmd.Parameters.AddWithValue("@flushed_bytes", checkpoint.FlushedBytes);
             cmd.Parameters.AddWithValue("@hashes_json", JsonSerializer.Serialize(checkpoint.PartialChunkHashes));
             cmd.Parameters.AddWithValue("@updated_at_utc", checkpoint.UpdatedAtUtc.ToString("O", CultureInfo.InvariantCulture));
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            cmd.Parameters.AddWithValue("@version", checkpoint.Version);
+            int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return affected > 0;
         }
         finally
         {

@@ -41,6 +41,9 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
     /// <inheritdoc />
     public bool SupportsPerSubscriptionTracking => true;
 
+    /// <inheritdoc />
+    public bool SupportsTwoPhaseProcessing => true;
+
     /// <summary>
     /// Applies idempotent Schema V10 migrations.
     /// </summary>
@@ -146,8 +149,6 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatch);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(claimLeaseDuration, TimeSpan.Zero);
-        DateTimeOffset now = utcNow.ToUniversalTime();
-        DateTimeOffset leaseUntil = now + claimLeaseDuration;
 
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
@@ -155,8 +156,8 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             WITH due AS (
                 SELECT o.event_id
                 FROM events.outbox o
-                WHERE (o.delivery_state IN (0, 2) OR (o.delivery_state = 4 AND o.available_at <= @now))
-                  AND o.available_at <= @now
+                WHERE (o.delivery_state IN (0, 2) OR (o.delivery_state = 4 AND o.available_at <= clock_timestamp()))
+                  AND o.available_at <= clock_timestamp()
                 ORDER BY o.available_at ASC, o.event_id ASC
                 LIMIT @max_batch
                 FOR UPDATE OF o SKIP LOCKED
@@ -164,9 +165,9 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             claimed AS (
                 UPDATE events.outbox o
                 SET delivery_state = 4,
-                    available_at = @lease_until,
+                    available_at = clock_timestamp() + @lease_duration,
                     claim_epoch = o.claim_epoch + 1,
-                    updated_at = @now
+                    updated_at = clock_timestamp()
                 FROM due
                 WHERE o.event_id = due.event_id
                 RETURNING o.event_id, o.run_id, o.task_id, o.event_type, o.payload_json,
@@ -184,8 +185,7 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             LEFT JOIN runtime.run r ON r.run_id = c.run_id
             ORDER BY c.event_id ASC;
             """, conn, tx);
-        cmd.Parameters.AddWithValue("@now", now);
-        cmd.Parameters.AddWithValue("@lease_until", leaseUntil);
+        cmd.Parameters.Add(new NpgsqlParameter("@lease_duration", NpgsqlDbType.Interval) { Value = claimLeaseDuration });
         cmd.Parameters.AddWithValue("@max_batch", maxBatch);
 
         List<OutboxEventRecord> list = [];
@@ -208,7 +208,6 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         DateTimeOffset utcNow,
         CancellationToken ct = default)
     {
-        DateTimeOffset now = utcNow.ToUniversalTime();
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
             SELECT 1
@@ -216,11 +215,10 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             WHERE event_id = @event_id
               AND claim_epoch = @claim_epoch
               AND delivery_state = 4
-              AND available_at > @now;
+              AND available_at > clock_timestamp();
             """, conn);
         cmd.Parameters.AddWithValue("@event_id", eventId.Value);
         cmd.Parameters.AddWithValue("@claim_epoch", claimEpoch);
-        cmd.Parameters.AddWithValue("@now", now);
         object? result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
         return result is not null;
     }
@@ -309,8 +307,7 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
-        DateTimeOffset now = utcNow.ToUniversalTime();
-        DateTimeOffset availableAt = nextRetryAtUtc?.ToUniversalTime() ?? now;
+        TimeSpan retryDelay = ComputeNonNegativeRetryDelay(utcNow, nextRetryAtUtc);
         OutboxDeliveryState targetState = status switch
         {
             DeliveryAttemptStatus.Succeeded => OutboxDeliveryState.Succeeded,
@@ -355,7 +352,7 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             INSERT INTO events.outbox_target (
                 event_id, subscription_id, delivery_state, attempts, available_at, last_error, updated_at)
             VALUES (
-                @event_id, @sub_id, @state, @attempts, @available_at, @err, @now)
+                @event_id, @sub_id, @state, @attempts, clock_timestamp() + @delay, @err, clock_timestamp())
             ON CONFLICT (event_id, subscription_id) DO UPDATE SET
                 delivery_state = EXCLUDED.delivery_state,
                 attempts = EXCLUDED.attempts,
@@ -369,9 +366,8 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             cmd.Parameters.AddWithValue("@sub_id", subscriptionId);
             cmd.Parameters.AddWithValue("@state", (int)targetState);
             cmd.Parameters.AddWithValue("@attempts", attemptNumber);
-            cmd.Parameters.AddWithValue("@available_at", availableAt);
+            cmd.Parameters.Add(new NpgsqlParameter("@delay", NpgsqlDbType.Interval) { Value = retryDelay });
             cmd.Parameters.Add(new NpgsqlParameter("@err", NpgsqlDbType.Text) { Value = (object?)errorMessage ?? DBNull.Value });
-            cmd.Parameters.AddWithValue("@now", now);
             targetRows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
@@ -384,9 +380,8 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                 subscriptionId,
                 attemptNumber,
                 status,
-                nextRetryAtUtc?.ToUniversalTime(),
+                nextRetryAtUtc.HasValue ? retryDelay : null,
                 errorMessage,
-                now,
                 ct).ConfigureAwait(false);
         }
 
@@ -447,8 +442,7 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         DateTimeOffset utcNow,
         CancellationToken ct)
     {
-        DateTimeOffset now = utcNow.ToUniversalTime();
-        DateTimeOffset nextRetry = nextRetryAtUtc.ToUniversalTime();
+        TimeSpan retryDelay = ComputeNonNegativeRetryDelay(utcNow, nextRetryAtUtc);
 
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
@@ -462,7 +456,7 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                   SET delivery_state = 1,
                       attempts = @attempts,
                       last_error = NULL,
-                      updated_at = @now
+                      updated_at = clock_timestamp()
                   WHERE event_id = @event_id
                     AND claim_epoch = @claim_epoch
                     AND delivery_state = 4;
@@ -472,12 +466,11 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                   SET delivery_state = 1,
                       attempts = @attempts,
                       last_error = NULL,
-                      updated_at = @now
+                      updated_at = clock_timestamp()
                   WHERE event_id = @event_id
                     AND delivery_state <> 1;
                   """, conn, tx);
             upd.Parameters.AddWithValue("@attempts", attemptNumber);
-            upd.Parameters.AddWithValue("@now", now);
             upd.Parameters.AddWithValue("@event_id", eventId.Value);
             if (expectedClaimEpoch.HasValue)
             {
@@ -493,9 +486,9 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                   UPDATE events.outbox
                   SET delivery_state = @state,
                       attempts = @attempts,
-                      available_at = @next_retry,
+                      available_at = clock_timestamp() + @delay,
                       last_error = @err,
-                      updated_at = @now
+                      updated_at = clock_timestamp()
                   WHERE event_id = @event_id
                     AND claim_epoch = @claim_epoch
                     AND delivery_state = 4;
@@ -504,17 +497,16 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                   UPDATE events.outbox
                   SET delivery_state = @state,
                       attempts = @attempts,
-                      available_at = @next_retry,
+                      available_at = clock_timestamp() + @delay,
                       last_error = @err,
-                      updated_at = @now
+                      updated_at = clock_timestamp()
                   WHERE event_id = @event_id
                     AND delivery_state <> 1;
                   """, conn, tx);
             upd.Parameters.AddWithValue("@state", (int)targetState);
             upd.Parameters.AddWithValue("@attempts", attemptNumber);
-            upd.Parameters.AddWithValue("@next_retry", nextRetry);
+            upd.Parameters.Add(new NpgsqlParameter("@delay", NpgsqlDbType.Interval) { Value = retryDelay });
             upd.Parameters.Add(new NpgsqlParameter("@err", NpgsqlDbType.Text) { Value = (object?)(errorMessage ?? "Delivery failed.") });
-            upd.Parameters.AddWithValue("@now", now);
             upd.Parameters.AddWithValue("@event_id", eventId.Value);
             if (expectedClaimEpoch.HasValue)
             {
@@ -546,9 +538,8 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                 summarySubscriptionId,
                 attemptNumber,
                 status,
-                targetState == OutboxDeliveryState.RetryWait ? nextRetry : null,
+                targetState == OutboxDeliveryState.RetryWait ? retryDelay : null,
                 targetState == OutboxDeliveryState.Succeeded ? null : (errorMessage ?? "Delivery failed."),
-                now,
                 ct).ConfigureAwait(false);
         }
 
@@ -563,7 +554,6 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         DateTimeOffset utcNow,
         CancellationToken ct = default)
     {
-        DateTimeOffset now = utcNow.ToUniversalTime();
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
@@ -573,13 +563,12 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             SET delivery_state = 1,
                 attempts = @attempts,
                 last_error = NULL,
-                updated_at = @now
+                updated_at = clock_timestamp()
             WHERE event_id = @event_id
               AND delivery_state <> 1;
             """, conn, tx))
         {
             upd.Parameters.AddWithValue("@attempts", attemptNumber);
-            upd.Parameters.AddWithValue("@now", now);
             upd.Parameters.AddWithValue("@event_id", eventId.Value);
             rows = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
@@ -593,9 +582,8 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                 subscriptionId,
                 attemptNumber,
                 DeliveryAttemptStatus.Succeeded,
-                nextRetryAt: null,
+                nextRetryDelay: null,
                 errorMessage: null,
-                now,
                 ct).ConfigureAwait(false);
         }
 
@@ -613,8 +601,7 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         DateTimeOffset utcNow,
         CancellationToken ct = default)
     {
-        DateTimeOffset now = utcNow.ToUniversalTime();
-        DateTimeOffset nextRetry = nextRetryAtUtc.ToUniversalTime();
+        TimeSpan retryDelay = ComputeNonNegativeRetryDelay(utcNow, nextRetryAtUtc);
         OutboxDeliveryState nextState = moveToDeadLetter ? OutboxDeliveryState.DeadLetter : OutboxDeliveryState.RetryWait;
         DeliveryAttemptStatus auditStatus = moveToDeadLetter ? DeliveryAttemptStatus.DeadLettered : DeliveryAttemptStatus.FailedRetryable;
 
@@ -626,18 +613,17 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             UPDATE events.outbox
             SET delivery_state = @state,
                 attempts = @attempts,
-                available_at = @next_retry,
+                available_at = clock_timestamp() + @delay,
                 last_error = @err,
-                updated_at = @now
+                updated_at = clock_timestamp()
             WHERE event_id = @event_id
               AND delivery_state <> 1;
             """, conn, tx))
         {
             upd.Parameters.AddWithValue("@state", (int)nextState);
             upd.Parameters.AddWithValue("@attempts", attemptNumber);
-            upd.Parameters.AddWithValue("@next_retry", nextRetry);
+            upd.Parameters.Add(new NpgsqlParameter("@delay", NpgsqlDbType.Interval) { Value = retryDelay });
             upd.Parameters.AddWithValue("@err", errorMessage);
-            upd.Parameters.AddWithValue("@now", now);
             upd.Parameters.AddWithValue("@event_id", eventId.Value);
             rows = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
@@ -651,9 +637,8 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                 subscriptionId,
                 attemptNumber,
                 auditStatus,
-                moveToDeadLetter ? null : nextRetry,
+                moveToDeadLetter ? null : retryDelay,
                 errorMessage,
-                now,
                 ct).ConfigureAwait(false);
         }
 
@@ -668,7 +653,6 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(actor);
-        DateTimeOffset now = utcNow.ToUniversalTime();
 
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
@@ -678,14 +662,13 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             UPDATE events.outbox
             SET delivery_state = 0,
                 attempts = 0,
-                available_at = @now,
+                available_at = clock_timestamp(),
                 last_error = NULL,
-                updated_at = @now
+                updated_at = clock_timestamp()
             WHERE event_id = @event_id
               AND delivery_state = 3;
             """, conn, tx))
         {
-            upd.Parameters.AddWithValue("@now", now);
             upd.Parameters.AddWithValue("@event_id", eventId.Value);
             rows = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
@@ -700,14 +683,13 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             UPDATE events.outbox_target
             SET delivery_state = 0,
                 attempts = 0,
-                available_at = @now,
+                available_at = clock_timestamp(),
                 last_error = NULL,
-                updated_at = @now
+                updated_at = clock_timestamp()
             WHERE event_id = @event_id
               AND delivery_state <> 1;
             """, conn, tx))
         {
-            resetTargets.Parameters.AddWithValue("@now", now);
             resetTargets.Parameters.AddWithValue("@event_id", eventId.Value);
             await resetTargets.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
@@ -719,9 +701,8 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             $"replay:{actor.Trim()}",
             attemptNumber: 0,
             DeliveryAttemptStatus.FailedRetryable,
-            nextRetryAt: now,
+            nextRetryDelay: TimeSpan.Zero,
             errorMessage: $"Replayed from DeadLetter by {actor.Trim()}",
-            now,
             ct).ConfigureAwait(false);
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -806,30 +787,222 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
         ArgumentNullException.ThrowIfNull(handler);
 
-        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        string trimmed = consumerId.Trim();
+        InboxProcessingClaim claim = await TryBeginProcessingAsync(trimmed, eventId, ClaimLeaseDuration, ct)
+            .ConfigureAwait(false);
 
-        int inserted;
-        await using (NpgsqlCommand cmd = new("""
-            INSERT INTO events.inbox (consumer_id, event_id, processed_at)
-            VALUES (@consumer_id, @event_id, clock_timestamp())
-            ON CONFLICT (consumer_id, event_id) DO NOTHING;
-            """, conn, tx))
+        if (claim.Outcome == InboxClaimOutcome.AlreadyCompleted)
         {
-            cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
-            cmd.Parameters.AddWithValue("@event_id", eventId.Value);
-            inserted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
-
-        if (inserted == 0)
-        {
-            await tx.CommitAsync(ct).ConfigureAwait(false);
             return false;
         }
 
-        await handler(ct).ConfigureAwait(false);
-        await tx.CommitAsync(ct).ConfigureAwait(false);
+        if (claim.Outcome == InboxClaimOutcome.CurrentlyInProgress)
+        {
+            throw new InboxLeaseConflictException(
+                $"Event '{eventId}' is currently being processed under an active lease for consumer '{trimmed}'.");
+        }
+
+        try
+        {
+            await handler(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                _ = await TryAbortProcessingAsync(trimmed, eventId, claim.ProcessingEpoch, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+
+            throw;
+        }
+
+        bool completed = await CompleteProcessingAsync(trimmed, eventId, claim.ProcessingEpoch, ct)
+            .ConfigureAwait(false);
+        if (!completed)
+        {
+            throw new InboxLeaseConflictException(
+                $"Inbox processing lease epoch {claim.ProcessingEpoch} for ({trimmed}, {eventId}) was lost before completion.");
+        }
+
         return true;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> TryRecordAsync(
+        string consumerId,
+        EventId eventId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+
+        string trimmed = consumerId.Trim();
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        int affected;
+        await using (NpgsqlCommand cmd = new("""
+            INSERT INTO events.inbox (consumer_id, event_id, processed_at, status, processing_epoch, lease_until_utc)
+            VALUES (@consumer_id, @event_id, clock_timestamp(), 1, 1, NULL)
+            ON CONFLICT (consumer_id, event_id) DO UPDATE SET
+                status = 1,
+                processing_epoch = events.inbox.processing_epoch + 1,
+                lease_until_utc = NULL,
+                processed_at = clock_timestamp()
+            WHERE events.inbox.status = 0
+              AND events.inbox.lease_until_utc IS NOT NULL
+              AND events.inbox.lease_until_utc <= clock_timestamp();
+            """, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@consumer_id", trimmed);
+            cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+            affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (affected > 0)
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+
+        int existingStatus;
+        await using (NpgsqlCommand check = new("""
+            SELECT status
+            FROM events.inbox
+            WHERE consumer_id = @consumer_id AND event_id = @event_id;
+            """, conn, tx))
+        {
+            check.Parameters.AddWithValue("@consumer_id", trimmed);
+            check.Parameters.AddWithValue("@event_id", eventId.Value);
+            object? obj = await check.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            existingStatus = obj is int s ? s : 1;
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        if (existingStatus == 0)
+        {
+            throw new InboxLeaseConflictException(
+                $"Event '{eventId}' is currently being processed under an active lease for consumer '{trimmed}'.");
+        }
+
+        return false;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<InboxProcessingClaim> TryBeginProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        TimeSpan leaseDuration,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+        if (leaseDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(leaseDuration), "Lease duration must be positive.");
+        }
+
+        string trimmed = consumerId.Trim();
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        await using (NpgsqlCommand upsert = new("""
+            INSERT INTO events.inbox (consumer_id, event_id, processed_at, status, processing_epoch, lease_until_utc)
+            VALUES (@consumer_id, @event_id, clock_timestamp(), 0, 1, clock_timestamp() + @lease_ttl)
+            ON CONFLICT (consumer_id, event_id) DO UPDATE SET
+                status = 0,
+                processing_epoch = events.inbox.processing_epoch + 1,
+                lease_until_utc = clock_timestamp() + @lease_ttl,
+                processed_at = clock_timestamp()
+            WHERE events.inbox.status = 0
+              AND events.inbox.lease_until_utc IS NOT NULL
+              AND events.inbox.lease_until_utc <= clock_timestamp()
+            RETURNING processing_epoch;
+            """, conn, tx))
+        {
+            upsert.Parameters.AddWithValue("@consumer_id", trimmed);
+            upsert.Parameters.AddWithValue("@event_id", eventId.Value);
+            upsert.Parameters.AddWithValue("@lease_ttl", leaseDuration);
+            object? epochObj = await upsert.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (epochObj is long epoch)
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return new InboxProcessingClaim(InboxClaimOutcome.Acquired, epoch);
+            }
+        }
+
+        int existingStatus;
+        await using (NpgsqlCommand check = new("""
+            SELECT status
+            FROM events.inbox
+            WHERE consumer_id = @consumer_id AND event_id = @event_id;
+            """, conn, tx))
+        {
+            check.Parameters.AddWithValue("@consumer_id", trimmed);
+            check.Parameters.AddWithValue("@event_id", eventId.Value);
+            object? statusObj = await check.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            existingStatus = statusObj is int s ? s : 0;
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return existingStatus == 1
+            ? new InboxProcessingClaim(InboxClaimOutcome.AlreadyCompleted, 0)
+            : new InboxProcessingClaim(InboxClaimOutcome.CurrentlyInProgress, 0);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> TryAbortProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        long processingEpoch,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processingEpoch);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            DELETE FROM events.inbox
+            WHERE consumer_id = @consumer_id
+              AND event_id = @event_id
+              AND status = 0
+              AND processing_epoch = @epoch;
+            """, conn);
+        cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
+        cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+        cmd.Parameters.AddWithValue("@epoch", processingEpoch);
+        int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return affected > 0;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> CompleteProcessingAsync(
+        string consumerId,
+        EventId eventId,
+        long processingEpoch,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(consumerId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processingEpoch);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            UPDATE events.inbox
+            SET status = 1,
+                lease_until_utc = NULL,
+                processed_at = clock_timestamp()
+            WHERE consumer_id = @consumer_id
+              AND event_id = @event_id
+              AND status = 0
+              AND processing_epoch = @epoch;
+            """, conn);
+        cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
+        cmd.Parameters.AddWithValue("@event_id", eventId.Value);
+        cmd.Parameters.AddWithValue("@epoch", processingEpoch);
+        int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return affected > 0;
     }
 
     /// <inheritdoc />
@@ -841,7 +1014,9 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         await using NpgsqlCommand cmd = new("""
             SELECT 1
             FROM events.inbox
-            WHERE consumer_id = @consumer_id AND event_id = @event_id;
+            WHERE consumer_id = @consumer_id
+              AND event_id = @event_id
+              AND status = 1;
             """, conn);
         cmd.Parameters.AddWithValue("@consumer_id", consumerId.Trim());
         cmd.Parameters.AddWithValue("@event_id", eventId.Value);
@@ -954,6 +1129,17 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
                 : new TenantId(reader.GetString(10)),
             reader.GetInt64(11));
 
+    private static TimeSpan ComputeNonNegativeRetryDelay(DateTimeOffset referenceNowUtc, DateTimeOffset? targetUtc)
+    {
+        if (!targetUtc.HasValue)
+        {
+            return TimeSpan.Zero;
+        }
+
+        TimeSpan delta = targetUtc.Value.ToUniversalTime() - referenceNowUtc.ToUniversalTime();
+        return delta > TimeSpan.Zero ? delta : TimeSpan.Zero;
+    }
+
     private static async ValueTask InsertDeliveryAuditAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
@@ -961,27 +1147,33 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         string subscriptionId,
         int attemptNumber,
         DeliveryAttemptStatus status,
-        DateTimeOffset? nextRetryAt,
+        TimeSpan? nextRetryDelay,
         string? errorMessage,
-        DateTimeOffset attemptedAt,
         CancellationToken ct)
     {
-        await using NpgsqlCommand cmd = new("""
-            INSERT INTO events.delivery (
-                event_id, subscription_id, attempt_number, status, next_retry_at, error_message, attempted_at)
-            VALUES (
-                @event_id, @sub_id, @attempt_num, @status, @next_retry, @err, @attempted_at);
-            """, conn, tx);
+        await using NpgsqlCommand cmd = new(nextRetryDelay.HasValue
+            ? """
+              INSERT INTO events.delivery (
+                  event_id, subscription_id, attempt_number, status, next_retry_at, error_message, attempted_at)
+              VALUES (
+                  @event_id, @sub_id, @attempt_num, @status, clock_timestamp() + @retry_delay, @err, clock_timestamp());
+              """
+            : """
+              INSERT INTO events.delivery (
+                  event_id, subscription_id, attempt_number, status, next_retry_at, error_message, attempted_at)
+              VALUES (
+                  @event_id, @sub_id, @attempt_num, @status, NULL, @err, clock_timestamp());
+              """, conn, tx);
         cmd.Parameters.AddWithValue("@event_id", eventId.Value);
         cmd.Parameters.AddWithValue("@sub_id", subscriptionId);
         cmd.Parameters.AddWithValue("@attempt_num", attemptNumber);
         cmd.Parameters.AddWithValue("@status", (int)status);
-        cmd.Parameters.Add(new NpgsqlParameter("@next_retry", NpgsqlDbType.TimestampTz)
+        if (nextRetryDelay.HasValue)
         {
-            Value = nextRetryAt.HasValue ? nextRetryAt.Value.ToUniversalTime() : DBNull.Value,
-        });
+            cmd.Parameters.Add(new NpgsqlParameter("@retry_delay", NpgsqlDbType.Interval) { Value = nextRetryDelay.Value });
+        }
+
         cmd.Parameters.Add(new NpgsqlParameter("@err", NpgsqlDbType.Text) { Value = (object?)errorMessage ?? DBNull.Value });
-        cmd.Parameters.AddWithValue("@attempted_at", attemptedAt.ToUniversalTime());
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 

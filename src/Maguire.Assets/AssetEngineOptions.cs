@@ -45,6 +45,22 @@ public sealed class AssetEngineOptions
     public long MaxAssetBytes { get; init; } = 2L * 1024 * 1024 * 1024;
 
     /// <summary>
+    /// Gets the maximum number of hop-by-hop HTTP redirects allowed per asset download (defaults to 5).
+    /// </summary>
+    public int MaxRedirects { get; init; } = 5;
+
+    /// <summary>
+    /// Gets a value indicating whether hop-by-hop SSRF protection is enforced on asset requests and redirects (defaults to <see langword="true"/>).
+    /// </summary>
+    public bool EnforceSsrfProtection { get; init; } = true;
+
+    /// <summary>
+    /// Gets explicitly authorized loopback authorities (<c>host:port</c>) permitted for local test servers.
+    /// </summary>
+    public IReadOnlySet<string> AllowedLoopbackAuthorities { get; init; } =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Gets the <see cref="System.TimeProvider"/> used for timestamps.
     /// </summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;

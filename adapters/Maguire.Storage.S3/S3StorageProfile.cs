@@ -47,7 +47,9 @@ public sealed record S3StorageProfile
         bool forcePathStyle = false,
         bool enforceTenantNamespacing = true,
         TenantId? boundTenantId = null,
-        bool ownerApprovalGranted = false)
+        bool ownerApprovalGranted = false,
+        int maxErrorRetry = 2,
+        bool useChunkedPayloadSigning = true)
     {
         if (!Enum.IsDefined(providerKind))
         {
@@ -56,6 +58,7 @@ public sealed record S3StorageProfile
 
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
         ArgumentException.ThrowIfNullOrWhiteSpace(regionSystemName);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxErrorRetry);
 
         ProviderKind = providerKind;
         StoreId = storeId.Trim();
@@ -67,6 +70,8 @@ public sealed record S3StorageProfile
         BoundTenantId = boundTenantId;
         RequiresExplicitOwnerApproval = providerKind == S3StorageProviderKind.MinIoLegacyComparison;
         OwnerApprovalGranted = ownerApprovalGranted;
+        MaxErrorRetry = maxErrorRetry;
+        UseChunkedPayloadSigning = useChunkedPayloadSigning;
     }
 
     /// <summary>
@@ -118,6 +123,16 @@ public sealed record S3StorageProfile
     /// Gets a value indicating whether explicit owner approval has been recorded for legacy/restricted profiles.
     /// </summary>
     public bool OwnerApprovalGranted { get; }
+
+    /// <summary>
+    /// Gets the maximum SDK retry count for transient S3 errors (defaults to 2).
+    /// </summary>
+    public int MaxErrorRetry { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether chunked SigV4 payload signing is enabled (defaults to <see langword="true"/>).
+    /// </summary>
+    public bool UseChunkedPayloadSigning { get; }
 
     /// <summary>
     /// Creates the standard Amazon S3 profile.

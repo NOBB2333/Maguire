@@ -283,9 +283,12 @@ public sealed class Batch2SchemaV10AndDeliveryTests
 
             // Concurrent ClaimDueAsync MUST return disjoint batches!
             DateTimeOffset claimTime = DateTimeOffset.UtcNow.AddSeconds(1);
+            TimeSpan leaseTtl = backend == StoreBackend.PostgreSql
+                ? TimeSpan.FromMilliseconds(200)
+                : TimeSpan.FromSeconds(30);
             IReadOnlyList<OutboxEventRecord>[] claims = await Task.WhenAll(
-                outboxStore.ClaimDueAsync(2, claimTime, ct).AsTask(),
-                outboxStore.ClaimDueAsync(2, claimTime, ct).AsTask());
+                outboxStore.ClaimDueAsync(2, claimTime, leaseTtl, ct).AsTask(),
+                outboxStore.ClaimDueAsync(2, claimTime, leaseTtl, ct).AsTask());
             long[] claimedIds = claims.SelectMany(static b => b.Select(static e => e.EventId.Value)).ToArray();
             Assert.Equal(4, claimedIds.Length);
             Assert.Equal(4, claimedIds.Distinct().Count());
@@ -296,10 +299,15 @@ public sealed class Batch2SchemaV10AndDeliveryTests
             });
 
             // Third claim while leased MUST return 0 rows.
-            Assert.Empty(await outboxStore.ClaimDueAsync(4, claimTime, ct));
+            Assert.Empty(await outboxStore.ClaimDueAsync(4, claimTime, leaseTtl, ct));
 
-            // Expired InFlight lease (after 31s) MUST be reclaimable!
-            IReadOnlyList<OutboxEventRecord> reclaimed = await outboxStore.ClaimDueAsync(4, claimTime.AddSeconds(31), ct);
+            // Expired InFlight lease MUST be reclaimable (real PG clock_timestamp() on PG16; simulated clock on SQLite)!
+            if (backend == StoreBackend.PostgreSql)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(300), ct);
+            }
+
+            IReadOnlyList<OutboxEventRecord> reclaimed = await outboxStore.ClaimDueAsync(4, claimTime.AddSeconds(31), leaseTtl, ct);
             Assert.Equal(4, reclaimed.Count);
 
             // Per-subscription partial failure & independent retry via OutboxDispatcher:
@@ -360,6 +368,11 @@ public sealed class Batch2SchemaV10AndDeliveryTests
             Assert.Equal(OutboxDeliveryState.RetryWait, statesAfterPass1["sub-a2"].State);
 
             clock.Advance(TimeSpan.FromSeconds(1));
+            if (backend == StoreBackend.PostgreSql)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(80), ct);
+            }
+
             OutboxDispatchSummary pass2 = await dispatcher.DispatchDueOnceAsync(ct);
             Assert.Equal(1, pass2.Claimed);
             Assert.Equal(1, pass2.Succeeded);

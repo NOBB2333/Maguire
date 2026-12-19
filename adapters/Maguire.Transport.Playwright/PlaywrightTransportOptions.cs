@@ -19,6 +19,16 @@ public sealed class PlaywrightTransportOptions
     public TimeSpan NavigationTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// Gets the hard overall deadline applied per browser request and egress proxy operation (defaults to 45 seconds).
+    /// </summary>
+    public TimeSpan OverallDeadline { get; init; } = TimeSpan.FromSeconds(45);
+
+    /// <summary>
+    /// Gets the maximum response size in bytes enforced by browser navigation and <see cref="PlaywrightEgressProxy"/> (defaults to 16 MiB).
+    /// </summary>
+    public long DefaultMaxResponseBytes { get; init; } = 16 * 1024 * 1024;
+
+    /// <summary>
     /// Gets an optional custom browser executable path override.
     /// </summary>
     public string? ExecutablePath { get; init; }
@@ -39,6 +49,11 @@ public sealed class PlaywrightTransportOptions
     /// Gets a value indicating whether SSRF IP range validation is enforced on every navigation and subresource request (defaults to <see langword="true"/>).
     /// </summary>
     public bool EnforceSsrfProtection { get; init; } = true;
+
+    /// <summary>
+    /// Gets an optional custom DNS resolver callback used by <see cref="PlaywrightEgressProxy"/> for deterministic DNS-rebinding testing.
+    /// </summary>
+    public Func<string, CancellationToken, ValueTask<IPAddress[]>>? DnsResolver { get; init; }
 }
 
 internal static class PlaywrightEndpointSecurity
@@ -47,7 +62,8 @@ internal static class PlaywrightEndpointSecurity
         Uri uri,
         IReadOnlySet<string> allowedLoopbackAuthorities,
         bool enforceSsrf,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, CancellationToken, ValueTask<IPAddress[]>>? dnsResolver = null)
     {
         if (!uri.IsAbsoluteUri)
         {
@@ -60,53 +76,116 @@ internal static class PlaywrightEndpointSecurity
             return (false, $"URI scheme '{uri.Scheme}' is blocked by Playwright security policy.");
         }
 
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            return (false, "Embedded URI credentials are blocked by Playwright security policy.");
+        }
+
         if (!enforceSsrf)
         {
             return (true, null);
         }
 
         string host = uri.Host.Trim('[', ']');
-        string authority = host.Contains(':', StringComparison.Ordinal) ? $"[{host}]:{uri.Port}" : $"{host}:{uri.Port}";
+        return await ValidateHostAndAddressesAsync(
+            host,
+            uri.Port,
+            allowedLoopbackAuthorities,
+            enforceSsrf,
+            ct,
+            dnsResolver).ConfigureAwait(false);
+    }
+
+    internal static async ValueTask<(bool Allowed, string? Reason)> ValidateHostAndAddressesAsync(
+        string rawHost,
+        int port,
+        IReadOnlySet<string> allowedLoopbackAuthorities,
+        bool enforceSsrf,
+        CancellationToken ct,
+        Func<string, CancellationToken, ValueTask<IPAddress[]>>? dnsResolver = null)
+    {
+        (bool allowed, string? reason, _) = await ResolveAndValidateAddressesAsync(
+            rawHost,
+            port,
+            allowedLoopbackAuthorities,
+            enforceSsrf,
+            ct,
+            dnsResolver).ConfigureAwait(false);
+        return (allowed, reason);
+    }
+
+    internal static async ValueTask<(bool Allowed, string? Reason, IPAddress[] Addresses)> ResolveAndValidateAddressesAsync(
+        string rawHost,
+        int port,
+        IReadOnlySet<string> allowedLoopbackAuthorities,
+        bool enforceSsrf,
+        CancellationToken ct,
+        Func<string, CancellationToken, ValueTask<IPAddress[]>>? dnsResolver = null)
+    {
+        if (string.IsNullOrWhiteSpace(rawHost))
+        {
+            return (false, "Target host cannot be empty.", []);
+        }
+
+        string host = rawHost.Trim('[', ']');
+        string authority = host.Contains(':', StringComparison.Ordinal) ? $"[{host}]:{port}" : $"{host}:{port}";
         bool isAllowlisted = allowedLoopbackAuthorities.Contains(authority);
 
         if (IPAddress.TryParse(host, out IPAddress? literal))
         {
-            return ValidateIp(literal, uri.Port, host, isAllowlisted);
-        }
-
-        if (!isAllowlisted &&
-            (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-             host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)))
-        {
-            return (false, $"Loopback host '{host}' is blocked by SSRF policy.");
-        }
-
-        try
-        {
-            IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
-            if (addresses.Length == 0)
+            if (enforceSsrf)
             {
-                return (false, $"DNS lookup returned no addresses for '{host}'.");
-            }
-
-            foreach (IPAddress address in addresses)
-            {
-                (bool ok, string? reason) = ValidateIp(address, uri.Port, host, isAllowlisted);
+                (bool ok, string? reason) = ValidateIp(literal, port, host, isAllowlisted);
                 if (!ok)
                 {
-                    return (false, reason);
+                    return (false, reason, []);
                 }
             }
 
-            return (true, null);
+            return (true, null, [literal]);
+        }
+
+        if (enforceSsrf &&
+            !isAllowlisted &&
+            (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+             host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)))
+        {
+            return (false, $"Loopback host '{host}' is blocked by SSRF policy.", []);
+        }
+
+        IPAddress[] addresses;
+        try
+        {
+            addresses = dnsResolver is not null
+                ? await dnsResolver(host, ct).ConfigureAwait(false)
+                : await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
         }
         catch (SocketException ex)
         {
-            return (false, $"DNS lookup failed for '{host}': {ex.Message}");
+            return (false, $"DNS lookup failed for '{host}': {ex.Message}", []);
         }
+
+        if (addresses.Length == 0)
+        {
+            return (false, $"DNS lookup returned no addresses for '{host}'.", []);
+        }
+
+        if (enforceSsrf)
+        {
+            foreach (IPAddress address in addresses)
+            {
+                (bool ok, string? reason) = ValidateIp(address, port, host, isAllowlisted);
+                if (!ok)
+                {
+                    return (false, reason, []);
+                }
+            }
+        }
+
+        return (true, null, addresses);
     }
 
-    private static (bool Allowed, string? Reason) ValidateIp(IPAddress address, int port, string host, bool isAllowlisted)
+    internal static (bool Allowed, string? Reason) ValidateIp(IPAddress address, int port, string host, bool isAllowlisted)
     {
         IPAddress ip = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
         if (ip.AddressFamily == AddressFamily.InterNetwork)

@@ -863,6 +863,11 @@ public sealed class Wave1AIncrementalTransformationTests
 
         OutboxEventRecord retryEv = (await bundle.Outbox.GetEventAsync(new EventId(77002), ct))!;
         clock.SetUtcNow(retryEv.AvailableAtUtc.AddSeconds(1));
+        if (backend == StoreBackend.PostgreSql)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(40), ct);
+        }
+
         OutboxDispatchSummary s2 = await dispatcher.DispatchDueOnceAsync(ct);
         Assert.Equal(1, s2.Succeeded);
 

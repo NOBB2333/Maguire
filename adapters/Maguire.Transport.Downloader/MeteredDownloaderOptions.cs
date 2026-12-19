@@ -48,6 +48,11 @@ public sealed class MeteredDownloaderOptions
     /// Gets a value indicating whether private/link-local/unspecified SSRF IP ranges are blocked (defaults to <see langword="true"/>).
     /// </summary>
     public bool EnforceSsrfProtection { get; init; } = true;
+
+    /// <summary>
+    /// Gets the maximum number of hop-by-hop HTTP redirects allowed per request (defaults to 5).
+    /// </summary>
+    public int MaxRedirects { get; init; } = 5;
 }
 
 internal static class DownloaderEndpointSecurity

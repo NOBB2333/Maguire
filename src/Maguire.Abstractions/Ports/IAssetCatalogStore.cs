@@ -60,6 +60,7 @@ public sealed record AssetReferenceRecord(
 /// <param name="FlushedBytes">Number of contiguous bytes durably flushed to disk (<c>RandomAccess.FlushToDisk</c>).</param>
 /// <param name="PartialChunkHashes">Optional ordered SHA-256 digests of flushed chunks.</param>
 /// <param name="UpdatedAtUtc">UTC timestamp when checkpoint was updated.</param>
+/// <param name="Version">Monotonic CAS checkpoint version (0 for unversioned legacy writes; strictly increasing for CAS-guarded writes).</param>
 public sealed record AssetDownloadCheckpoint(
     string AssetKey,
     TenantId TenantId,
@@ -69,7 +70,8 @@ public sealed record AssetDownloadCheckpoint(
     long? TotalLength,
     long FlushedBytes,
     IReadOnlyList<string> PartialChunkHashes,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    long Version = 0);
 
 /// <summary>
 /// Atomic catalog commit request executed only after the payload is verified and staged in <see cref="IObjectStore"/>.
@@ -295,6 +297,37 @@ public interface IAssetCatalogStore
     ValueTask SaveCheckpointAsync(
         AssetDownloadCheckpoint checkpoint,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Atomically persists or updates a durable range-resume checkpoint using a monotonic version CAS guard.
+    /// Returns <see langword="false"/> when a concurrent writer has already persisted an equal or higher
+    /// <see cref="AssetDownloadCheckpoint.Version"/>.
+    /// </summary>
+    async ValueTask<bool> TrySaveCheckpointAsync(
+        AssetDownloadCheckpoint checkpoint,
+        CancellationToken ct = default)
+    {
+        await SaveCheckpointAsync(checkpoint, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
+    /// Atomically attaches a new asset reference ONLY if the tenant-scoped CAS object still exists in the catalog
+    /// (preventing HTTP 304 Not Modified from resurrecting GC-deleted CAS objects).
+    /// Returns <see langword="null"/> if the object no longer exists.
+    /// </summary>
+    async ValueTask<AssetObjectRecord?> TryAddReferenceToExistingObjectAsync(
+        AssetCommitRequest request,
+        CancellationToken ct = default)
+    {
+        AssetObjectRecord? existing = await FindObjectByDigestAsync(request.TenantId, request.Digest, ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return null;
+        }
+
+        return await CommitObjectAndReferenceAsync(request, ct).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Deletes a download checkpoint after successful completion or version reset.

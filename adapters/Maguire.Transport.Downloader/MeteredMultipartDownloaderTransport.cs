@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -16,8 +17,10 @@ namespace Maguire.Transport.Downloader;
 /// <summary>
 /// Quota-metered multipart <see cref="ITransport"/> adapter wrapping <c>Downloader</c> (<c>7.1.0</c>)
 /// (<c>TECHNICAL-SPEC.md</c> §9.2, <c>A04 P0</c>). Every single physical probe, chunk range request,
-/// and retry passes through an intercepted <see cref="MeteredHttpMessageHandler"/> that enforces
-/// <see cref="RequestTarget.MatchesOrigin"/>, SSRF checks, and per-physical-request
+/// redirect hop, and retry passes through an intercepted <see cref="MeteredHttpMessageHandler"/> that enforces
+/// <see cref="RequestTarget.MatchesOrigin"/>, DNS-rebinding-safe SSRF checks, hop-by-hop redirects with credential
+/// stripping, <c>Accept-Encoding: identity</c>, strong ETag locking across <c>206</c> slices, deduplicated streaming
+/// <c>MaxResponseBytes</c> enforcement before full disk write, and per-physical-request
 /// <see cref="IResourceGovernor.AcquireHttpPermitAsync"/> metering.
 /// </summary>
 public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposable
@@ -52,6 +55,11 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         if (_options.ChunkCount <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "ChunkCount must be positive.");
+        }
+
+        if (_options.MaxRedirects < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxRedirects cannot be negative.");
         }
 
         Directory.CreateDirectory(_options.StagingDirectory);
@@ -102,6 +110,24 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         string tempFilePath = Path.Combine(_options.StagingDirectory, $"dl-{Guid.NewGuid():N}.part");
         int timeoutMs = Math.Clamp((int)_options.RequestTimeout.TotalMilliseconds, 1000, int.MaxValue);
         ObservedResponseHeaderSink headerSink = new();
+        DownloadConsistencyState consistencyState = new(request.ResolvedUri);
+        DownloadService? activeService = null;
+
+        consistencyState.OnFatalErrorRecorded += () =>
+        {
+            try
+            {
+                DownloadService? svc = Volatile.Read(ref activeService);
+                if (svc is not null)
+                {
+                    _ = svc.CancelTaskAsync();
+                }
+            }
+            catch
+            {
+                // Best-effort abort of remaining chunk workers upon fatal violation.
+            }
+        };
 
         DownloadConfiguration config = new()
         {
@@ -121,17 +147,37 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
                 context,
                 _options,
                 headerSink,
+                consistencyState,
                 () => Interlocked.Increment(ref _totalPhysicalRequestsMetered),
                 _innerHandlerFactory?.Invoke() ?? CreateDefaultSocketsHandler()),
         };
 
         using DownloadService downloader = new(config);
+        Volatile.Write(ref activeService, downloader);
         using IDisposable? activeDownload = _downloadTracker?.BeginDownload(context.TenantId, context.RunId, context.SpiderId);
+
+        Exception? completedError = null;
+        downloader.DownloadFileCompleted += (_, args) =>
+        {
+            if (args.Error is not null)
+            {
+                Volatile.Write(ref completedError, args.Error);
+            }
+        };
 
         try
         {
             await downloader.DownloadFileTaskAsync(request.ResolvedUri.AbsoluteUri, tempFilePath, ct)
                 .ConfigureAwait(false);
+
+            // Surface any fatal SSRF / MaxResponseBytes / Content-Encoding / Rotating-ETag violation FIRST!
+            consistencyState.ThrowIfFatal();
+
+            Exception? capturedError = Volatile.Read(ref completedError);
+            if (capturedError is not null)
+            {
+                throw capturedError;
+            }
 
             if (!File.Exists(tempFilePath))
             {
@@ -188,6 +234,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         catch
         {
             TryDeleteFile(tempFilePath);
+            consistencyState.ThrowIfFatal();
             throw;
         }
     }
@@ -206,11 +253,13 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         CancellationToken ct)
     {
         ObservedResponseHeaderSink headerSink = new();
+        DownloadConsistencyState consistencyState = new(request.ResolvedUri);
         using MeteredHttpMessageHandler handler = new(
             _resourceGovernor,
             context,
             _options,
             headerSink,
+            consistencyState,
             () => Interlocked.Increment(ref _totalPhysicalRequestsMetered),
             _innerHandlerFactory?.Invoke() ?? CreateDefaultSocketsHandler());
         using HttpMessageInvoker invoker = new(handler);
@@ -219,6 +268,11 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
 
         foreach ((string name, IReadOnlyList<string> values) in request.EffectiveHeaders)
         {
+            if (name.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (name.StartsWith("Content-", StringComparison.OrdinalIgnoreCase))
             {
                 if (msg.Content is not null)
@@ -322,6 +376,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         RequestConfiguration reqConfig = new()
         {
             AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.None,
             KeepAlive = true,
             Headers = new WebHeaderCollection(),
         };
@@ -329,7 +384,8 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         foreach ((string name, IReadOnlyList<string> values) in request.EffectiveHeaders)
         {
             if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -346,6 +402,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
             }
         }
 
+        reqConfig.Headers["Accept-Encoding"] = "identity";
         return reqConfig;
     }
 
@@ -353,6 +410,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         new()
         {
             AllowAutoRedirect = false,
+            UseProxy = false,
             UseCookies = false,
             AutomaticDecompression = DecompressionMethods.None,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
@@ -393,6 +451,22 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         throw lastException ?? new HttpRequestException($"Failed to connect to '{context.DnsEndPoint.Host}:{context.DnsEndPoint.Port}'.");
     }
 
+    internal static bool IsStrongETag(string? etag)
+    {
+        if (string.IsNullOrWhiteSpace(etag))
+        {
+            return false;
+        }
+
+        string trimmed = etag.Trim();
+        if (trimmed.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"';
+    }
+
     private static void TryDeleteFile(string path)
     {
         try
@@ -404,6 +478,123 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         }
         catch
         {
+        }
+    }
+
+    private sealed class DownloadConsistencyState(Uri initialUri)
+    {
+        private readonly Lock _gate = new();
+        private readonly Dictionary<(long From, long To), long> _maxBytesPerRangeSlice = new();
+        private string? _lockedStrongETag;
+        private long _dedupedCumulativeRangeBytes;
+        private long _unrangedFallbackBytes;
+        private Exception? _fatalError;
+        private int _hasRedirected;
+
+        public event Action? OnFatalErrorRecorded;
+
+        public Uri InitialUri => initialUri;
+        public bool HasRedirected => Volatile.Read(ref _hasRedirected) != 0;
+
+        public void MarkRedirected() => Volatile.Write(ref _hasRedirected, 1);
+
+        public Exception RecordFatalError(Exception ex)
+        {
+            if (Interlocked.CompareExchange(ref _fatalError, ex, null) is null)
+            {
+                OnFatalErrorRecorded?.Invoke();
+            }
+
+            return Volatile.Read(ref _fatalError) ?? ex;
+        }
+
+        public void ThrowIfFatal()
+        {
+            Exception? err = Volatile.Read(ref _fatalError);
+            if (err is not null)
+            {
+                throw err;
+            }
+        }
+
+        public void ObserveInitialETag(string? rawETag)
+        {
+            if (!IsStrongETag(rawETag))
+            {
+                return;
+            }
+
+            string trimmed = rawETag!.Trim();
+            using (_gate.EnterScope())
+            {
+                _lockedStrongETag ??= trimmed;
+            }
+        }
+
+        public void ValidateAndLock206ETag(string? rawETag)
+        {
+            if (!IsStrongETag(rawETag))
+            {
+                InvalidDataException ex = new(
+                    $"Downloader 206 Partial Content response carried missing or weak ETag ('{rawETag ?? "<missing>"}').");
+                throw RecordFatalError(ex);
+            }
+
+            string trimmed = rawETag!.Trim();
+            using (_gate.EnterScope())
+            {
+                if (_lockedStrongETag is null)
+                {
+                    _lockedStrongETag = trimmed;
+                    return;
+                }
+
+                if (!string.Equals(_lockedStrongETag, trimmed, StringComparison.Ordinal))
+                {
+                    InvalidDataException ex = new(
+                        $"Rotating strong ETag detected across chunked 206 responses (expected '{_lockedStrongETag}', received '{trimmed}').");
+                    throw RecordFatalError(ex);
+                }
+            }
+        }
+
+        public void RecordRangeSliceProgress(
+            long? rangeFrom,
+            long? rangeTo,
+            long responseBytesSoFar,
+            long deltaBytes,
+            long maxBytes)
+        {
+            long effectiveTotal;
+            using (_gate.EnterScope())
+            {
+                if (rangeFrom.HasValue && rangeTo.HasValue)
+                {
+                    // Deduplicate retried 206 range slices by (From, To) so retries never double-count against MaxResponseBytes!
+                    (long From, long To) key = (rangeFrom.Value, rangeTo.Value);
+                    long prevMax = _maxBytesPerRangeSlice.GetValueOrDefault(key, 0L);
+                    if (responseBytesSoFar > prevMax)
+                    {
+                        _maxBytesPerRangeSlice[key] = responseBytesSoFar;
+                        _dedupedCumulativeRangeBytes += responseBytesSoFar - prevMax;
+                    }
+                }
+                else
+                {
+                    _unrangedFallbackBytes += deltaBytes;
+                }
+
+                effectiveTotal = _dedupedCumulativeRangeBytes + _unrangedFallbackBytes;
+            }
+
+            if (effectiveTotal > maxBytes)
+            {
+                InvalidOperationException ex = new(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Cumulative streamed response bytes ({effectiveTotal}) exceeded MaxResponseBytes ceiling {maxBytes}."));
+                throw RecordFatalError(ex);
+            }
         }
     }
 
@@ -443,6 +634,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         private readonly Maguire.Abstractions.Ports.TransportContext _context;
         private readonly MeteredDownloaderOptions _options;
         private readonly ObservedResponseHeaderSink _headerSink;
+        private readonly DownloadConsistencyState _state;
         private readonly Action _onPhysicalRequest;
 
         public MeteredHttpMessageHandler(
@@ -450,6 +642,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
             Maguire.Abstractions.Ports.TransportContext context,
             MeteredDownloaderOptions options,
             ObservedResponseHeaderSink headerSink,
+            DownloadConsistencyState state,
             Action onPhysicalRequest,
             HttpMessageHandler innerHandler)
             : base(innerHandler)
@@ -458,6 +651,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
             _context = context;
             _options = options;
             _headerSink = headerSink;
+            _state = state;
             _onPhysicalRequest = onPhysicalRequest;
         }
 
@@ -465,73 +659,306 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
+            _state.ThrowIfFatal();
+
             if (request.RequestUri is null || !request.RequestUri.IsAbsoluteUri)
             {
-                throw new InvalidOperationException("Physical HTTP request must carry an absolute URI.");
+                throw _state.RecordFatalError(new InvalidOperationException("Physical HTTP request must carry an absolute URI."));
             }
 
-            if (!_context.Target.MatchesOrigin(request.RequestUri))
-            {
-                throw new UnauthorizedAccessException(
-                    $"Downloader chunk URI '{request.RequestUri}' violates RequestTarget.AllowedOrigin '{_context.Target.AllowedOrigin}'.");
-            }
-
-            await DownloaderEndpointSecurity.ValidateOrThrowAsync(
-                request.RequestUri,
-                _options.AllowedLoopbackAuthorities,
-                _options.EnforceSsrfProtection,
-                cancellationToken).ConfigureAwait(false);
-
-            // A04 P0: Every physical probe, chunk range request, and retry MUST acquire its own governor permit
-            // (taking true ownership of RequestExecutor's pre-acquired primary permit at most once when supplied).
-            IResourcePermit? preAcquired = _context.TryTakePreAcquiredPrimaryPermit?.Invoke();
-            IResourcePermit permit;
-            if (preAcquired is not null)
-            {
-                permit = preAcquired;
-            }
-            else if (_context.TryConsumePreAcquiredPrimaryPermit?.Invoke() == true)
-            {
-                permit = PreAcquiredNonOwningPermit.Instance;
-            }
-            else
-            {
-                HttpAdmissionRequest admission = new(
-                    _context.TenantId ?? TenantId.Create("default"),
-                    _context.SolutionId ?? SolutionId.Create("default"),
-                    _context.SpiderId ?? SpiderId.Create("downloader"),
-                    _context.RunId ?? RunId.FromInt64(1),
-                    _context.Target,
-                    _context.Worker,
-                    EstimatedResponseBytes: 4096,
-                    ConsumeRateToken: true);
-
-                permit = await _governor.AcquireHttpPermitAsync(admission, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            _onPhysicalRequest();
+            HttpRequestMessage currentRequest = request;
+            bool ownedRequest = false;
+            int redirects = 0;
 
             try
             {
-                HttpResponseMessage response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                long maxBytes = _context.MaxResponseBytes > 0 ? _context.MaxResponseBytes : long.MaxValue;
-                if (response.Content.Headers.ContentLength is long contentLength && contentLength > maxBytes)
+                while (true)
                 {
-                    response.Dispose();
-                    throw new InvalidOperationException(
-                        $"Response Content-Length {contentLength} exceeds MaxResponseBytes ceiling {maxBytes}.");
+                    _state.ThrowIfFatal();
+                    Uri hopUri = currentRequest.RequestUri!;
+
+                    if (!_context.Target.MatchesOrigin(hopUri))
+                    {
+                        throw _state.RecordFatalError(new UnauthorizedAccessException(
+                            $"Downloader URI '{hopUri}' violates RequestTarget.AllowedOrigin '{_context.Target.AllowedOrigin}'."));
+                    }
+
+                    try
+                    {
+                        await DownloaderEndpointSecurity.ValidateOrThrowAsync(
+                            hopUri,
+                            _options.AllowedLoopbackAuthorities,
+                            _options.EnforceSsrfProtection,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        throw _state.RecordFatalError(ex);
+                    }
+
+                    EnforceIdentityAcceptEncoding(currentRequest);
+
+                    if (_state.HasRedirected && !Uri.Equals(hopUri, _state.InitialUri))
+                    {
+                        StripSensitiveHeaders(currentRequest.Headers);
+                    }
+
+                    // A04 P0: Every physical probe, chunk range request, redirect hop, and retry acquires its own governor permit
+                    // (taking true ownership of RequestExecutor's pre-acquired primary permit at most once when supplied).
+                    IResourcePermit? preAcquired = _context.TryTakePreAcquiredPrimaryPermit?.Invoke();
+                    IResourcePermit permit;
+                    if (preAcquired is not null)
+                    {
+                        permit = preAcquired;
+                    }
+                    else if (_context.TryConsumePreAcquiredPrimaryPermit?.Invoke() == true)
+                    {
+                        permit = PreAcquiredNonOwningPermit.Instance;
+                    }
+                    else
+                    {
+                        HttpAdmissionRequest admission = new(
+                            _context.TenantId ?? TenantId.Create("default"),
+                            _context.SolutionId ?? SolutionId.Create("default"),
+                            _context.SpiderId ?? SpiderId.Create("downloader"),
+                            _context.RunId ?? RunId.FromInt64(1),
+                            _context.Target,
+                            _context.Worker,
+                            EstimatedResponseBytes: 4096,
+                            ConsumeRateToken: true);
+
+                        permit = await _governor.AcquireHttpPermitAsync(admission, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    _onPhysicalRequest();
+
+                    HttpResponseMessage response;
+                    try
+                    {
+                        response = await base.SendAsync(currentRequest, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await permit.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+
+                    int status = (int)response.StatusCode;
+                    if (status is 301 or 302 or 303 or 307 or 308 &&
+                        response.Headers.TryGetValues("Location", out IEnumerable<string>? locValues))
+                    {
+                        List<string> locations = locValues.Where(static v => !string.IsNullOrWhiteSpace(v)).Select(static v => v.Trim()).ToList();
+                        response.Dispose();
+                        await permit.DisposeAsync().ConfigureAwait(false);
+
+                        if (locations.Count > 1)
+                        {
+                            throw _state.RecordFatalError(new UnauthorizedAccessException(
+                                "Downloader redirect blocked: ambiguous multiple Location headers."));
+                        }
+
+                        if (locations.Count == 1)
+                        {
+                            if (redirects >= _options.MaxRedirects)
+                            {
+                                throw _state.RecordFatalError(new HttpRequestException(
+                                    string.Create(CultureInfo.InvariantCulture, $"Downloader exceeded maximum redirect hops ({_options.MaxRedirects})."),
+                                    inner: null,
+                                    (HttpStatusCode)status));
+                            }
+
+                            Uri nextUri = ResolveRedirectUri(hopUri, locations[0]);
+                            if (!_context.Target.MatchesOrigin(nextUri))
+                            {
+                                throw _state.RecordFatalError(new UnauthorizedAccessException(
+                                    $"Downloader redirect URI '{nextUri}' violates RequestTarget.AllowedOrigin '{_context.Target.AllowedOrigin}'."));
+                            }
+
+                            try
+                            {
+                                await DownloaderEndpointSecurity.ValidateOrThrowAsync(
+                                    nextUri,
+                                    _options.AllowedLoopbackAuthorities,
+                                    _options.EnforceSsrfProtection,
+                                    cancellationToken).ConfigureAwait(false);
+                            }
+                            catch (UnauthorizedAccessException ex)
+                            {
+                                throw _state.RecordFatalError(ex);
+                            }
+
+                            _state.MarkRedirected();
+                            HttpMethod nextMethod = status == 303 || ((status is 301 or 302) && currentRequest.Method == HttpMethod.Post)
+                                ? HttpMethod.Get
+                                : currentRequest.Method;
+                            HttpRequestMessage nextRequest = new(nextMethod, nextUri);
+
+                            foreach (KeyValuePair<string, IEnumerable<string>> header in currentRequest.Headers)
+                            {
+                                if (!header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) &&
+                                    !header.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) &&
+                                    !header.Key.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) &&
+                                    !header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    nextRequest.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                                }
+                            }
+
+                            if (ownedRequest)
+                            {
+                                currentRequest.Dispose();
+                            }
+
+                            currentRequest = nextRequest;
+                            ownedRequest = true;
+                            redirects++;
+                            continue;
+                        }
+                    }
+
+                    bool isHead = currentRequest.Method == HttpMethod.Head;
+
+                    try
+                    {
+                        if (HasNonIdentityContentEncoding(response))
+                        {
+                            response.Dispose();
+                            throw _state.RecordFatalError(new InvalidDataException(
+                                "Remote server returned non-identity Content-Encoding despite 'Accept-Encoding: identity'."));
+                        }
+
+                        string? responseETag = response.Headers.ETag?.ToString();
+                        if (status == 206)
+                        {
+                            _state.ValidateAndLock206ETag(responseETag);
+                        }
+                        else if (status == 200)
+                        {
+                            _state.ObserveInitialETag(responseETag);
+                        }
+
+                        long maxBytes = _context.MaxResponseBytes > 0 ? _context.MaxResponseBytes : long.MaxValue;
+                        if (response.Content.Headers.ContentLength is long contentLength && contentLength > maxBytes)
+                        {
+                            response.Dispose();
+                            throw _state.RecordFatalError(new InvalidOperationException(
+                                $"Response Content-Length {contentLength} exceeds MaxResponseBytes ceiling {maxBytes}."));
+                        }
+
+                        if (status == 206 &&
+                            response.Content.Headers.ContentRange is { HasLength: true, Length: > 0 } contentRange &&
+                            contentRange.Length.Value > maxBytes)
+                        {
+                            response.Dispose();
+                            throw _state.RecordFatalError(new InvalidOperationException(
+                                $"Response Content-Range total {contentRange.Length.Value} exceeds MaxResponseBytes ceiling {maxBytes}."));
+                        }
+
+                        _headerSink.Capture(response);
+
+                        bool isSingleByteProbe = status == 206 &&
+                            response.Content.Headers.ContentRange is { From: 0, To: 0, HasLength: true, Length: > 1 };
+
+                        long? rangeFrom = null;
+                        long? rangeTo = null;
+                        long? exactSliceCap = null;
+                        if (status == 206 &&
+                            response.Content.Headers.ContentRange is { HasRange: true, From: long from, To: long to } &&
+                            to >= from)
+                        {
+                            rangeFrom = from;
+                            rangeTo = to;
+                            exactSliceCap = checked(to - from + 1);
+                        }
+
+                        response.Content = new PermitAndBoundedHttpContent(
+                            response.Content,
+                            permit,
+                            maxBytes,
+                            isHead ? null : exactSliceCap,
+                            rangeFrom,
+                            rangeTo,
+                            countTowardCumulativeRange: !isHead && status == 206 && !isSingleByteProbe,
+                            enforceStreamingCap: !isHead && maxBytes < long.MaxValue,
+                            _state);
+
+                        return response;
+                    }
+                    catch
+                    {
+                        response.Dispose();
+                        await permit.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+            }
+            finally
+            {
+                if (ownedRequest)
+                {
+                    currentRequest.Dispose();
+                }
+            }
+        }
+
+        private static void EnforceIdentityAcceptEncoding(HttpRequestMessage request)
+        {
+            request.Headers.AcceptEncoding.Clear();
+            request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
+        }
+
+        private static void StripSensitiveHeaders(HttpRequestHeaders headers)
+        {
+            headers.Remove("Authorization");
+            headers.Remove("Proxy-Authorization");
+            headers.Remove("Cookie");
+            headers.Remove("Host");
+        }
+
+        private static Uri ResolveRedirectUri(Uri baseUri, string rawLocation)
+        {
+            string trimmed = rawLocation.Trim();
+            if (trimmed.StartsWith("//", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"/\", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"\/", StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException("Protocol-relative redirect Location header is blocked by SSRF policy.");
+            }
+
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absolute))
+            {
+                return absolute;
+            }
+
+            if (Uri.TryCreate(baseUri, trimmed, out Uri? relative) && relative.IsAbsoluteUri)
+            {
+                return relative;
+            }
+
+            throw new UnauthorizedAccessException($"Malformed redirect Location '{trimmed}' is blocked by SSRF policy.");
+        }
+
+        private static bool HasNonIdentityContentEncoding(HttpResponseMessage response)
+        {
+            foreach (string encoding in response.Content.Headers.ContentEncoding)
+            {
+                if (string.IsNullOrWhiteSpace(encoding))
+                {
+                    continue;
                 }
 
-                _headerSink.Capture(response);
-                response.Content = new PermitBoundHttpContent(response.Content, permit);
-                return response;
+                foreach (string token in encoding.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (!string.Equals(token, "identity", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
             }
-            catch
-            {
-                await permit.DisposeAsync().ConfigureAwait(false);
-                throw;
-            }
+
+            return false;
         }
     }
 
@@ -546,16 +973,39 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class PermitBoundHttpContent : HttpContent
+    private sealed class PermitAndBoundedHttpContent : HttpContent
     {
         private readonly HttpContent _inner;
         private readonly IResourcePermit _permit;
+        private readonly long _maxBytes;
+        private readonly long? _sliceCap;
+        private readonly long? _rangeFrom;
+        private readonly long? _rangeTo;
+        private readonly bool _countTowardCumulativeRange;
+        private readonly bool _enforceStreamingCap;
+        private readonly DownloadConsistencyState _state;
         private int _released;
 
-        public PermitBoundHttpContent(HttpContent inner, IResourcePermit permit)
+        public PermitAndBoundedHttpContent(
+            HttpContent inner,
+            IResourcePermit permit,
+            long maxBytes,
+            long? sliceCap,
+            long? rangeFrom,
+            long? rangeTo,
+            bool countTowardCumulativeRange,
+            bool enforceStreamingCap,
+            DownloadConsistencyState state)
         {
             _inner = inner;
             _permit = permit;
+            _maxBytes = maxBytes;
+            _sliceCap = sliceCap;
+            _rangeFrom = rangeFrom;
+            _rangeTo = rangeTo;
+            _countTowardCumulativeRange = countTowardCumulativeRange;
+            _enforceStreamingCap = enforceStreamingCap;
+            _state = state;
 
             foreach (KeyValuePair<string, IEnumerable<string>> header in inner.Headers)
             {
@@ -563,8 +1013,11 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
             }
         }
 
-        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
-            _inner.CopyToAsync(stream);
+        protected override async Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context)
+        {
+            await using Stream bounded = await CreateContentReadStreamAsync().ConfigureAwait(false);
+            await bounded.CopyToAsync(stream).ConfigureAwait(false);
+        }
 
         protected override bool TryComputeLength(out long length)
         {
@@ -581,13 +1034,31 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         protected override async Task<Stream> CreateContentReadStreamAsync()
         {
             Stream innerStream = await _inner.ReadAsStreamAsync().ConfigureAwait(false);
-            return new PermitReleasingStream(innerStream, ReleasePermitOnce);
+            return new PermitAndBoundedStream(
+                innerStream,
+                ReleasePermitOnce,
+                _maxBytes,
+                _sliceCap,
+                _rangeFrom,
+                _rangeTo,
+                _countTowardCumulativeRange,
+                _enforceStreamingCap,
+                _state);
         }
 
         protected override async Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken)
         {
             Stream innerStream = await _inner.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            return new PermitReleasingStream(innerStream, ReleasePermitOnce);
+            return new PermitAndBoundedStream(
+                innerStream,
+                ReleasePermitOnce,
+                _maxBytes,
+                _sliceCap,
+                _rangeFrom,
+                _rangeTo,
+                _countTowardCumulativeRange,
+                _enforceStreamingCap,
+                _state);
         }
 
         protected override void Dispose(bool disposing)
@@ -610,22 +1081,38 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
         }
     }
 
-    private sealed class PermitReleasingStream(Stream inner, Action onDisposed) : Stream
+    private sealed class PermitAndBoundedStream(
+        Stream inner,
+        Action onDisposed,
+        long maxBytes,
+        long? sliceCap,
+        long? rangeFrom,
+        long? rangeTo,
+        bool countTowardCumulativeRange,
+        bool enforceStreamingCap,
+        DownloadConsistencyState state) : Stream
     {
+        private long _responseBytesRead;
         private int _disposed;
 
         public override bool CanRead => inner.CanRead;
-        public override bool CanSeek => inner.CanSeek;
-        public override bool CanWrite => inner.CanWrite;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
         public override long Length => inner.Length;
-        public override long Position { get => inner.Position; set => inner.Position = value; }
+        public override long Position { get => _responseBytesRead; set => throw new NotSupportedException(); }
         public override void Flush() => inner.Flush();
+
         public override int Read(byte[] buffer, int offset, int count)
         {
+            state.ThrowIfFatal();
             int read = inner.Read(buffer, offset, count);
             if (read == 0)
             {
                 onDisposed();
+            }
+            else
+            {
+                AccountBytes(read);
             }
 
             return read;
@@ -633,10 +1120,15 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            state.ThrowIfFatal();
             int read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             if (read == 0)
             {
                 onDisposed();
+            }
+            else
+            {
+                AccountBytes(read);
             }
 
             return read;
@@ -644,9 +1136,33 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
             ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
-        public override void SetLength(long value) => inner.SetLength(value);
-        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+
+        private void AccountBytes(int read)
+        {
+            _responseBytesRead += read;
+            if (!enforceStreamingCap)
+            {
+                return;
+            }
+
+            if (_responseBytesRead > maxBytes || (sliceCap.HasValue && _responseBytesRead > sliceCap.Value))
+            {
+                InvalidOperationException ex = new(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Streamed response ({_responseBytesRead} bytes) exceeded MaxResponseBytes ceiling {maxBytes}."));
+                throw state.RecordFatalError(ex);
+            }
+
+            if (countTowardCumulativeRange)
+            {
+                state.RecordRangeSliceProgress(rangeFrom, rangeTo, _responseBytesRead, read, maxBytes);
+            }
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
         protected override void Dispose(bool disposing)
         {

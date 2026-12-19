@@ -15,6 +15,7 @@ public sealed class KafkaEventReplayConsumer
     private readonly string _consumerId;
     private readonly IKafkaProducerSession? _dlqProducer;
     private readonly string? _dlqTopic;
+    private readonly TimeSpan _processingLease;
 
     /// <summary>
     /// Initializes a new <see cref="KafkaEventReplayConsumer"/>.
@@ -24,7 +25,8 @@ public sealed class KafkaEventReplayConsumer
         IInboxStore inboxStore,
         string consumerId = "kafka-inbox",
         IKafkaProducerSession? dlqProducer = null,
-        string? dlqTopic = null)
+        string? dlqTopic = null,
+        TimeSpan? processingLease = null)
     {
         ArgumentNullException.ThrowIfNull(consumer);
         ArgumentNullException.ThrowIfNull(inboxStore);
@@ -35,11 +37,18 @@ public sealed class KafkaEventReplayConsumer
             throw new InvalidOperationException("KafkaEventReplayConsumer requires EnableAutoCommit = false.");
         }
 
+        TimeSpan lease = processingLease ?? TimeSpan.FromSeconds(30);
+        if (lease <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(processingLease), "ProcessingLease must be positive.");
+        }
+
         _consumer = consumer;
         _inboxStore = inboxStore;
         _consumerId = consumerId.Trim();
         _dlqProducer = dlqProducer;
         _dlqTopic = string.IsNullOrWhiteSpace(dlqTopic) ? null : dlqTopic.Trim();
+        _processingLease = lease;
     }
 
     /// <summary>
@@ -98,11 +107,57 @@ public sealed class KafkaEventReplayConsumer
             return true;
         }
 
-        await _inboxStore.TryExecuteIdempotentAsync(
-            _consumerId,
-            record.EventId,
-            token => handler(record, token),
-            ct).ConfigureAwait(false);
+        if (_inboxStore.SupportsTwoPhaseProcessing)
+        {
+            InboxProcessingClaim claim = await _inboxStore
+                .TryBeginProcessingAsync(_consumerId, record.EventId, _processingLease, ct)
+                .ConfigureAwait(false);
+
+            if (claim.Outcome == InboxClaimOutcome.CurrentlyInProgress)
+            {
+                throw new InboxLeaseConflictException(
+                    $"Event '{record.EventId}' is currently being processed under an active lease for consumer '{_consumerId}'.");
+            }
+
+            if (claim.Outcome == InboxClaimOutcome.Acquired)
+            {
+                try
+                {
+                    await handler(record, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    try
+                    {
+                        _ = await _inboxStore
+                            .TryAbortProcessingAsync(_consumerId, record.EventId, claim.ProcessingEpoch, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+
+                    throw;
+                }
+
+                bool completed = await _inboxStore
+                    .CompleteProcessingAsync(_consumerId, record.EventId, claim.ProcessingEpoch, ct)
+                    .ConfigureAwait(false);
+                if (!completed)
+                {
+                    throw new InboxLeaseConflictException(
+                        $"Inbox processing lease epoch {claim.ProcessingEpoch} for ({_consumerId}, {record.EventId}) was lost before completion.");
+                }
+            }
+        }
+        else
+        {
+            await _inboxStore.TryExecuteIdempotentAsync(
+                _consumerId,
+                record.EventId,
+                token => handler(record, token),
+                ct).ConfigureAwait(false);
+        }
 
         await _consumer.CommitOffsetAsync(record, ct).ConfigureAwait(false);
         return true;

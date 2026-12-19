@@ -106,6 +106,68 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
     }
 
     /// <inheritdoc />
+    public ValueTask<AssetObjectRecord?> TryAddReferenceToExistingObjectAsync(
+        AssetCommitRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ct.ThrowIfCancellationRequested();
+
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        using (_gate.EnterScope())
+        {
+            (string Value, string) key = (request.TenantId.Value, request.Digest.Value);
+            if (!_objects.TryGetValue(key, out AssetObjectRecord? obj))
+            {
+                return ValueTask.FromResult<AssetObjectRecord?>(null);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.IdempotencyKey) && request.RunId.HasValue)
+            {
+                string idem = request.IdempotencyKey.Trim();
+                bool duplicate = _references.Any(r =>
+                    r.Record.TenantId == request.TenantId &&
+                    r.Record.RunId == request.RunId &&
+                    string.Equals(r.IdempotencyKey, idem, StringComparison.Ordinal));
+                if (duplicate)
+                {
+                    return ValueTask.FromResult<AssetObjectRecord?>(obj);
+                }
+            }
+
+            long refId = ++_nextRefId;
+            AssetReferenceRecord refRecord = new(
+                refId,
+                request.TenantId,
+                request.RunId,
+                request.TaskId,
+                request.Digest,
+                request.SourceUri,
+                request.AuthorizationScope,
+                request.ETag,
+                now);
+            _references.Add(new ReferenceEntry(
+                refRecord,
+                string.IsNullOrWhiteSpace(request.BusinessKey) ? null : request.BusinessKey.Trim(),
+                string.IsNullOrWhiteSpace(request.FileName) ? null : request.FileName.Trim(),
+                string.IsNullOrWhiteSpace(request.IdempotencyKey) ? null : request.IdempotencyKey.Trim()));
+
+            return ValueTask.FromResult<AssetObjectRecord?>(obj);
+        }
+    }
+
+    /// <summary>
+    /// Deletes a CAS object record from the in-memory catalog (for orphan GC and 304 non-resurrection testing).
+    /// </summary>
+    public bool RemoveObject(TenantId tenantId, AssetId digest)
+    {
+        using (_gate.EnterScope())
+        {
+            return _objects.Remove((tenantId.Value, digest.Value));
+        }
+    }
+
+    /// <inheritdoc />
     public ValueTask<IReadOnlyList<AssetReferenceRecord>> GetReferencesByTaskAsync(
         TenantId tenantId,
         GlobalTaskId taskId,
@@ -149,14 +211,39 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
     }
 
     /// <inheritdoc />
-    public ValueTask SaveCheckpointAsync(
+    public async ValueTask SaveCheckpointAsync(
+        AssetDownloadCheckpoint checkpoint,
+        CancellationToken ct = default)
+    {
+        bool saved = await TrySaveCheckpointAsync(checkpoint, ct).ConfigureAwait(false);
+        if (!saved)
+        {
+            throw new InvalidOperationException(
+                $"Stale asset download checkpoint version conflict for '{checkpoint.TenantId.Value}/{checkpoint.AssetKey}' (version {checkpoint.Version}).");
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> TrySaveCheckpointAsync(
         AssetDownloadCheckpoint checkpoint,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
         ct.ThrowIfCancellationRequested();
-        _checkpoints[(checkpoint.TenantId.Value, checkpoint.AssetKey)] = checkpoint;
-        return ValueTask.CompletedTask;
+
+        (string TenantId, string AssetKey) key = (checkpoint.TenantId.Value, checkpoint.AssetKey);
+        using (_gate.EnterScope())
+        {
+            if (checkpoint.Version > 0 &&
+                _checkpoints.TryGetValue(key, out AssetDownloadCheckpoint? existing) &&
+                existing.Version >= checkpoint.Version)
+            {
+                return ValueTask.FromResult(false);
+            }
+
+            _checkpoints[key] = checkpoint;
+            return ValueTask.FromResult(true);
+        }
     }
 
     /// <inheritdoc />

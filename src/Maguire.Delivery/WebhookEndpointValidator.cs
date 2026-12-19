@@ -39,6 +39,11 @@ public sealed class WebhookSecurityPolicy
     /// Gets whether DNS hostnames are resolved to verify resolved IP addresses against SSRF ranges.
     /// </summary>
     public bool ResolveDns { get; init; } = true;
+
+    /// <summary>
+    /// Gets an optional custom DNS resolver override (used for deterministic DNS-rebinding testing).
+    /// </summary>
+    public Func<string, CancellationToken, ValueTask<IPAddress[]>>? DnsResolver { get; init; }
 }
 
 /// <summary>
@@ -103,7 +108,9 @@ public sealed class WebhookEndpointValidator
             IPAddress[] addresses;
             try
             {
-                addresses = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+                addresses = _policy.DnsResolver is not null
+                    ? await _policy.DnsResolver(host, ct).ConfigureAwait(false)
+                    : await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
             }
             catch (SocketException ex)
             {
@@ -156,7 +163,9 @@ public sealed class WebhookEndpointValidator
         IPAddress[] addresses;
         try
         {
-            addresses = await Dns.GetHostAddressesAsync(normalizedHost, ct).ConfigureAwait(false);
+            addresses = _policy.DnsResolver is not null
+                ? await _policy.DnsResolver(normalizedHost, ct).ConfigureAwait(false)
+                : await Dns.GetHostAddressesAsync(normalizedHost, ct).ConfigureAwait(false);
         }
         catch (SocketException ex)
         {

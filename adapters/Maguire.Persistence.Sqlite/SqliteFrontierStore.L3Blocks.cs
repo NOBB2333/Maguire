@@ -520,11 +520,25 @@ public sealed partial class SqliteFrontierStore
         }
     }
 
+    private static readonly TimeSpan DefaultSegmentReadLeaseDuration = TimeSpan.FromMinutes(5);
+
+    /// <inheritdoc />
+    public ValueTask<SegmentReadLeaseRecord?> AcquireSegmentReadLeaseAsync(
+        SegmentId segmentId,
+        CancellationToken ct = default) =>
+        AcquireSegmentReadLeaseAsync(segmentId, DefaultSegmentReadLeaseDuration, ct);
+
     /// <inheritdoc />
     public async ValueTask<SegmentReadLeaseRecord?> AcquireSegmentReadLeaseAsync(
         SegmentId segmentId,
+        TimeSpan leaseDuration,
         CancellationToken ct = default)
     {
+        if (leaseDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(leaseDuration), "Segment read lease duration must be positive.");
+        }
+
         await _writeGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -538,17 +552,22 @@ public sealed partial class SqliteFrontierStore
                 return null;
             }
 
-            string nowIso = FormatIso(_options.TimeProvider.GetUtcNow());
+            DateTimeOffset now = _options.TimeProvider.GetUtcNow();
+            DateTimeOffset leaseUntil = now + leaseDuration;
+            string nowIso = FormatIso(now);
+            string leaseUntilIso = FormatIso(leaseUntil);
+
             await using SqliteCommand cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO frontier_segment_read_lease (segment_id, manifest_generation, acquired_at_utc)
-                VALUES (@seg_id, @gen, @now);
+                INSERT INTO frontier_segment_read_lease (segment_id, manifest_generation, acquired_at_utc, lease_until_utc)
+                VALUES (@seg_id, @gen, @now, @lease_until);
                 SELECT last_insert_rowid();
                 """;
             cmd.Parameters.AddWithValue("@seg_id", segmentId.Value);
             cmd.Parameters.AddWithValue("@gen", manifest.ManifestGeneration);
             cmd.Parameters.AddWithValue("@now", nowIso);
+            cmd.Parameters.AddWithValue("@lease_until", leaseUntilIso);
 
             long leaseId = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
             await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -560,7 +579,49 @@ public sealed partial class SqliteFrontierStore
                 manifest.StoreId,
                 manifest.ObjectKey,
                 manifest.ByteLength,
-                manifest.Checksum);
+                manifest.Checksum,
+                leaseUntil);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> RenewSegmentReadLeaseAsync(
+        long leaseId,
+        TimeSpan leaseDuration,
+        CancellationToken ct = default)
+    {
+        if (leaseDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(leaseDuration), "Segment read lease duration must be positive.");
+        }
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            DateTimeOffset now = _options.TimeProvider.GetUtcNow();
+            string nowIso = FormatIso(now);
+            string newUntilIso = FormatIso(now + leaseDuration);
+
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE frontier_segment_read_lease
+                SET lease_until_utc = @new_until
+                WHERE lease_id = @lease_id
+                  AND (lease_until_utc IS NULL OR lease_until_utc > @now);
+                """;
+            cmd.Parameters.AddWithValue("@new_until", newUntilIso);
+            cmd.Parameters.AddWithValue("@lease_id", leaseId);
+            cmd.Parameters.AddWithValue("@now", nowIso);
+            int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return affected > 0;
         }
         finally
         {
@@ -691,25 +752,54 @@ public sealed partial class SqliteFrontierStore
         ArgumentNullException.ThrowIfNull(deleteOldObjectAsync);
 
         List<(long RetirementId, string StoreId, string ObjectKey)> drained = [];
-        await using (SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false))
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            await using SqliteCommand queryCmd = conn.CreateCommand();
-            queryCmd.CommandText = """
-                SELECT r.retirement_id, r.store_id, r.object_key
-                FROM frontier_segment_retirement r
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM frontier_segment_read_lease l
-                    WHERE l.segment_id = r.segment_id
-                      AND l.manifest_generation = r.manifest_generation
-                )
-                ORDER BY r.retirement_id ASC;
-                """;
-            await using SqliteDataReader reader = await queryCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            string nowIso = FormatIso(_options.TimeProvider.GetUtcNow());
+
+            await using (SqliteCommand pruneExpired = conn.CreateCommand())
             {
-                drained.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
+                pruneExpired.Transaction = tx;
+                pruneExpired.CommandText = """
+                    DELETE FROM frontier_segment_read_lease
+                    WHERE lease_until_utc IS NOT NULL
+                      AND lease_until_utc <= @now;
+                    """;
+                pruneExpired.Parameters.AddWithValue("@now", nowIso);
+                await pruneExpired.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
+
+            await using (SqliteCommand queryCmd = conn.CreateCommand())
+            {
+                queryCmd.Transaction = tx;
+                queryCmd.CommandText = """
+                    SELECT r.retirement_id, r.store_id, r.object_key
+                    FROM frontier_segment_retirement r
+                    WHERE NOT EXISTS (
+                        SELECT 1
+                        FROM frontier_segment_read_lease l
+                        WHERE l.segment_id = r.segment_id
+                          AND l.manifest_generation = r.manifest_generation
+                          AND (l.lease_until_utc IS NULL OR l.lease_until_utc > @now)
+                    )
+                    ORDER BY r.retirement_id ASC;
+                    """;
+                queryCmd.Parameters.AddWithValue("@now", nowIso);
+                await using SqliteDataReader reader = await queryCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    drained.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
         }
 
         int swept = 0;

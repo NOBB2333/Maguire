@@ -67,16 +67,48 @@ public interface IPlaywrightBrowserSession : IAsyncDisposable
 }
 
 /// <summary>
+/// Diagnostic probe result returned by <see cref="PlaywrightBrowserTransport.ProbeBrowserAvailabilityAsync"/>.
+/// </summary>
+/// <param name="IsAvailable"><see langword="true"/> if the Chromium executable is present on disk.</param>
+/// <param name="ExecutablePath">Resolved executable path probed, if known.</param>
+/// <param name="Reason">Human-readable probe status or actionable install guidance.</param>
+public sealed record BrowserAvailabilityProbeResult(
+    bool IsAvailable,
+    string? ExecutablePath,
+    string Reason);
+
+/// <summary>
 /// Factory producing isolated <see cref="IPlaywrightBrowserSession"/> instances backed by <c>Microsoft.Playwright</c>.
 /// </summary>
 public interface IPlaywrightBrowserProvider : IAsyncDisposable
 {
+    /// <summary>
+    /// Gets a value indicating whether sessions created by this provider route all physical browser egress
+    /// through <see cref="PlaywrightEgressProxy"/> (making the proxy the single authoritative HTTP permit meter).
+    /// </summary>
+    bool UsesEgressProxy => false;
+
     /// <summary>
     /// Creates a fresh isolated browser context with zero shared cookies, storage, or cache across tenants/sessions.
     /// </summary>
     ValueTask<IPlaywrightBrowserSession> CreateIsolatedSessionAsync(
         string isolationKey,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Creates a fresh isolated browser context optionally bound to a per-context <see cref="PlaywrightProxySessionLease"/>.
+    /// </summary>
+    ValueTask<IPlaywrightBrowserSession> CreateIsolatedSessionAsync(
+        string isolationKey,
+        PlaywrightProxySessionLease? proxyLease,
+        CancellationToken ct = default) =>
+        CreateIsolatedSessionAsync(isolationKey, ct);
+
+    /// <summary>
+    /// Probes whether the underlying browser executable is installed and available on disk.
+    /// </summary>
+    ValueTask<BrowserAvailabilityProbeResult> ProbeBrowserAvailabilityAsync(CancellationToken ct = default) =>
+        ValueTask.FromResult(new BrowserAvailabilityProbeResult(true, null, "Custom IPlaywrightBrowserProvider supplied."));
 }
 
 /// <summary>
@@ -100,18 +132,121 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
     }
 
     /// <inheritdoc />
+    public bool UsesEgressProxy => true;
+
+    /// <summary>
+    /// Builds <see cref="BrowserTypeLaunchOptions"/> for Chromium with the required <c>"per-context"</c> proxy sentinel
+    /// so Windows Chromium honors per-context <see cref="BrowserNewContextOptions.Proxy"/>.
+    /// </summary>
+    public static BrowserTypeLaunchOptions BuildChromiumLaunchOptions(PlaywrightTransportOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        BrowserTypeLaunchOptions launchOptions = new()
+        {
+            Headless = options.Headless,
+            Proxy = new Proxy { Server = "per-context" },
+        };
+
+        if (!string.IsNullOrWhiteSpace(options.ExecutablePath))
+        {
+            launchOptions.ExecutablePath = Path.GetFullPath(options.ExecutablePath);
+        }
+
+        return launchOptions;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<BrowserAvailabilityProbeResult> ProbeBrowserAvailabilityAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        ct.ThrowIfCancellationRequested();
+
+        if (!string.IsNullOrWhiteSpace(_options.ExecutablePath))
+        {
+            string fullPath = Path.GetFullPath(_options.ExecutablePath);
+            if (File.Exists(fullPath))
+            {
+                return new BrowserAvailabilityProbeResult(true, fullPath, "Configured Chromium executable path exists.");
+            }
+
+            return new BrowserAvailabilityProbeResult(
+                false,
+                fullPath,
+                $"Configured Playwright Chromium executable was not found at '{fullPath}'. Install Chromium via 'playwright install chromium' or set a valid ExecutablePath.");
+        }
+
+        await _initGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            try
+            {
+                _playwright ??= await Microsoft.Playwright.Playwright.CreateAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                return new BrowserAvailabilityProbeResult(
+                    false,
+                    null,
+                    $"Failed to initialize Playwright driver: {ex.Message}. Run 'playwright install chromium'.");
+            }
+
+            string execPath = _playwright.Chromium.ExecutablePath;
+            if (!string.IsNullOrWhiteSpace(execPath) && File.Exists(execPath))
+            {
+                return new BrowserAvailabilityProbeResult(true, execPath, "Playwright managed Chromium binary is installed.");
+            }
+
+            return new BrowserAvailabilityProbeResult(
+                false,
+                execPath,
+                $"Playwright Chromium binary is not installed at '{execPath ?? "<unknown>"}'. Run 'playwright install chromium'.");
+        }
+        finally
+        {
+            _initGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<IPlaywrightBrowserSession> CreateIsolatedSessionAsync(
+        string isolationKey,
+        CancellationToken ct = default) =>
+        CreateIsolatedSessionAsync(isolationKey, proxyLease: null, ct);
+
+    /// <inheritdoc />
     public async ValueTask<IPlaywrightBrowserSession> CreateIsolatedSessionAsync(
         string isolationKey,
+        PlaywrightProxySessionLease? proxyLease,
         CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(isolationKey);
 
         IBrowser browser = await EnsureBrowserAsync(ct).ConfigureAwait(false);
-        IBrowserContext context = await browser.NewContextAsync(new BrowserNewContextOptions
+        BrowserNewContextOptions contextOptions = new()
         {
             IgnoreHTTPSErrors = false,
             AcceptDownloads = false,
+            ServiceWorkers = ServiceWorkerPolicy.Block,
+        };
+
+        if (proxyLease is not null)
+        {
+            contextOptions.Proxy = new Proxy
+            {
+                Server = proxyLease.ProxyUri.AbsoluteUri,
+                Username = proxyLease.Username,
+                Password = proxyLease.Password,
+            };
+        }
+
+        IBrowserContext context = await browser.NewContextAsync(contextOptions).ConfigureAwait(false);
+
+        // Fail-closed WebSocket interception: block all WebSockets before handshake!
+        await context.RouteWebSocketAsync("**/*", ws =>
+        {
+            _ = ws.CloseAsync();
         }).ConfigureAwait(false);
 
         return new ChromiumPlaywrightSession(isolationKey, context);
@@ -169,12 +304,8 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
 
             try
             {
-                _playwright = await Microsoft.Playwright.Playwright.CreateAsync().ConfigureAwait(false);
-                BrowserTypeLaunchOptions launchOptions = new()
-                {
-                    Headless = _options.Headless,
-                    ExecutablePath = _options.ExecutablePath,
-                };
+                _playwright ??= await Microsoft.Playwright.Playwright.CreateAsync().ConfigureAwait(false);
+                BrowserTypeLaunchOptions launchOptions = BuildChromiumLaunchOptions(_options);
                 _browser = await _playwright.Chromium.LaunchAsync(launchOptions).ConfigureAwait(false);
                 return _browser;
             }
@@ -272,6 +403,7 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
                         }
 
                         IAPIResponse? apiResponse = null;
+                        IResourcePermit? activePermit = decision.Permit;
                         try
                         {
                             RouteFetchOptions fetchOptions = new()
@@ -296,9 +428,10 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
                             {
                                 await apiResponse.DisposeAsync().ConfigureAwait(false);
                                 apiResponse = null;
-                                if (decision.Permit is not null)
+                                if (activePermit is not null)
                                 {
-                                    await decision.Permit.DisposeAsync().ConfigureAwait(false);
+                                    await activePermit.DisposeAsync().ConfigureAwait(false);
+                                    activePermit = null;
                                 }
 
                                 if (hop >= maxRedirects ||
@@ -319,6 +452,7 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
                                     currentHeaders.Remove("Authorization");
                                     currentHeaders.Remove("Proxy-Authorization");
                                     currentHeaders.Remove("Cookie");
+                                    currentHeaders.Remove("Host");
                                 }
 
                                 if (status == 303 ||
@@ -351,9 +485,10 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
                                 await apiResponse.DisposeAsync().ConfigureAwait(false);
                             }
 
-                            if (decision.Permit is not null)
+                            if (activePermit is not null)
                             {
-                                await decision.Permit.DisposeAsync().ConfigureAwait(false);
+                                await activePermit.DisposeAsync().ConfigureAwait(false);
+                                activePermit = null;
                             }
                         }
                     }

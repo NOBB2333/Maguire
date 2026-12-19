@@ -70,6 +70,7 @@ public static class L3SegmentWriter
             tasks,
             numericTemplateIds: null,
             stringTemplateParams: null,
+            multiColumnTemplateRows: null,
             destination,
             filterRunId,
             options,
@@ -97,6 +98,7 @@ public static class L3SegmentWriter
             tasks,
             numericTemplateIds: null,
             stringTemplateParams: null,
+            multiColumnTemplateRows: null,
             destination,
             filterRunId,
             options,
@@ -128,6 +130,7 @@ public static class L3SegmentWriter
             tasks: null,
             numericTemplateIds: numericIds,
             stringTemplateParams: null,
+            multiColumnTemplateRows: null,
             destination,
             filterRunId,
             options,
@@ -160,6 +163,40 @@ public static class L3SegmentWriter
             tasks: null,
             numericTemplateIds: null,
             stringTemplateParams: parameters,
+            multiColumnTemplateRows: null,
+            destination,
+            filterRunId,
+            options,
+            ct,
+            template);
+    }
+
+    /// <summary>
+    /// Writes and seals a multi-column named-parameter <see cref="L3TaskLayoutKind.TemplateBlock"/> segment to <paramref name="destination"/>.
+    /// </summary>
+    public static ValueTask<WrittenL3Segment> WriteTemplateMultiColumnAsync(
+        SegmentId segmentId,
+        int partitionId,
+        L3TaskTemplate template,
+        IReadOnlyList<IReadOnlyList<string>> parameterRows,
+        Stream destination,
+        RunId? filterRunId = null,
+        L3SegmentWriterOptions? options = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        ArgumentNullException.ThrowIfNull(parameterRows);
+
+        byte[] templateBytes = L3BinaryCodec.SerializeTemplate(template);
+        return WritePagedTasksAsync(
+            segmentId,
+            partitionId,
+            L3TaskLayoutKind.TemplateBlock,
+            templateBytes,
+            tasks: null,
+            numericTemplateIds: null,
+            stringTemplateParams: null,
+            multiColumnTemplateRows: parameterRows,
             destination,
             filterRunId,
             options,
@@ -262,6 +299,7 @@ public static class L3SegmentWriter
         IReadOnlyList<TaskSpec>? tasks,
         IReadOnlyList<long>? numericTemplateIds,
         IReadOnlyList<string>? stringTemplateParams,
+        IReadOnlyList<IReadOnlyList<string>>? multiColumnTemplateRows,
         Stream destination,
         RunId? filterRunId,
         L3SegmentWriterOptions? options,
@@ -271,7 +309,7 @@ public static class L3SegmentWriter
         ArgumentNullException.ThrowIfNull(destination);
         L3SegmentWriterOptions opts = ValidateOptions(options);
 
-        long totalRecords = tasks?.Count ?? numericTemplateIds?.Count ?? stringTemplateParams?.Count ?? 0;
+        long totalRecords = tasks?.Count ?? numericTemplateIds?.Count ?? stringTemplateParams?.Count ?? multiColumnTemplateRows?.Count ?? 0;
         List<(byte[] Frame, L3SegmentFormat.PageDirectoryEntry Dir)> pages = [];
         List<UInt128>? filterFingerprints = opts.EmbedBinaryFuseFilter && filterRunId.HasValue
             ? new List<UInt128>((int)totalRecords)
@@ -288,6 +326,7 @@ public static class L3SegmentWriter
                 tasks,
                 numericTemplateIds,
                 stringTemplateParams,
+                multiColumnTemplateRows,
                 index,
                 opts.PageTargetBytes);
 
@@ -345,6 +384,20 @@ public static class L3SegmentWriter
                 }
 
                 pagePayload = L3BinaryCodec.SerializeStringTemplatePage(slice);
+            }
+            else if (layoutKind == L3TaskLayoutKind.TemplateBlock && multiColumnTemplateRows is not null && template is not null)
+            {
+                List<IReadOnlyList<string>> slice = TakeSlice(multiColumnTemplateRows, index, batchCount);
+                if (filterFingerprints is not null)
+                {
+                    foreach (IReadOnlyList<string> row in slice)
+                    {
+                        TaskSpec mat = template.Materialize(row);
+                        filterFingerprints.Add(DedupKeyFactory.CreateForTask(filterRunId!.Value, mat).Fingerprint);
+                    }
+                }
+
+                pagePayload = L3BinaryCodec.SerializeMultiColumnTemplatePage(slice, template.ParameterNames.Count);
             }
             else
             {
@@ -454,25 +507,18 @@ public static class L3SegmentWriter
 
         sha.AppendData(footerBuf.AsSpan(0, 44));
         byte[] shaBytes = new byte[32];
-        sha.GetHashAndReset(shaBytes);
+        sha.GetCurrentHash(shaBytes);
         shaBytes.CopyTo(footerBuf.AsSpan(44, 32));
         BinaryPrimitives.WriteUInt32LittleEndian(footerBuf.AsSpan(76, 4), L3SegmentFormat.FooterMagic);
 
         await destination.WriteAsync(footerBuf, ct).ConfigureAwait(false);
         await destination.FlushAsync(ct).ConfigureAwait(false);
 
-        // Full-file SHA-256 over entire envelope including footer magic.
-        AssetId fullDigest;
-        if (destination.CanSeek)
-        {
-            destination.Seek(0, SeekOrigin.Begin);
-            byte[] fullHash = await SHA256.HashDataAsync(destination, ct).ConfigureAwait(false);
-            fullDigest = AssetId.FromHashBytes(fullHash);
-        }
-        else
-        {
-            fullDigest = AssetId.FromHashBytes(shaBytes);
-        }
+        // Full-file SHA-256 over the entire segment envelope (including footer digest + magic),
+        // computed identically in one streaming pass for BOTH seekable AND non-seekable streams.
+        sha.AppendData(footerBuf.AsSpan(44, 36));
+        byte[] fullHash = sha.GetHashAndReset();
+        AssetId fullDigest = AssetId.FromHashBytes(fullHash);
 
         SegmentManifest manifest = new(
             segmentId,
@@ -496,14 +542,16 @@ public static class L3SegmentWriter
         IReadOnlyList<TaskSpec>? tasks,
         IReadOnlyList<long>? numericIds,
         IReadOnlyList<string>? stringParams,
+        IReadOnlyList<IReadOnlyList<string>>? multiColumnRows,
         int startIndex,
         int pageTargetBytes)
     {
-        int remaining = (tasks?.Count ?? numericIds?.Count ?? stringParams?.Count ?? 0) - startIndex;
+        int remaining = (tasks?.Count ?? numericIds?.Count ?? stringParams?.Count ?? multiColumnRows?.Count ?? 0) - startIndex;
         int estimatedBytesPerRecord = layoutKind switch
         {
             L3TaskLayoutKind.TemplateBlock when numericIds is not null => 8,
             L3TaskLayoutKind.TemplateBlock when stringParams is not null => 32,
+            L3TaskLayoutKind.TemplateBlock when multiColumnRows is not null => 64,
             L3TaskLayoutKind.PackedSpecBlock => 96,
             _ => 384,
         };

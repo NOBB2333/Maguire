@@ -16,6 +16,11 @@ public sealed class RabbitMqInboxConsumerOptions
     /// Gets the bounded <c>BasicQos</c> prefetch count (defaults to 32).
     /// </summary>
     public ushort PrefetchCount { get; init; } = 32;
+
+    /// <summary>
+    /// Gets the two-phase inbox processing lease duration when <see cref="IInboxStore.SupportsTwoPhaseProcessing"/> is enabled (defaults to 30 seconds).
+    /// </summary>
+    public TimeSpan ProcessingLease { get; init; } = TimeSpan.FromSeconds(30);
 }
 
 /// <summary>
@@ -43,6 +48,10 @@ public sealed class RabbitMqInboxConsumer
         _options = options ?? new RabbitMqInboxConsumerOptions();
         ArgumentException.ThrowIfNullOrWhiteSpace(_options.ConsumerId);
         ArgumentOutOfRangeException.ThrowIfZero(_options.PrefetchCount);
+        if (_options.ProcessingLease <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "ProcessingLease must be positive.");
+        }
     }
 
     /// <summary>
@@ -79,54 +88,116 @@ public sealed class RabbitMqInboxConsumer
         {
             // Fail-closed: poison message without a valid positive EventId routes straight to RabbitMQ DLQ
             // without touching IInboxStore or invoking the handler (Q-05).
-            await _session.NackAsync(message.DeliveryTag, requeue: false, ct).ConfigureAwait(false);
+            await _session.NackAsync(message.DeliveryTag, message.ChannelGeneration, requeue: false, ct).ConfigureAwait(false);
             return;
         }
 
         try
         {
-            await _inboxStore.TryExecuteIdempotentAsync(
-                _options.ConsumerId,
-                message.EventId,
-                token => handler(message, token),
-                ct).ConfigureAwait(false);
+            if (_inboxStore.SupportsTwoPhaseProcessing)
+            {
+                string consumerId = _options.ConsumerId.Trim();
+                InboxProcessingClaim claim = await _inboxStore
+                    .TryBeginProcessingAsync(consumerId, message.EventId, _options.ProcessingLease, ct)
+                    .ConfigureAwait(false);
 
-            await _session.AckAsync(message.DeliveryTag, ct).ConfigureAwait(false);
+                if (claim.Outcome == InboxClaimOutcome.CurrentlyInProgress)
+                {
+                    throw new InboxLeaseConflictException(
+                        $"Event '{message.EventId}' is currently being processed under an active lease for consumer '{consumerId}'.");
+                }
+
+                if (claim.Outcome == InboxClaimOutcome.Acquired)
+                {
+                    try
+                    {
+                        await handler(message, ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            _ = await _inboxStore
+                                .TryAbortProcessingAsync(consumerId, message.EventId, claim.ProcessingEpoch, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
+
+                        throw;
+                    }
+
+                    bool completed = await _inboxStore
+                        .CompleteProcessingAsync(consumerId, message.EventId, claim.ProcessingEpoch, ct)
+                        .ConfigureAwait(false);
+                    if (!completed)
+                    {
+                        throw new InboxLeaseConflictException(
+                            $"Inbox processing lease epoch {claim.ProcessingEpoch} for ({consumerId}, {message.EventId}) was lost before completion.");
+                    }
+                }
+            }
+            else
+            {
+                await _inboxStore.TryExecuteIdempotentAsync(
+                    _options.ConsumerId,
+                    message.EventId,
+                    token => handler(message, token),
+                    ct).ConfigureAwait(false);
+            }
+        }
+        catch (InboxLeaseConflictException)
+        {
+            // Transient concurrent lease conflict -> MUST requeue (NEVER dead-letter to DLQ!).
+            await _session.NackAsync(message.DeliveryTag, message.ChannelGeneration, requeue: true, ct).ConfigureAwait(false);
+            return;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            await TryNackRequeueAsync(message.DeliveryTag).ConfigureAwait(false);
+            await TryNackRequeueAsync(message.DeliveryTag, message.ChannelGeneration).ConfigureAwait(false);
             throw;
         }
         catch (OperationCanceledException)
         {
-            await TryNackRequeueAsync(message.DeliveryTag).ConfigureAwait(false);
+            await TryNackRequeueAsync(message.DeliveryTag, message.ChannelGeneration).ConfigureAwait(false);
+            return;
         }
         catch (ObjectDisposedException)
         {
-            await TryNackRequeueAsync(message.DeliveryTag).ConfigureAwait(false);
+            await TryNackRequeueAsync(message.DeliveryTag, message.ChannelGeneration).ConfigureAwait(false);
+            return;
         }
         catch (InvalidOperationException)
         {
             // Permanent handler/contract failure -> route to DLQ via requeue: false.
-            await _session.NackAsync(message.DeliveryTag, requeue: false, ct).ConfigureAwait(false);
+            await _session.NackAsync(message.DeliveryTag, message.ChannelGeneration, requeue: false, ct).ConfigureAwait(false);
+            return;
         }
         catch
         {
-            await _session.NackAsync(message.DeliveryTag, requeue: true, ct).ConfigureAwait(false);
+            await _session.NackAsync(message.DeliveryTag, message.ChannelGeneration, requeue: true, ct).ConfigureAwait(false);
+            return;
         }
+
+        // Executed strictly OUTSIDE the failure catch blocks so an AckAsync channel error after inbox commit
+        // NEVER dead-letters an already-committed event.
+        await _session.AckAsync(message.DeliveryTag, message.ChannelGeneration, ct).ConfigureAwait(false);
     }
 
-    private async ValueTask TryNackRequeueAsync(ulong deliveryTag)
+    private async ValueTask TryNackRequeueAsync(ulong deliveryTag, long channelGeneration)
     {
         try
         {
-            await _session.NackAsync(deliveryTag, requeue: true, CancellationToken.None).ConfigureAwait(false);
+            await _session.NackAsync(deliveryTag, channelGeneration, requeue: true, CancellationToken.None).ConfigureAwait(false);
         }
         catch (ObjectDisposedException)
         {
         }
         catch (OperationCanceledException)
+        {
+        }
+        catch (InvalidOperationException)
         {
         }
     }

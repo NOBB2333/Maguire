@@ -84,7 +84,7 @@ public sealed partial class PostgresFrontierStore
             await _options.BeforeCommitHook("RegisterSegmentAndBlock").ConfigureAwait(false);
         }
 
-        SegmentManifestRecord manifest = (await ReadSegmentManifestInternalAsync(conn, tx, request.SegmentId, forUpdate: false, ct).ConfigureAwait(false))!;
+        SegmentManifestRecord manifest = (await ReadSegmentManifestInternalAsync(conn, tx, request.SegmentId, ManifestRowLockMode.None, ct).ConfigureAwait(false))!;
         FrontierBlockRecord block = (await ReadBlockInternalAsync(conn, tx, request.BlockId, forUpdate: false, ct).ConfigureAwait(false))!;
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -152,7 +152,7 @@ public sealed partial class PostgresFrontierStore
     public async ValueTask<SegmentManifestRecord?> GetSegmentManifestAsync(SegmentId segmentId, CancellationToken ct = default)
     {
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
-        return await ReadSegmentManifestInternalAsync(conn, tx: null, segmentId, forUpdate: false, ct).ConfigureAwait(false);
+        return await ReadSegmentManifestInternalAsync(conn, tx: null, segmentId, ManifestRowLockMode.None, ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -303,7 +303,7 @@ public sealed partial class PostgresFrontierStore
                 return new BlockExpansionBatchResult(blockId, snapshotBlock.CursorOrdinal, snapshotBlock.CursorOrdinal, 0, 0, 0, []);
             }
 
-            manifest = await ReadSegmentManifestInternalAsync(readConn, tx: null, snapshotBlock.SegmentId, forUpdate: false, ct).ConfigureAwait(false)
+            manifest = await ReadSegmentManifestInternalAsync(readConn, tx: null, snapshotBlock.SegmentId, ManifestRowLockMode.None, ct).ConfigureAwait(false)
                 ?? throw new InvalidOperationException($"Segment manifest '{snapshotBlock.SegmentId}' does not exist.");
         }
 
@@ -451,15 +451,38 @@ public sealed partial class PostgresFrontierStore
             materializedIds);
     }
 
+    private static readonly TimeSpan DefaultSegmentReadLeaseDuration = TimeSpan.FromMinutes(5);
+
+    private enum ManifestRowLockMode
+    {
+        None = 0,
+        ForShare = 1,
+        ForUpdate = 2,
+    }
+
+    /// <inheritdoc />
+    public ValueTask<SegmentReadLeaseRecord?> AcquireSegmentReadLeaseAsync(
+        SegmentId segmentId,
+        CancellationToken ct = default) =>
+        AcquireSegmentReadLeaseAsync(segmentId, DefaultSegmentReadLeaseDuration, ct);
+
     /// <inheritdoc />
     public async ValueTask<SegmentReadLeaseRecord?> AcquireSegmentReadLeaseAsync(
         SegmentId segmentId,
+        TimeSpan leaseDuration,
         CancellationToken ct = default)
     {
+        if (leaseDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(leaseDuration), "Segment read lease duration must be positive.");
+        }
+
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        SegmentManifestRecord? manifest = await ReadSegmentManifestInternalAsync(conn, tx, segmentId, forUpdate: false, ct)
+        // Lock frontier.segment_manifest FOR SHARE so concurrent SwitchSegmentManifestAtomicallyAsync (FOR UPDATE)
+        // cannot advance manifest_generation between our manifest read and segment_read_lease insert (eliminates TOCTOU!).
+        SegmentManifestRecord? manifest = await ReadSegmentManifestInternalAsync(conn, tx, segmentId, ManifestRowLockMode.ForShare, ct)
             .ConfigureAwait(false);
         if (manifest is null || manifest.Status == SegmentLifecycleStatus.Retired)
         {
@@ -468,14 +491,27 @@ public sealed partial class PostgresFrontierStore
         }
 
         await using NpgsqlCommand cmd = new("""
-            INSERT INTO frontier.segment_read_lease (segment_id, manifest_generation, acquired_at)
-            VALUES (@seg_id, @gen, clock_timestamp())
-            RETURNING lease_id;
+            INSERT INTO frontier.segment_read_lease (segment_id, manifest_generation, acquired_at, lease_until_utc)
+            VALUES (@seg_id, @gen, clock_timestamp(), clock_timestamp() + @lease_ttl)
+            RETURNING lease_id, lease_until_utc;
             """, conn, tx);
         cmd.Parameters.AddWithValue("@seg_id", segmentId.Value);
         cmd.Parameters.AddWithValue("@gen", manifest.ManifestGeneration);
+        cmd.Parameters.AddWithValue("@lease_ttl", leaseDuration);
 
-        long leaseId = (long)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+        long leaseId;
+        DateTimeOffset leaseUntilUtc;
+        await using (NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                throw new InvalidOperationException("Failed to insert frontier.segment_read_lease.");
+            }
+
+            leaseId = reader.GetInt64(0);
+            leaseUntilUtc = reader.GetFieldValue<DateTimeOffset>(1);
+        }
+
         await tx.CommitAsync(ct).ConfigureAwait(false);
 
         return new SegmentReadLeaseRecord(
@@ -485,7 +521,32 @@ public sealed partial class PostgresFrontierStore
             manifest.StoreId,
             manifest.ObjectKey,
             manifest.ByteLength,
-            manifest.Checksum);
+            manifest.Checksum,
+            leaseUntilUtc);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> RenewSegmentReadLeaseAsync(
+        long leaseId,
+        TimeSpan leaseDuration,
+        CancellationToken ct = default)
+    {
+        if (leaseDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(leaseDuration), "Segment read lease duration must be positive.");
+        }
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            UPDATE frontier.segment_read_lease
+            SET lease_until_utc = clock_timestamp() + @lease_ttl
+            WHERE lease_id = @lease_id
+              AND (lease_until_utc IS NULL OR lease_until_utc > clock_timestamp());
+            """, conn);
+        cmd.Parameters.AddWithValue("@lease_ttl", leaseDuration);
+        cmd.Parameters.AddWithValue("@lease_id", leaseId);
+        int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return affected > 0;
     }
 
     /// <inheritdoc />
@@ -507,7 +568,7 @@ public sealed partial class PostgresFrontierStore
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        SegmentManifestRecord? current = await ReadSegmentManifestInternalAsync(conn, tx, request.SegmentId, forUpdate: true, ct)
+        SegmentManifestRecord? current = await ReadSegmentManifestInternalAsync(conn, tx, request.SegmentId, ManifestRowLockMode.ForUpdate, ct)
             .ConfigureAwait(false);
         if (current is null || current.ManifestGeneration != request.ExpectedManifestGeneration)
         {
@@ -572,7 +633,7 @@ public sealed partial class PostgresFrontierStore
             await _options.BeforeCommitHook("SwitchSegmentManifest").ConfigureAwait(false);
         }
 
-        SegmentManifestRecord updated = (await ReadSegmentManifestInternalAsync(conn, tx, request.SegmentId, forUpdate: false, ct).ConfigureAwait(false))!;
+        SegmentManifestRecord updated = (await ReadSegmentManifestInternalAsync(conn, tx, request.SegmentId, ManifestRowLockMode.None, ct).ConfigureAwait(false))!;
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return updated;
     }
@@ -584,17 +645,28 @@ public sealed partial class PostgresFrontierStore
     {
         ArgumentNullException.ThrowIfNull(deleteOldObjectAsync);
 
-        List<(long RetirementId, string StoreId, string ObjectKey)> drained = [];
+        List<(long RetirementId, long SegmentId, long ManifestGeneration, string StoreId, string ObjectKey)> drained = [];
         await using (NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false))
         {
+            // Clean up expired reader leases so crashed readers never permanently pin retired segments.
+            await using (NpgsqlCommand pruneExpired = new("""
+                DELETE FROM frontier.segment_read_lease
+                WHERE lease_until_utc IS NOT NULL
+                  AND lease_until_utc <= clock_timestamp();
+                """, conn))
+            {
+                await pruneExpired.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
             await using NpgsqlCommand queryCmd = new("""
-                SELECT r.retirement_id, r.store_id, r.object_key
+                SELECT r.retirement_id, r.segment_id, r.manifest_generation, r.store_id, r.object_key
                 FROM frontier.segment_retirement r
                 WHERE NOT EXISTS (
                     SELECT 1
                     FROM frontier.segment_read_lease l
                     WHERE l.segment_id = r.segment_id
                       AND l.manifest_generation = r.manifest_generation
+                      AND (l.lease_until_utc IS NULL OR l.lease_until_utc > clock_timestamp())
                 )
                 ORDER BY r.retirement_id ASC;
                 """, conn);
@@ -602,12 +674,12 @@ public sealed partial class PostgresFrontierStore
             await using NpgsqlDataReader reader = await queryCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
-                drained.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
+                drained.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetString(3), reader.GetString(4)));
             }
         }
 
         int swept = 0;
-        foreach ((long retirementId, string storeId, string objectKey) in drained)
+        foreach ((long retirementId, _, _, string storeId, string objectKey) in drained)
         {
             await deleteOldObjectAsync(storeId, objectKey, ct).ConfigureAwait(false);
 
@@ -686,16 +758,22 @@ public sealed partial class PostgresFrontierStore
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
         SegmentId segmentId,
-        bool forUpdate,
+        ManifestRowLockMode lockMode,
         CancellationToken ct)
     {
+        string lockClause = lockMode switch
+        {
+            ManifestRowLockMode.ForShare => " FOR SHARE;",
+            ManifestRowLockMode.ForUpdate => " FOR UPDATE;",
+            _ => ";",
+        };
         string sql = """
             SELECT segment_id, partition_id, store_id, object_key, manifest_generation,
                    format_version, layout_kind, record_count, byte_length, checksum_sha256,
                    status, sealed_at, retiring_at
             FROM frontier.segment_manifest
             WHERE segment_id = @segment_id
-            """ + (forUpdate ? " FOR UPDATE;" : ";");
+            """ + lockClause;
 
         await using NpgsqlCommand cmd = new(sql, conn, tx);
         cmd.Parameters.AddWithValue("@segment_id", segmentId.Value);
