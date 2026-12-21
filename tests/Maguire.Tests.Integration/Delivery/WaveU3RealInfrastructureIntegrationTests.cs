@@ -122,6 +122,37 @@ public sealed class WaveU3DockerInfraFixture : IAsyncLifetime
 
     private async Task StartRedisAsync()
     {
+        string? envRedis = Environment.GetEnvironmentVariable("MAGUIRE_TEST_REDIS");
+        if (!string.IsNullOrWhiteSpace(envRedis))
+        {
+            string trimmed = envRedis.Trim();
+            string conn = trimmed;
+            if (!conn.Contains("allowAdmin=", StringComparison.OrdinalIgnoreCase))
+            {
+                conn += ",allowAdmin=true";
+            }
+
+            if (!conn.Contains("abortConnect=", StringComparison.OrdinalIgnoreCase))
+            {
+                conn += ",abortConnect=false";
+            }
+
+            RedisConnectionString = conn;
+            string endpoint = trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)[0];
+            int colon = endpoint.LastIndexOf(':');
+            if (colon >= 0 && int.TryParse(endpoint[(colon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int envPort))
+            {
+                RedisPort = envPort;
+            }
+            else
+            {
+                RedisPort = 6379;
+            }
+
+            await WaitRedisReadyAsync(RedisConnectionString).ConfigureAwait(false);
+            return;
+        }
+
         try
         {
             RedisContainer container = new RedisBuilder(RedisImage)
@@ -154,6 +185,32 @@ public sealed class WaveU3DockerInfraFixture : IAsyncLifetime
 
     private async Task StartRabbitMqAsync()
     {
+        string? envHost = Environment.GetEnvironmentVariable("MAGUIRE_TEST_RABBITMQ_HOST");
+        if (!string.IsNullOrWhiteSpace(envHost))
+        {
+            RabbitHost = envHost.Trim();
+            string? envPortRaw = Environment.GetEnvironmentVariable("MAGUIRE_TEST_RABBITMQ_PORT");
+            RabbitPort = !string.IsNullOrWhiteSpace(envPortRaw)
+                && int.TryParse(envPortRaw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPort)
+                && parsedPort > 0
+                ? parsedPort
+                : 5672;
+            string? envUser = Environment.GetEnvironmentVariable("MAGUIRE_TEST_RABBITMQ_USER");
+            if (!string.IsNullOrWhiteSpace(envUser))
+            {
+                RabbitUser = envUser.Trim();
+            }
+
+            string? envPass = Environment.GetEnvironmentVariable("MAGUIRE_TEST_RABBITMQ_PASSWORD");
+            if (!string.IsNullOrWhiteSpace(envPass))
+            {
+                RabbitPassword = envPass.Trim();
+            }
+
+            await WaitRabbitReadyAsync(RabbitHost, RabbitPort, RabbitUser, RabbitPassword).ConfigureAwait(false);
+            return;
+        }
+
         try
         {
             RabbitMqContainer container = new RabbitMqBuilder(RabbitMqImage)
@@ -188,6 +245,14 @@ public sealed class WaveU3DockerInfraFixture : IAsyncLifetime
 
     private async Task StartKafkaAsync()
     {
+        string? envBrokers = Environment.GetEnvironmentVariable("MAGUIRE_TEST_KAFKA_BROKERS");
+        if (!string.IsNullOrWhiteSpace(envBrokers))
+        {
+            KafkaBootstrapServers = envBrokers.Trim();
+            await WaitKafkaReadyAsync(KafkaBootstrapServers).ConfigureAwait(false);
+            return;
+        }
+
         try
         {
             KafkaContainer container = new KafkaBuilder(KafkaImage)
