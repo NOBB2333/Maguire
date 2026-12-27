@@ -45,21 +45,24 @@ public sealed record PlaywrightProxySessionPolicy(
 /// <summary>
 /// Per-browser-context credentials and cleanup lease registered on <see cref="PlaywrightEgressProxy"/>.
 /// </summary>
-public sealed class PlaywrightProxySessionLease : IDisposable
+public sealed class PlaywrightProxySessionLease : IDisposable, IAsyncDisposable
 {
     private readonly Action _onDispose;
+    private readonly Func<Task>? _onBeginCloseAndDrain;
     private int _disposed;
 
     internal PlaywrightProxySessionLease(
         Uri proxyUri,
         string username,
         string password,
-        Action onDispose)
+        Action onDispose,
+        Func<Task>? onBeginCloseAndDrain = null)
     {
         ProxyUri = proxyUri;
         Username = username;
         Password = password;
         _onDispose = onDispose;
+        _onBeginCloseAndDrain = onBeginCloseAndDrain;
     }
 
     /// <summary>Gets the loopback HTTP proxy endpoint URI (<c>http://127.0.0.1:&lt;port&gt;</c>).</summary>
@@ -77,6 +80,27 @@ public sealed class PlaywrightProxySessionLease : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             _onDispose();
+        }
+    }
+
+    /// <summary>
+    /// Revokes the session lease, cancels active proxy operations, and waits briefly for in-flight
+    /// handlers to release their <see cref="IResourcePermit"/> instances before returning.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        Dispose();
+        if (_onBeginCloseAndDrain is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _onBeginCloseAndDrain().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
         }
     }
 }
@@ -245,11 +269,15 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
             password,
             () =>
             {
-                if (_sessions.TryRemove(username, out ProxySessionEntry? removed))
-                {
-                    // Immediately cancel active CONNECT tunnels / HTTP ops and defer invoker disposal until in-flight == 0!
-                    removed.BeginClose();
-                }
+                _sessions.TryRemove(username, out _);
+                // Immediately cancel active CONNECT tunnels / HTTP ops and defer invoker disposal until in-flight == 0!
+                entry.BeginClose();
+            },
+            () =>
+            {
+                _sessions.TryRemove(username, out _);
+                entry.BeginClose();
+                return entry.DrainAsync();
             });
     }
 
@@ -1523,6 +1551,7 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
         HttpMessageInvoker outboundInvoker)
     {
         private readonly CancellationTokenSource _sessionCts = new();
+        private readonly TaskCompletionSource _drainedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _inFlight;
         private int _closing;
         private int _resourcesDisposed;
@@ -1580,12 +1609,21 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
             }
         }
 
+        public Task DrainAsync() => _drainedTcs.Task;
+
         private void TryDisposeResources()
         {
             if (Interlocked.CompareExchange(ref _resourcesDisposed, 1, 0) == 0)
             {
-                outboundInvoker.Dispose();
-                _sessionCts.Dispose();
+                try
+                {
+                    outboundInvoker.Dispose();
+                    _sessionCts.Dispose();
+                }
+                finally
+                {
+                    _drainedTcs.TrySetResult();
+                }
             }
         }
     }

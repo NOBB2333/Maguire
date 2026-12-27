@@ -184,7 +184,11 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IBrowserRun
         }
         catch
         {
-            proxyLease?.Dispose();
+            if (proxyLease is not null)
+            {
+                await proxyLease.DisposeAsync().ConfigureAwait(false);
+            }
+
             _sessionTracker.RecordCreateFailure();
             throw;
         }
@@ -228,7 +232,11 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IBrowserRun
             }
             finally
             {
-                proxyLease?.Dispose();
+                if (proxyLease is not null)
+                {
+                    await proxyLease.DisposeAsync().ConfigureAwait(false);
+                }
+
                 sessionRegistration.Dispose();
             }
         }

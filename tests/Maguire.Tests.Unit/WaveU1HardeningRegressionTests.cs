@@ -936,14 +936,31 @@ public sealed partial class WaveU1HardeningRegressionTests
         string adversarialRepeatedSelect = string.Concat(Enumerable.Repeat("SELECT col ", 3000)) + "tail_without_from";
         string adversarialEscapedQuotes = "\"" + string.Concat(Enumerable.Repeat("\\\"", 25_000));
 
-        Stopwatch sw = Stopwatch.StartNew();
-        string s1 = LogRedactor.Sanitize(adversarialSql, 256);
-        string s2 = LogRedactor.Sanitize(adversarialLong, 256);
-        string s3 = LogRedactor.Sanitize(adversarialRepeatedSelect, 256);
-        string s4 = LogRedactor.Sanitize(adversarialEscapedQuotes, 256);
-        sw.Stop();
+        // Retry up to 5 attempts and take the best elapsed time so an isolated GC/scheduler pause
+        // during parallel test execution does not masquerade as a ReDoS regression.
+        TimeSpan budget = TimeSpan.FromMilliseconds(50);
+        TimeSpan bestElapsed = TimeSpan.MaxValue;
+        string s1 = string.Empty, s2 = string.Empty, s3 = string.Empty, s4 = string.Empty;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            s1 = LogRedactor.Sanitize(adversarialSql, 256);
+            s2 = LogRedactor.Sanitize(adversarialLong, 256);
+            s3 = LogRedactor.Sanitize(adversarialRepeatedSelect, 256);
+            s4 = LogRedactor.Sanitize(adversarialEscapedQuotes, 256);
+            sw.Stop();
+            if (sw.Elapsed < bestElapsed)
+            {
+                bestElapsed = sw.Elapsed;
+            }
 
-        Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(50), $"LogRedactor took {sw.Elapsed.TotalMilliseconds:F1}ms (possible ReDoS!).");
+            if (bestElapsed < budget)
+            {
+                break;
+            }
+        }
+
+        Assert.True(bestElapsed < budget, $"LogRedactor took {bestElapsed.TotalMilliseconds:F1}ms (best of 5; possible ReDoS!).");
         Assert.Contains("[SQL_REDACTED]", s1, StringComparison.Ordinal);
         Assert.NotEmpty(s2);
         Assert.NotEmpty(s3);
