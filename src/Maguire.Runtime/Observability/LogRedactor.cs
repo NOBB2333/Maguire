@@ -126,14 +126,29 @@ public static partial class LogRedactor
         string scrubbed = CollapseControlChars(input);
 
         // 2. Scrub URI userinfo credentials — BOTH user:pass@host and single-token token@host!
-        scrubbed = UriCredentialsRegex().Replace(scrubbed, static m => m.Groups[1].Value + RedactedPlaceholder + "@");
+        if (scrubbed.Contains("://", StringComparison.Ordinal) && scrubbed.Contains('@'))
+        {
+            scrubbed = UriCredentialsRegex().Replace(scrubbed, static m => m.Groups[1].Value + RedactedPlaceholder + "@");
+        }
 
         // 3. Scrub Authorization scheme tokens (Bearer / Basic / Digest).
-        scrubbed = AuthSchemeTokenRegex().Replace(scrubbed, static m => m.Groups[1].Value + " " + RedactedPlaceholder);
+        if (scrubbed.Contains("bearer", StringComparison.OrdinalIgnoreCase) ||
+            scrubbed.Contains("basic", StringComparison.OrdinalIgnoreCase) ||
+            scrubbed.Contains("digest", StringComparison.OrdinalIgnoreCase))
+        {
+            scrubbed = AuthSchemeTokenRegex().Replace(scrubbed, static m => m.Groups[1].Value + " " + RedactedPlaceholder);
+        }
 
         // 4. Scrub mid-line and start-of-line sensitive HTTP headers (full multi-cookie pairs + Authorization/X-Api-Key/X-Maguire-Api-Key/X-Sign*/X-*Signature).
-        scrubbed = CookieHeaderSecretRegex().Replace(scrubbed, static m => m.Groups[1].Value + ": " + RedactedPlaceholder);
-        scrubbed = InlineHeaderSecretRegex().Replace(scrubbed, static m => m.Groups[1].Value + ": " + RedactedPlaceholder);
+        if (scrubbed.Contains(':'))
+        {
+            if (scrubbed.Contains("cookie", StringComparison.OrdinalIgnoreCase))
+            {
+                scrubbed = CookieHeaderSecretRegex().Replace(scrubbed, static m => m.Groups[1].Value + ": " + RedactedPlaceholder);
+            }
+
+            scrubbed = InlineHeaderSecretRegex().Replace(scrubbed, static m => m.Groups[1].Value + ": " + RedactedPlaceholder);
+        }
 
         // 5. Scrub JSON / quoted key-value secrets in O(n) time without backtracking.
         scrubbed = ScrubQuotedSecretsLinear(scrubbed);
@@ -265,7 +280,7 @@ public static partial class LogRedactor
     /// </summary>
     private static string ScrubQuotedSecretsLinear(string text)
     {
-        if (text.IndexOfAny(['"', '\'']) < 0)
+        if (text.IndexOfAny(['"', '\'']) < 0 || text.IndexOfAny([':', '=']) < 0)
         {
             return text;
         }
@@ -307,14 +322,6 @@ public static partial class LogRedactor
                 continue;
             }
 
-            string keyName = text[keyStart..keyEnd];
-            if (!IsSensitiveKey(keyName))
-            {
-                sb?.Append(text, i, (keyEnd - i) + 1);
-                i = keyEnd + 1;
-                continue;
-            }
-
             int pos = keyEnd + 1;
             while (pos < len && text[pos] == ' ')
             {
@@ -322,6 +329,14 @@ public static partial class LogRedactor
             }
 
             if (pos >= len || text[pos] is not (':' or '='))
+            {
+                sb?.Append(text, i, (keyEnd - i) + 1);
+                i = keyEnd + 1;
+                continue;
+            }
+
+            string keyName = text[keyStart..keyEnd];
+            if (!IsSensitiveKey(keyName))
             {
                 sb?.Append(text, i, (keyEnd - i) + 1);
                 i = keyEnd + 1;
@@ -528,6 +543,29 @@ public static partial class LogRedactor
     private static bool TryMatchSqlStatementEnd(string text, int start, ref int noFromUntil, out int sqlEnd)
     {
         sqlEnd = start;
+        switch (text[start])
+        {
+            case 'S':
+            case 's':
+            case 'I':
+            case 'i':
+            case 'D':
+            case 'd':
+            case 'U':
+            case 'u':
+            case 'V':
+            case 'v':
+            case 'R':
+            case 'r':
+            case 'C':
+            case 'c':
+            case 'A':
+            case 'a':
+                break;
+            default:
+                return false;
+        }
+
         ReadOnlySpan<char> span = text.AsSpan(start);
 
         if (StartsWithKeyword(span, "SELECT"))
