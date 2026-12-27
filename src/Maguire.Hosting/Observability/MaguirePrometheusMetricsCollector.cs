@@ -13,6 +13,24 @@ namespace Maguire.Hosting.Observability;
 /// </summary>
 public sealed class MaguirePrometheusMetricsCollector : IDisposable
 {
+    private static readonly double[] DefaultMillisecondBucketBounds =
+    [
+        1.0,
+        5.0,
+        10.0,
+        25.0,
+        50.0,
+        100.0,
+        250.0,
+        500.0,
+        1_000.0,
+        2_500.0,
+        5_000.0,
+        10_000.0,
+        30_000.0,
+        60_000.0,
+    ];
+
     private static readonly HashSet<string> AllowedLowCardinalityLabels = new(StringComparer.Ordinal)
     {
         "stage",
@@ -68,13 +86,13 @@ public sealed class MaguirePrometheusMetricsCollector : IDisposable
         sb.AppendLine("# TYPE maguire_observer_errors_total counter");
         AppendCounters(sb, "maguire.observer.errors", "maguire_observer_errors_total");
 
-        sb.AppendLine("# HELP maguire_executions_duration_ms Execution stage duration summary in milliseconds.");
-        sb.AppendLine("# TYPE maguire_executions_duration_ms summary");
-        AppendHistogramSummary(sb, "maguire.executions.duration_ms", "maguire_executions_duration_ms");
+        sb.AppendLine("# HELP maguire_executions_duration_ms Execution stage duration histogram in milliseconds.");
+        sb.AppendLine("# TYPE maguire_executions_duration_ms histogram");
+        AppendHistogram(sb, "maguire.executions.duration_ms", "maguire_executions_duration_ms");
 
-        sb.AppendLine("# HELP maguire_admission_wait_ms Admission wait duration summary in milliseconds.");
-        sb.AppendLine("# TYPE maguire_admission_wait_ms summary");
-        AppendHistogramSummary(sb, "maguire.admission.wait_ms", "maguire_admission_wait_ms");
+        sb.AppendLine("# HELP maguire_admission_wait_ms Admission wait duration histogram in milliseconds.");
+        sb.AppendLine("# TYPE maguire_admission_wait_ms histogram");
+        AppendHistogram(sb, "maguire.admission.wait_ms", "maguire_admission_wait_ms");
 
         return sb.ToString();
     }
@@ -136,7 +154,7 @@ public sealed class MaguirePrometheusMetricsCollector : IDisposable
         }
     }
 
-    private void AppendHistogramSummary(StringBuilder sb, string instrumentName, string promName)
+    private void AppendHistogram(StringBuilder sb, string instrumentName, string promName)
     {
         bool any = false;
         foreach (KeyValuePair<MetricKey, HistogramAccumulator> kv in _histograms.OrderBy(static p => p.Key.LabelString, StringComparer.Ordinal))
@@ -147,14 +165,47 @@ public sealed class MaguirePrometheusMetricsCollector : IDisposable
             }
 
             any = true;
-            (long count, double sum) = kv.Value.Snapshot();
-            string labels = string.IsNullOrEmpty(kv.Key.LabelString) ? string.Empty : $"{{{kv.Key.LabelString}}}";
-            sb.Append(promName).Append("_sum").Append(labels).Append(' ').Append(sum.ToString("G", CultureInfo.InvariantCulture)).AppendLine();
-            sb.Append(promName).Append("_count").Append(labels).Append(' ').Append(count.ToString(CultureInfo.InvariantCulture)).AppendLine();
+            (long count, double sum, long[] cumulativeBuckets) = kv.Value.Snapshot();
+            string baseLabels = kv.Key.LabelString;
+            string labelsWithBraces = string.IsNullOrEmpty(baseLabels) ? string.Empty : $"{{{baseLabels}}}";
+
+            for (int i = 0; i < DefaultMillisecondBucketBounds.Length; i++)
+            {
+                string le = DefaultMillisecondBucketBounds[i].ToString("G", CultureInfo.InvariantCulture);
+                sb.Append(promName).Append("_bucket{");
+                if (!string.IsNullOrEmpty(baseLabels))
+                {
+                    sb.Append(baseLabels).Append(',');
+                }
+
+                sb.Append("le=\"").Append(le).Append("\"} ")
+                  .Append(cumulativeBuckets[i].ToString(CultureInfo.InvariantCulture))
+                  .AppendLine();
+            }
+
+            sb.Append(promName).Append("_bucket{");
+            if (!string.IsNullOrEmpty(baseLabels))
+            {
+                sb.Append(baseLabels).Append(',');
+            }
+
+            sb.Append("le=\"+Inf\"} ")
+              .Append(count.ToString(CultureInfo.InvariantCulture))
+              .AppendLine();
+
+            sb.Append(promName).Append("_sum").Append(labelsWithBraces).Append(' ').Append(sum.ToString("G", CultureInfo.InvariantCulture)).AppendLine();
+            sb.Append(promName).Append("_count").Append(labelsWithBraces).Append(' ').Append(count.ToString(CultureInfo.InvariantCulture)).AppendLine();
         }
 
         if (!any)
         {
+            for (int i = 0; i < DefaultMillisecondBucketBounds.Length; i++)
+            {
+                string le = DefaultMillisecondBucketBounds[i].ToString("G", CultureInfo.InvariantCulture);
+                sb.Append(promName).Append("_bucket{le=\"").Append(le).AppendLine("\"} 0");
+            }
+
+            sb.Append(promName).AppendLine("_bucket{le=\"+Inf\"} 0");
             sb.Append(promName).AppendLine("_sum 0");
             sb.Append(promName).AppendLine("_count 0");
         }
@@ -209,6 +260,7 @@ public sealed class MaguirePrometheusMetricsCollector : IDisposable
     private sealed class HistogramAccumulator
     {
         private readonly Lock _gate = new();
+        private readonly long[] _bucketCounts = new long[DefaultMillisecondBucketBounds.Length];
         private long _count;
         private double _sum;
 
@@ -218,14 +270,23 @@ public sealed class MaguirePrometheusMetricsCollector : IDisposable
             {
                 _count++;
                 _sum += value;
+                for (int i = 0; i < DefaultMillisecondBucketBounds.Length; i++)
+                {
+                    if (value <= DefaultMillisecondBucketBounds[i])
+                    {
+                        _bucketCounts[i]++;
+                    }
+                }
             }
         }
 
-        public (long Count, double Sum) Snapshot()
+        public (long Count, double Sum, long[] CumulativeBuckets) Snapshot()
         {
             using (_gate.EnterScope())
             {
-                return (_count, _sum);
+                long[] copy = new long[_bucketCounts.Length];
+                Array.Copy(_bucketCounts, copy, _bucketCounts.Length);
+                return (_count, _sum, copy);
             }
         }
     }

@@ -165,10 +165,29 @@ internal static class HostWiring
         else
         {
             app.MapGet("/health/live", () => Results.Ok(new { status = "live", role = config.Role.ToString().ToLowerInvariant() }));
-            app.MapGet("/health/ready", async (IOpenControlStore store, CancellationToken probeCt) =>
+            app.MapGet("/health/ready", async (IOpenControlStore store, ILoggerFactory loggerFactory, CancellationToken probeCt) =>
             {
-                await store.CheckConnectivityAsync(probeCt).ConfigureAwait(false);
-                return Results.Ok(new { status = "ready", role = config.Role.ToString().ToLowerInvariant() });
+                try
+                {
+                    await store.CheckConnectivityAsync(probeCt).ConfigureAwait(false);
+                    return Results.Ok(new { status = "ready", role = config.Role.ToString().ToLowerInvariant() });
+                }
+                catch (Exception ex)
+                {
+                    ILogger logger = loggerFactory.CreateLogger("Maguire.Host.Health");
+                    logger.LogWarning(
+                        "Readiness probe failed on {Role}: {Error}",
+                        config.Role.ToString().ToLowerInvariant(),
+                        LogRedactor.SanitizeException(ex, 256));
+                    return Results.Problem(new Microsoft.AspNetCore.Mvc.ProblemDetails
+                    {
+                        Status = StatusCodes.Status503ServiceUnavailable,
+                        Title = "Service Unavailable",
+                        Detail = "Authoritative database readiness check failed.",
+                        Type = "https://maguire.dev/problems/503",
+                        Instance = "/health/ready",
+                    });
+                }
             });
             if (enableGrpc)
             {
@@ -341,6 +360,7 @@ internal static class HostWiring
             services.AddSingleton<ITriggerStore>(sp => new PostgresTriggerStore(
                 sp.GetRequiredService<NpgsqlDataSource>(),
                 partitionCount: Math.Max(1, serverOptions.PartitionCount)));
+            services.AddSingleton<ICoordinatorSweepLock>(sp => new PostgresCoordinatorSweepLock(sp.GetRequiredService<NpgsqlDataSource>()));
             if (!useRemoteGrpcWorker)
             {
                 services.AddSingleton<PostgresClusterCoordinator>(sp => new PostgresClusterCoordinator(sp.GetRequiredService<NpgsqlDataSource>()));
@@ -500,6 +520,7 @@ internal static class HostWiring
                 },
                 browserProvider: null,
                 sessionTracker: sp.GetRequiredService<IBrowserSessionTracker>()));
+        services.AddSingleton<IBrowserRuntimeMetricsSource>(sp => sp.GetRequiredService<PlaywrightBrowserTransport>());
 
         services.AddSingleton<IRequestExecutor>(sp =>
         {
@@ -722,6 +743,72 @@ internal static class HostWiring
         }
 
         return securityOptions.ApiKeys.Keys.FirstOrDefault();
+    }
+
+    private sealed class PostgresCoordinatorSweepLock(NpgsqlDataSource dataSource) : ICoordinatorSweepLock
+    {
+        private const string LockKey = "maguire.coordinator.sweep.leader";
+
+        public async ValueTask<IAsyncDisposable?> TryAcquireAsync(CancellationToken ct = default)
+        {
+            NpgsqlConnection conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using NpgsqlCommand cmd = new(
+                    "SELECT pg_try_advisory_lock(hashtextextended(@lock_key, 0));",
+                    conn);
+                cmd.Parameters.AddWithValue("@lock_key", LockKey);
+                object? scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (scalar is true)
+                {
+                    return new Lease(conn);
+                }
+
+                await conn.DisposeAsync().ConfigureAwait(false);
+                return null;
+            }
+            catch
+            {
+                await conn.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        private sealed class Lease(NpgsqlConnection conn) : IAsyncDisposable
+        {
+            private int _disposed;
+
+            public async ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    await using NpgsqlCommand unlock = new(
+                        "SELECT pg_advisory_unlock(hashtextextended(@lock_key, 0));",
+                        conn);
+                    unlock.Parameters.AddWithValue("@lock_key", LockKey);
+                    _ = await unlock.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    try
+                    {
+                        NpgsqlConnection.ClearPool(conn);
+                    }
+                    catch
+                    {
+                    }
+                }
+                finally
+                {
+                    await conn.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+        }
     }
 
     private sealed class LazyRabbitMqChannelSession(IConnectionFactory factory) : IRabbitMqChannelSession

@@ -133,13 +133,13 @@ public sealed class Wave1AIncrementalTransformationTests
             }
 
             await SqliteDatabaseMigrator.MigrateAsync(bundle.Fixture.ConnectionString, ct);
-            Assert.Equal(11, SqliteDatabaseMigrator.CurrentSchemaVersion);
+            Assert.Equal(12, SqliteDatabaseMigrator.CurrentSchemaVersion);
 
             await using (SqliteConnection conn = new(bundle.Fixture.ConnectionString))
             {
                 await conn.OpenAsync(ct);
                 await using SqliteCommand check = conn.CreateCommand();
-                check.CommandText = "SELECT COUNT(*) FROM runtime_schema_migrations WHERE version = 11 AND applied_at_utc IS NOT NULL;";
+                check.CommandText = "SELECT COUNT(*) FROM runtime_schema_migrations WHERE version = 12 AND applied_at_utc IS NOT NULL;";
                 Assert.Equal(1L, Convert.ToInt64(await check.ExecuteScalarAsync(ct)));
 
                 await using SqliteCommand wCol = conn.CreateCommand();
@@ -161,13 +161,13 @@ public sealed class Wave1AIncrementalTransformationTests
             }
 
             await PostgresDatabaseMigrator.MigrateAsync(bundle.Fixture.ConnectionString, ct);
-            Assert.Equal(11, PostgresDatabaseMigrator.CurrentSchemaVersion);
+            Assert.Equal(12, PostgresDatabaseMigrator.CurrentSchemaVersion);
 
             await using (NpgsqlConnection conn = new(bundle.Fixture.ConnectionString))
             {
                 await conn.OpenAsync(ct);
                 await using NpgsqlCommand check = new(
-                    "SELECT COUNT(*) FROM runtime.schema_migrations WHERE version = 11 AND applied_at IS NOT NULL;",
+                    "SELECT COUNT(*) FROM runtime.schema_migrations WHERE version = 12 AND applied_at IS NOT NULL;",
                     conn);
                 Assert.Equal(1L, Convert.ToInt64(await check.ExecuteScalarAsync(ct)));
 

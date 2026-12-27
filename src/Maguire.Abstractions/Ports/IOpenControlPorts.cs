@@ -340,6 +340,123 @@ public sealed record AtomicRunResult(
     bool CreatedNew);
 
 /// <summary>
+/// Filter specification for <see cref="IOpenControlStore.QueryWaitAgeHistogramAsync"/>.
+/// </summary>
+/// <param name="AllowedTenantIds">Authorized tenant identifiers (<see langword="null"/> for operator admins).</param>
+/// <param name="TenantId">Optional explicit tenant filter.</param>
+/// <param name="RunId">Optional Run identifier filter for run-scoped wait-age histograms.</param>
+public sealed record WaitAgeHistogramQuery(
+    IReadOnlyList<string>? AllowedTenantIds = null,
+    TenantId? TenantId = null,
+    RunId? RunId = null);
+
+/// <summary>
+/// Single wait-age bucket row inside <see cref="WaitAgeHistogramSnapshot"/>.
+/// </summary>
+/// <param name="Label">Canonical bucket label (<c>&lt;1s</c>, <c>1-5s</c>, <c>5-30s</c>, <c>30s-2m</c>, <c>2-10m</c>, <c>&gt;10m</c>).</param>
+/// <param name="LowerBoundMs">Inclusive lower wait-age bound in milliseconds.</param>
+/// <param name="UpperBoundMs">Exclusive upper wait-age bound in milliseconds, or <see langword="null"/> for the open-ended top bucket.</param>
+/// <param name="Count">Total <c>Ready</c> + <c>RetryWait</c> tasks in this wait-age bucket.</param>
+/// <param name="ReadyCount"><c>Ready</c> tasks in this wait-age bucket.</param>
+/// <param name="RetryWaitCount"><c>RetryWait</c> tasks in this wait-age bucket.</param>
+public sealed record WaitAgeBucket(
+    string Label,
+    long LowerBoundMs,
+    long? UpperBoundMs,
+    long Count,
+    long ReadyCount,
+    long RetryWaitCount);
+
+/// <summary>
+/// Point-in-time wait-age distribution of <c>Ready</c> and <c>RetryWait</c> tasks.
+/// </summary>
+/// <param name="RunId">Optional owning Run identifier when queried per Run.</param>
+/// <param name="AsOfUtc">Authoritative server evaluation timestamp in UTC.</param>
+/// <param name="TotalWaiting">Total count of waiting (<c>Ready</c> + <c>RetryWait</c>) tasks.</param>
+/// <param name="ReadyCount">Total count of <c>Ready</c> tasks.</param>
+/// <param name="RetryWaitCount">Total count of <c>RetryWait</c> tasks.</param>
+/// <param name="OldestWaitingMs">Age in milliseconds of the oldest waiting task, or <see langword="null"/> when none wait.</param>
+/// <param name="Buckets">Ordered list of the 6 wait-age buckets.</param>
+public sealed record WaitAgeHistogramSnapshot(
+    RunId? RunId,
+    DateTimeOffset AsOfUtc,
+    long TotalWaiting,
+    long ReadyCount,
+    long RetryWaitCount,
+    double? OldestWaitingMs,
+    IReadOnlyList<WaitAgeBucket> Buckets);
+
+/// <summary>
+/// Filter specification for <see cref="IOpenControlStore.QueryOutputsSummaryAsync"/>.
+/// </summary>
+/// <param name="AllowedTenantIds">Authorized tenant identifiers (<see langword="null"/> for operator admins).</param>
+/// <param name="TenantId">Optional explicit tenant filter.</param>
+/// <param name="RunId">Optional Run identifier filter for run-scoped output summaries.</param>
+/// <param name="SpiderId">Optional Spider identifier filter.</param>
+/// <param name="FromUtc">Optional inclusive lower UTC timestamp filter.</param>
+/// <param name="ToUtc">Optional inclusive upper UTC timestamp filter.</param>
+public sealed record OutputsSummaryQuery(
+    IReadOnlyList<string>? AllowedTenantIds = null,
+    TenantId? TenantId = null,
+    RunId? RunId = null,
+    SpiderId? SpiderId = null,
+    DateTimeOffset? FromUtc = null,
+    DateTimeOffset? ToUtc = null);
+
+/// <summary>
+/// Per-<c>schema_id</c> committed JSON result rollup inside <see cref="OutputsSummarySnapshot"/>.
+/// </summary>
+/// <param name="SchemaId">Versioned result schema identifier.</param>
+/// <param name="RecordCount">Count of valid committed records matching this schema.</param>
+/// <param name="TotalJsonBytes">Total UTF-8 JSON payload bytes committed for this schema.</param>
+public sealed record OutputSchemaSummary(
+    string SchemaId,
+    long RecordCount,
+    long TotalJsonBytes);
+
+/// <summary>
+/// Per-MIME content-type asset storage rollup inside <see cref="OutputsSummarySnapshot"/>.
+/// </summary>
+/// <param name="ContentType">Normalized MIME content type.</param>
+/// <param name="FileReferenceCount">Total asset reference rows.</param>
+/// <param name="DistinctObjectCount">Distinct deduplicated content-addressed objects.</param>
+/// <param name="TotalLogicalBytes">Logical byte total summed across all references.</param>
+/// <param name="DeduplicatedPhysicalBytes">Deduplicated physical byte total across distinct objects.</param>
+public sealed record OutputContentTypeSummary(
+    string ContentType,
+    long FileReferenceCount,
+    long DistinctObjectCount,
+    long TotalLogicalBytes,
+    long DeduplicatedPhysicalBytes);
+
+/// <summary>
+/// Unified crawl output and content-addressed asset storage statistics summary.
+/// </summary>
+/// <param name="RunId">Optional owning Run identifier when queried per Run.</param>
+/// <param name="AsOfUtc">Authoritative server evaluation timestamp in UTC.</param>
+/// <param name="ValidRecordCount">Total committed JSON result rows in <c>runtime.result</c>.</param>
+/// <param name="TotalJsonBytes">Total UTF-8 JSON payload bytes in <c>runtime.result</c>.</param>
+/// <param name="BySchemaId">Per-schema breakdown of committed results.</param>
+/// <param name="FileReferenceCount">Total file reference rows in <c>assets.reference</c>.</param>
+/// <param name="DistinctObjectCount">Distinct deduplicated physical objects referenced in <c>assets.object</c>.</param>
+/// <param name="TotalLogicalBytes">Total logical bytes across all file references.</param>
+/// <param name="DeduplicatedPhysicalBytes">Total physical bytes across distinct content-addressed objects.</param>
+/// <param name="DedupSavingsBytes">Bytes saved via content-addressed deduplication (<c>TotalLogicalBytes - DeduplicatedPhysicalBytes</c>).</param>
+/// <param name="ByContentType">Per-content-type breakdown of asset storage statistics.</param>
+public sealed record OutputsSummarySnapshot(
+    RunId? RunId,
+    DateTimeOffset AsOfUtc,
+    long ValidRecordCount,
+    long TotalJsonBytes,
+    IReadOnlyList<OutputSchemaSummary> BySchemaId,
+    long FileReferenceCount,
+    long DistinctObjectCount,
+    long TotalLogicalBytes,
+    long DeduplicatedPhysicalBytes,
+    long DedupSavingsBytes,
+    IReadOnlyList<OutputContentTypeSummary> ByContentType);
+
+/// <summary>
 /// Authoritative L2 persistence port supporting the <c>/v1</c> Open Control API, idempotency replay/conflict detection,
 /// keyset-cursor Run task/result queries, SSE monotonic event log, task replay, and worker/plan/delivery inspection
 /// (<c>TECHNICAL-SPEC.md</c> §13.1–13.2, <c>09-OPERATION-API.md</c>, <c>ADR-0006</c>).
@@ -535,6 +652,14 @@ public interface IOpenControlStore
         CancellationToken ct = default);
 
     /// <summary>
+    /// Returns the permanently registered owning tenant for <paramref name="subscriptionId"/>, or <see langword="null"/> if never owned.
+    /// </summary>
+    async ValueTask<TenantId?> GetSubscriptionOwnerTenantAsync(
+        string subscriptionId,
+        CancellationToken ct = default) =>
+        (await GetSubscriptionAsync(subscriptionId, ct).ConfigureAwait(false))?.TenantId;
+
+    /// <summary>
     /// Queries delivery audit records associated with <paramref name="subscriptionId"/>.
     /// </summary>
     ValueTask<IReadOnlyList<DeliveryAttemptRecord>> ListSubscriptionDeliveriesAsync(
@@ -564,4 +689,21 @@ public interface IOpenControlStore
     ValueTask<FailuresCatalogPage> QueryFailuresAsync(
         FailuresCatalogQuery query,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Computes the wait-age histogram of <see cref="TaskState.Ready"/> and <see cref="TaskState.RetryWait"/> tasks
+    /// across a Run or tenant-scoped cluster slice.
+    /// </summary>
+    ValueTask<WaitAgeHistogramSnapshot> QueryWaitAgeHistogramAsync(
+        WaitAgeHistogramQuery query,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("QueryWaitAgeHistogramAsync is not implemented by this IOpenControlStore.");
+
+    /// <summary>
+    /// Computes unified committed JSON result and content-addressed asset storage statistics across a Run or tenant-scoped slice.
+    /// </summary>
+    ValueTask<OutputsSummarySnapshot> QueryOutputsSummaryAsync(
+        OutputsSummaryQuery query,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("QueryOutputsSummaryAsync is not implemented by this IOpenControlStore.");
 }

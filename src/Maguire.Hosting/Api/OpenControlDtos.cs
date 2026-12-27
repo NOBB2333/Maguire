@@ -145,6 +145,21 @@ public sealed record CreateSubscriptionHttpRequest(
     bool IsActive = true);
 
 /// <summary>
+/// Request payload for <c>PATCH /v1/subscriptions/{id}</c>.
+/// </summary>
+public sealed record PatchSubscriptionHttpRequest(
+    string? Destination = null,
+    string? SecretRef = null,
+    string? EventTypeFilter = null,
+    bool? IsActive = null);
+
+/// <summary>
+/// Optional request payload for <c>POST /v1/plans/{id}/trigger</c>.
+/// </summary>
+public sealed record TriggerPlanHttpRequest(
+    string? Reason = null);
+
+/// <summary>
 /// Response payload for <c>GET /v1/capabilities</c>.
 /// </summary>
 public sealed record CapabilitiesDto(
@@ -274,7 +289,16 @@ public sealed record TaskAttemptDto(
     string? ErrorCategory,
     string? ErrorMessage,
     DateTimeOffset ClaimedAtUtc,
-    DateTimeOffset? CompletedAtUtc);
+    DateTimeOffset? CompletedAtUtc,
+    double? QueueWaitMs = null,
+    double? QuotaWaitMs = null,
+    double? HttpMs = null,
+    double? PlaywrightMs = null,
+    double? DownloadMs = null,
+    double? ParseMs = null,
+    double? CommitMs = null,
+    int? HttpStatusCode = null,
+    long? ResponseBytes = null);
 
 /// <summary>
 /// Request payload for <c>PUT /v1/secrets/{secretRef}</c> (<c>P0-3</c>).

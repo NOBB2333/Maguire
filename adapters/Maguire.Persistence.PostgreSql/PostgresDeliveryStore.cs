@@ -1029,8 +1029,42 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
     {
         ArgumentNullException.ThrowIfNull(subscription);
 
+        string subId = subscription.SubscriptionId.Trim();
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        string? ownerTenant;
+        await using (NpgsqlCommand checkOwner = new(
+            "SELECT tenant_id FROM events.subscription_ownership WHERE subscription_id = @sub_id FOR UPDATE;",
+            conn,
+            tx))
+        {
+            checkOwner.Parameters.AddWithValue("@sub_id", subId);
+            ownerTenant = await checkOwner.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+
+        if (ownerTenant is not null &&
+            !string.Equals(ownerTenant, subscription.TenantId.Value, StringComparison.Ordinal))
+        {
+            throw new UnauthorizedAccessException(
+                $"Subscription '{subscription.SubscriptionId}' belongs to another tenant and cannot be overwritten.");
+        }
+
+        if (ownerTenant is null)
+        {
+            await using NpgsqlCommand checkHistory = new("""
+                SELECT 1
+                WHERE NOT EXISTS (SELECT 1 FROM events.subscription WHERE subscription_id = @sub_id)
+                  AND (EXISTS (SELECT 1 FROM events.delivery WHERE subscription_id = @sub_id)
+                    OR EXISTS (SELECT 1 FROM events.outbox_target WHERE subscription_id = @sub_id));
+                """, conn, tx);
+            checkHistory.Parameters.AddWithValue("@sub_id", subId);
+            if (await checkHistory.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null)
+            {
+                throw new InvalidOperationException(
+                    $"Subscription '{subscription.SubscriptionId}' has existing unowned delivery history and cannot be claimed.");
+            }
+        }
 
         int rows;
         await using (NpgsqlCommand cmd = new("""
@@ -1047,7 +1081,7 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
             WHERE events.subscription.tenant_id = EXCLUDED.tenant_id;
             """, conn, tx))
         {
-            cmd.Parameters.AddWithValue("@sub_id", subscription.SubscriptionId);
+            cmd.Parameters.AddWithValue("@sub_id", subId);
             cmd.Parameters.AddWithValue("@tenant_id", subscription.TenantId.Value);
             cmd.Parameters.AddWithValue("@kind", (int)subscription.Kind);
             cmd.Parameters.AddWithValue("@dest", subscription.Destination);
@@ -1062,6 +1096,37 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         {
             throw new UnauthorizedAccessException(
                 $"Subscription '{subscription.SubscriptionId}' belongs to another tenant and cannot be overwritten.");
+        }
+
+        if (ownerTenant is null)
+        {
+            int claimed;
+            await using (NpgsqlCommand claimOwner = new("""
+                INSERT INTO events.subscription_ownership (subscription_id, tenant_id, created_at)
+                VALUES (@sub_id, @tenant_id, @created_at)
+                ON CONFLICT (subscription_id) DO NOTHING;
+                """, conn, tx))
+            {
+                claimOwner.Parameters.AddWithValue("@sub_id", subId);
+                claimOwner.Parameters.AddWithValue("@tenant_id", subscription.TenantId.Value);
+                claimOwner.Parameters.AddWithValue("@created_at", subscription.CreatedAtUtc.ToUniversalTime());
+                claimed = await claimOwner.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            if (claimed == 0)
+            {
+                await using NpgsqlCommand recheckOwner = new(
+                    "SELECT tenant_id FROM events.subscription_ownership WHERE subscription_id = @sub_id FOR UPDATE;",
+                    conn,
+                    tx);
+                recheckOwner.Parameters.AddWithValue("@sub_id", subId);
+                string? racedOwner = await recheckOwner.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+                if (!string.Equals(racedOwner, subscription.TenantId.Value, StringComparison.Ordinal))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Subscription '{subscription.SubscriptionId}' belongs to another tenant and cannot be overwritten.");
+                }
+            }
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -1110,6 +1175,154 @@ public sealed class PostgresDeliveryStore : IOutboxStore, IInboxStore, ISubscrip
         }
 
         return list;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<OutboxEventRecord>> QueryEventsAsync(
+        OutboxEventsQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        bool wildcard = query.AllowedTenantIds is null ||
+                        query.AllowedTenantIds.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal));
+        string[] allowedTenants = wildcard
+            ? []
+            : query.AllowedTenantIds!
+                .Where(static t => !string.IsNullOrWhiteSpace(t))
+                .Select(static t => t.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return Array.Empty<OutboxEventRecord>();
+        }
+
+        string? subFilter = string.IsNullOrWhiteSpace(query.SubscriptionId) ? null : query.SubscriptionId.Trim();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT o.event_id, o.run_id, o.task_id, o.event_type, o.payload_json, o.delivery_state, o.attempts,
+                   o.available_at, o.created_at, o.last_error,
+                   COALESCE(r.tenant_id, o.tenant_id) AS resolved_tenant_id,
+                   o.claim_epoch
+            FROM events.outbox o
+            LEFT JOIN runtime.run r ON r.run_id = o.run_id
+            WHERE (@wildcard OR COALESCE(r.tenant_id, o.tenant_id) = ANY(@allowed_tenants))
+              AND (@tenant_id IS NULL OR COALESCE(r.tenant_id, o.tenant_id) = @tenant_id)
+              AND (@state IS NULL OR o.delivery_state = @state)
+              AND (
+                  @sub_id IS NULL
+                  OR EXISTS (
+                      SELECT 1 FROM events.outbox_target t
+                      WHERE t.event_id = o.event_id AND t.subscription_id = @sub_id
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM events.delivery d
+                      WHERE d.event_id = o.event_id AND d.subscription_id = @sub_id
+                  )
+              )
+            ORDER BY o.created_at DESC, o.event_id DESC
+            LIMIT @limit;
+            """, conn);
+
+        cmd.Parameters.AddWithValue("@wildcard", wildcard);
+        cmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+        cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = query.TenantId.HasValue ? query.TenantId.Value.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@state", NpgsqlDbType.Integer) { Value = query.State.HasValue ? (int)query.State.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@sub_id", NpgsqlDbType.Text) { Value = (object?)subFilter ?? DBNull.Value });
+        cmd.Parameters.AddWithValue("@limit", clampedLimit);
+
+        List<OutboxEventRecord> results = [];
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            results.Add(MapOutbox(reader));
+        }
+
+        return results;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<DeliverySubscription>> ListSubscriptionsAsync(
+        IReadOnlyList<string>? allowedTenantIds = null,
+        TenantId? tenantId = null,
+        bool? isActive = null,
+        SubscriptionKind? kind = null,
+        int limit = 100,
+        CancellationToken ct = default)
+    {
+        int clampedLimit = Math.Clamp(limit, 1, 200);
+        bool wildcard = allowedTenantIds is null ||
+                        allowedTenantIds.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal));
+        string[] allowedTenants = wildcard
+            ? []
+            : allowedTenantIds!
+                .Where(static t => !string.IsNullOrWhiteSpace(t))
+                .Select(static t => t.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return Array.Empty<DeliverySubscription>();
+        }
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            SELECT subscription_id, tenant_id, kind, destination, secret_ref, event_type_filter, is_active, created_at
+            FROM events.subscription
+            WHERE (@wildcard OR tenant_id = ANY(@allowed_tenants))
+              AND (@tenant_id IS NULL OR tenant_id = @tenant_id)
+              AND (@is_active IS NULL OR is_active = @is_active)
+              AND (@kind IS NULL OR kind = @kind)
+            ORDER BY subscription_id ASC
+            LIMIT @limit;
+            """, conn);
+        cmd.Parameters.AddWithValue("@wildcard", wildcard);
+        cmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+        cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = tenantId.HasValue ? tenantId.Value.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@is_active", NpgsqlDbType.Boolean) { Value = isActive.HasValue ? isActive.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@kind", NpgsqlDbType.Integer) { Value = kind.HasValue ? (int)kind.Value : DBNull.Value });
+        cmd.Parameters.AddWithValue("@limit", clampedLimit);
+
+        List<DeliverySubscription> list = [];
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(new DeliverySubscription(
+                reader.GetString(0),
+                new TenantId(reader.GetString(1)),
+                (SubscriptionKind)reader.GetInt32(2),
+                reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.GetBoolean(6),
+                reader.GetFieldValue<DateTimeOffset>(7)));
+        }
+
+        return list;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> DeleteSubscriptionAsync(
+        string subscriptionId,
+        TenantId tenantId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            DELETE FROM events.subscription
+            WHERE subscription_id = @sub_id
+              AND tenant_id = @tenant_id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@sub_id", subscriptionId.Trim());
+        cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value);
+        int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return affected > 0;
     }
 
     private static OutboxEventRecord MapOutbox(NpgsqlDataReader reader) =>

@@ -10,7 +10,7 @@ public static class SqliteDatabaseMigrator
     /// <summary>
     /// Current schema migration version applied by this migrator.
     /// </summary>
-    public const int CurrentSchemaVersion = 11;
+    public const int CurrentSchemaVersion = 12;
 
     /// <summary>
     /// Normalizes file-backed SQLite WAL connection strings away from <c>Cache=Shared</c> (which degrades WAL MVCC
@@ -682,6 +682,18 @@ public static class SqliteDatabaseMigrator
             CREATE INDEX IF NOT EXISTS ix_cluster_placement_reservation_worker
                 ON cluster_placement_reservation (worker_id, worker_incarnation, is_bound, expires_at_utc);
 
+            CREATE TABLE IF NOT EXISTS runtime_plan_ownership (
+                plan_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS events_subscription_ownership (
+                subscription_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL
+            );
+
             INSERT OR IGNORE INTO runtime_schema_migrations (version, applied_at_utc)
             VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -693,7 +705,8 @@ public static class SqliteDatabaseMigrator
                    (8, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (9, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                   (11, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+                   (11, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                   (12, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
             """;
 
         await using SqliteCommand cmd = connection.CreateCommand();
@@ -733,6 +746,15 @@ public static class SqliteDatabaseMigrator
         await EnsureColumnExistsAsync(connection, "cluster_worker", "telemetry_updated_at", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "runtime_attempt", "commit_idempotency_key", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "runtime_attempt", "resulting_state", "INTEGER NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "queue_wait_ms", "REAL NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "quota_wait_ms", "REAL NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "http_ms", "REAL NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "playwright_ms", "REAL NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "download_ms", "REAL NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "parse_ms", "REAL NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "commit_ms", "REAL NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "http_status_code", "INTEGER NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_attempt", "response_bytes", "INTEGER NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "cluster_resource_policy", "is_inherited_default", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "assets_download_checkpoint", "version", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "frontier_segment_read_lease", "lease_until_utc", "TEXT NULL", ct).ConfigureAwait(false);
@@ -783,6 +805,14 @@ public static class SqliteDatabaseMigrator
                 WHERE r.run_id = events_outbox.run_id
             )
             WHERE tenant_id IS NULL;
+
+            INSERT OR IGNORE INTO runtime_plan_ownership (plan_id, tenant_id, created_at_utc)
+            SELECT plan_id, tenant_id, updated_at_utc
+            FROM runtime_plan;
+
+            INSERT OR IGNORE INTO events_subscription_ownership (subscription_id, tenant_id, created_at_utc)
+            SELECT subscription_id, tenant_id, created_at_utc
+            FROM events_subscription;
             """;
         await idxCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }

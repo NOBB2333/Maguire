@@ -29,6 +29,11 @@ public sealed class PlaywrightTransportOptions
     public long DefaultMaxResponseBytes { get; init; } = 16 * 1024 * 1024;
 
     /// <summary>
+    /// Gets the global buffered-byte budget enforced across all concurrent <see cref="PlaywrightEgressProxy"/> connections (defaults to 64 MiB).
+    /// </summary>
+    public long MaxTotalBufferedBytes { get; init; } = PlaywrightEgressProxy.DefaultMaxTotalBufferedBytes;
+
+    /// <summary>
     /// Gets an optional custom browser executable path override.
     /// </summary>
     public string? ExecutablePath { get; init; }

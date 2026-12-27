@@ -332,6 +332,39 @@ public sealed class AssetEngineRangeIntegrationTests
         Assert.Equal(24 * 1024, slowRes.ObjectRecord.LengthBytes);
     }
 
+    [Theory]
+    [InlineData(StoreBackend.Sqlite)]
+    [InlineData(StoreBackend.PostgreSql)]
+    public async Task CheckpointDelete_WithExpectedVersionGuard_ProtectsNewerVersion(StoreBackend backend)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using AssetStackFixture fixture = await AssetStackFixture.CreateAsync(backend, ct);
+
+        TenantId tenant = new("tenant-cp-ver");
+        const string assetKey = "asset-cp-ver";
+        AssetDownloadCheckpoint cpV2 = new(
+            assetKey,
+            tenant,
+            new Uri("https://example.invalid/file.bin"),
+            "scope-ver",
+            "\"etag-v2\"",
+            TotalLength: 4096,
+            FlushedBytes: 1024,
+            PartialChunkHashes: ["0:1024:" + new string('b', 64)],
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            Version: 2);
+
+        Assert.True(await fixture.CatalogStore.TrySaveCheckpointAsync(cpV2, ct));
+        Assert.False(await fixture.CatalogStore.DeleteCheckpointAsync(tenant, assetKey, expectedVersion: 1, ct));
+
+        AssetDownloadCheckpoint? surviving = await fixture.CatalogStore.GetCheckpointAsync(tenant, assetKey, ct);
+        Assert.NotNull(surviving);
+        Assert.Equal(2, surviving!.Version);
+
+        Assert.True(await fixture.CatalogStore.DeleteCheckpointAsync(tenant, assetKey, expectedVersion: 2, ct));
+        Assert.Null(await fixture.CatalogStore.GetCheckpointAsync(tenant, assetKey, ct));
+    }
+
     private static byte[] CreateDeterministicPayload(string seed, int size)
     {
         byte[] payload = new byte[size];

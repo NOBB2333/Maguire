@@ -927,7 +927,7 @@ public sealed class MeteredMultipartDownloaderTransport : ITransport, IDisposabl
                 throw new UnauthorizedAccessException("Protocol-relative redirect Location header is blocked by SSRF policy.");
             }
 
-            if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absolute))
+            if (!trimmed.StartsWith('/') && Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absolute))
             {
                 return absolute;
             }

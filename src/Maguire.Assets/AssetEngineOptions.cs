@@ -1,3 +1,4 @@
+using System.Net;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Models;
 using Maguire.Abstractions.Ports;
@@ -59,6 +60,11 @@ public sealed class AssetEngineOptions
     /// </summary>
     public IReadOnlySet<string> AllowedLoopbackAuthorities { get; init; } =
         new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets an optional custom DNS resolver callback used for SSRF validation and deterministic testing.
+    /// </summary>
+    public Func<string, CancellationToken, ValueTask<IPAddress[]>>? DnsResolver { get; init; }
 
     /// <summary>
     /// Gets the <see cref="System.TimeProvider"/> used for timestamps.

@@ -4,6 +4,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Maguire.Sdk\Internal\StjCollectibleCacheEvictor.cs"
+             Link="Internal\StjCollectibleCacheEvictor.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="AngleSharp" />
     <PackageReference Include="CsvHelper" />
   </ItemGroup>

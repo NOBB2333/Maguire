@@ -90,16 +90,78 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
             await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
+            string planId = plan.PlanId.Trim();
+            string nowIso = FormatIso(now);
+            string? existingPlanTenant;
             await using (SqliteCommand checkTenant = conn.CreateCommand())
             {
                 checkTenant.Transaction = tx;
                 checkTenant.CommandText = "SELECT tenant_id FROM runtime_plan WHERE plan_id = @plan_id;";
-                checkTenant.Parameters.AddWithValue("@plan_id", plan.PlanId.Trim());
-                object? existingTenantObj = await checkTenant.ExecuteScalarAsync(ct).ConfigureAwait(false);
-                if (existingTenantObj is string existingTenant &&
-                    !string.Equals(existingTenant, plan.TenantId.Value, StringComparison.Ordinal))
+                checkTenant.Parameters.AddWithValue("@plan_id", planId);
+                existingPlanTenant = await checkTenant.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+                if (existingPlanTenant is not null &&
+                    !string.Equals(existingPlanTenant, plan.TenantId.Value, StringComparison.Ordinal))
                 {
                     throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+                }
+            }
+
+            string? ownerTenant;
+            await using (SqliteCommand checkOwner = conn.CreateCommand())
+            {
+                checkOwner.Transaction = tx;
+                checkOwner.CommandText = "SELECT tenant_id FROM runtime_plan_ownership WHERE plan_id = @plan_id;";
+                checkOwner.Parameters.AddWithValue("@plan_id", planId);
+                ownerTenant = await checkOwner.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+            }
+
+            if (ownerTenant is not null)
+            {
+                if (!string.Equals(ownerTenant, plan.TenantId.Value, StringComparison.Ordinal))
+                {
+                    throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+                }
+            }
+            else
+            {
+                if (existingPlanTenant is null)
+                {
+                    await using SqliteCommand checkHistory = conn.CreateCommand();
+                    checkHistory.Transaction = tx;
+                    checkHistory.CommandText = "SELECT 1 FROM runtime_plan_occurrence WHERE plan_id = @plan_id LIMIT 1;";
+                    checkHistory.Parameters.AddWithValue("@plan_id", planId);
+                    if (await checkHistory.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Plan '{plan.PlanId}' has existing unowned execution history and cannot be claimed.");
+                    }
+                }
+
+                int claimed;
+                await using (SqliteCommand claimOwner = conn.CreateCommand())
+                {
+                    claimOwner.Transaction = tx;
+                    claimOwner.CommandText = """
+                        INSERT OR IGNORE INTO runtime_plan_ownership (plan_id, tenant_id, created_at_utc)
+                        VALUES (@plan_id, @tenant_id, @now);
+                        """;
+                    claimOwner.Parameters.AddWithValue("@plan_id", planId);
+                    claimOwner.Parameters.AddWithValue("@tenant_id", existingPlanTenant ?? plan.TenantId.Value);
+                    claimOwner.Parameters.AddWithValue("@now", nowIso);
+                    claimed = await claimOwner.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+
+                if (claimed == 0)
+                {
+                    await using SqliteCommand recheckOwner = conn.CreateCommand();
+                    recheckOwner.Transaction = tx;
+                    recheckOwner.CommandText = "SELECT tenant_id FROM runtime_plan_ownership WHERE plan_id = @plan_id;";
+                    recheckOwner.Parameters.AddWithValue("@plan_id", planId);
+                    string? racedOwner = await recheckOwner.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+                    if (!string.Equals(racedOwner, plan.TenantId.Value, StringComparison.Ordinal))
+                    {
+                        throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+                    }
                 }
             }
 
@@ -145,7 +207,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                         root_max_attempts = excluded.root_max_attempts
                 WHERE runtime_plan.tenant_id = excluded.tenant_id;
                 """;
-            cmd.Parameters.AddWithValue("@plan_id", plan.PlanId.Trim());
+            cmd.Parameters.AddWithValue("@plan_id", planId);
             cmd.Parameters.AddWithValue("@tenant_id", plan.TenantId.Value);
             cmd.Parameters.AddWithValue("@solution_id", solutionId.Value);
             cmd.Parameters.AddWithValue("@spider_id", plan.SpiderId.Value);
@@ -164,20 +226,43 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
             cmd.Parameters.AddWithValue("@schedule_revision", plan.ScheduleRevision);
             cmd.Parameters.AddWithValue("@idempotency_prefix", (object?)plan.IdempotencyPrefix ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@next_fire_at", initialNextFireAtUtc.HasValue ? initialNextFireAtUtc.Value.ToUnixTimeMilliseconds() : DBNull.Value);
-            cmd.Parameters.AddWithValue("@updated_at", FormatIso(now));
+            cmd.Parameters.AddWithValue("@updated_at", nowIso);
             cmd.Parameters.AddWithValue("@target_operation", string.IsNullOrWhiteSpace(plan.TargetOperation) ? DBNull.Value : plan.TargetOperation.Trim());
             cmd.Parameters.AddWithValue("@input_json", plan.InputUtf8Json is { IsEmpty: false } mem ? mem.ToArray() : DBNull.Value);
             cmd.Parameters.AddWithValue("@source_id", string.IsNullOrWhiteSpace(plan.SourceId) ? "scheduled" : plan.SourceId.Trim());
             cmd.Parameters.AddWithValue("@authorization_scope", string.IsNullOrWhiteSpace(plan.AuthorizationScope) ? "default" : plan.AuthorizationScope.Trim());
             cmd.Parameters.AddWithValue("@seal_input", plan.SealInput ? 1 : 0);
             cmd.Parameters.AddWithValue("@root_max_attempts", Math.Max(1, plan.RootMaxAttempts));
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            if (rows == 0)
+            {
+                throw new InvalidOperationException(
+                    $"Plan '{plan.PlanId}' conflicts with an existing plan owned by another tenant.");
+            }
+
             await tx.CommitAsync(ct).ConfigureAwait(false);
         }
         finally
         {
             _writeGate.Release();
         }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<TenantId?> GetPlanOwnerTenantAsync(string planId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT tenant_id FROM runtime_plan_ownership WHERE plan_id = @plan_id;";
+        cmd.Parameters.AddWithValue("@plan_id", planId.Trim());
+
+        object? ownerObj = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return ownerObj is string owner && !string.IsNullOrWhiteSpace(owner)
+            ? new TenantId(owner)
+            : null;
     }
 
     /// <inheritdoc />
@@ -273,6 +358,39 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
     }
 
     /// <inheritdoc />
+    public async ValueTask<bool> DeletePlanAsync(
+        string planId,
+        TenantId tenantId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                DELETE FROM runtime_plan
+                WHERE plan_id = @plan_id
+                  AND tenant_id = @tenant_id;
+                """;
+            cmd.Parameters.AddWithValue("@plan_id", planId.Trim());
+            cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value);
+            int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return rows > 0;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
     public async ValueTask<TriggeredOccurrenceRecord?> TryFireOccurrenceAsync(
         TriggerFireRequest request,
         CancellationToken ct = default)
@@ -336,7 +454,7 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                 planRootMaxAttempts = Math.Max(1, reader.GetInt32(11));
             }
 
-            if (!enabled || scheduleRev != request.ExpectedScheduleRevision)
+            if ((!enabled && !request.AllowDisabledPlan) || scheduleRev != request.ExpectedScheduleRevision)
             {
                 await tx.RollbackAsync(ct).ConfigureAwait(false);
                 return null;
@@ -574,6 +692,10 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                     else
                     {
                         status = "Fired";
+                        if (!string.IsNullOrWhiteSpace(request.Reason))
+                        {
+                            reason = request.Reason.Trim();
+                        }
                     }
 
                     RunId allocatedRunId = request.RunRequest.RunId ?? new RunId(await AllocateIdInTxAsync(conn, tx, "run", ct).ConfigureAwait(false));
@@ -691,6 +813,21 @@ public sealed class SqliteTriggerStore : ITriggerStore, IAsyncDisposable
                 updatePlan.Parameters.AddWithValue("@mark_completed", request.MarkPlanCompleted ? 1 : 0);
                 updatePlan.Parameters.AddWithValue("@updated_at", FormatIso(firedAtUtc));
                 await updatePlan.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            else if (createdRunId.HasValue)
+            {
+                await using SqliteCommand updateActiveRun = conn.CreateCommand();
+                updateActiveRun.Transaction = tx;
+                updateActiveRun.CommandText = """
+                    UPDATE runtime_plan
+                    SET active_run_id = @active_run_id,
+                        updated_at_utc = @updated_at
+                    WHERE plan_id = @plan_id;
+                    """;
+                updateActiveRun.Parameters.AddWithValue("@plan_id", request.PlanId);
+                updateActiveRun.Parameters.AddWithValue("@active_run_id", createdRunId.Value.Value);
+                updateActiveRun.Parameters.AddWithValue("@updated_at", FormatIso(firedAtUtc));
+                await updateActiveRun.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);

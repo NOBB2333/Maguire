@@ -98,45 +98,42 @@ public static class MaguireOpenControlExtensions
             if (isV1 || isMetrics)
             {
                 MaguireApiSecurityOptions security = context.RequestServices.GetRequiredService<MaguireApiSecurityOptions>();
-                if (isV1 || security.ApiKeys.Count > 0)
+                string? token = MaguireAuthHttpContextExtensions.ExtractCredentialToken(context.Request);
+                if (!security.TryAuthenticate(token, out CallerPrincipal? principal) || principal is null)
                 {
-                    string? token = MaguireAuthHttpContextExtensions.ExtractCredentialToken(context.Request);
-                    if (!security.TryAuthenticate(token, out CallerPrincipal? principal) || principal is null)
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    context.Response.ContentType = "application/problem+json";
+                    ProblemDetails problem = new()
                     {
-                        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                        context.Response.ContentType = "application/problem+json";
-                        ProblemDetails problem = new()
-                        {
-                            Status = StatusCodes.Status401Unauthorized,
-                            Title = "Unauthorized",
-                            Detail = "A valid Bearer token or X-Maguire-Api-Key header is required.",
-                            Type = "https://maguire.dev/problems/401",
-                            Instance = context.Request.Path.Value,
-                        };
-                        await context.Response.WriteAsJsonAsync(problem, JsonOptions, "application/problem+json", context.RequestAborted)
-                            .ConfigureAwait(false);
-                        return;
-                    }
-
-                    if (isMetrics && !principal.IsOperatorAdmin && !principal.HasScope("metrics:read"))
-                    {
-                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                        context.Response.ContentType = "application/problem+json";
-                        ProblemDetails problem = new()
-                        {
-                            Status = StatusCodes.Status403Forbidden,
-                            Title = "Forbidden",
-                            Detail = "Operator admin or metrics:read permission is required to access /metrics.",
-                            Type = "https://maguire.dev/problems/403",
-                            Instance = context.Request.Path.Value,
-                        };
-                        await context.Response.WriteAsJsonAsync(problem, JsonOptions, "application/problem+json", context.RequestAborted)
-                            .ConfigureAwait(false);
-                        return;
-                    }
-
-                    context.SetCallerPrincipal(principal);
+                        Status = StatusCodes.Status401Unauthorized,
+                        Title = "Unauthorized",
+                        Detail = "A valid Bearer token or X-Maguire-Api-Key header is required.",
+                        Type = "https://maguire.dev/problems/401",
+                        Instance = context.Request.Path.Value,
+                    };
+                    await context.Response.WriteAsJsonAsync(problem, JsonOptions, "application/problem+json", context.RequestAborted)
+                        .ConfigureAwait(false);
+                    return;
                 }
+
+                if (isMetrics && !principal.IsOperatorAdmin && !principal.HasScope("metrics:read"))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    context.Response.ContentType = "application/problem+json";
+                    ProblemDetails problem = new()
+                    {
+                        Status = StatusCodes.Status403Forbidden,
+                        Title = "Forbidden",
+                        Detail = "Operator admin or metrics:read permission is required to access /metrics.",
+                        Type = "https://maguire.dev/problems/403",
+                        Instance = context.Request.Path.Value,
+                    };
+                    await context.Response.WriteAsJsonAsync(problem, JsonOptions, "application/problem+json", context.RequestAborted)
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                context.SetCallerPrincipal(principal);
             }
 
             await next(context).ConfigureAwait(false);
@@ -206,31 +203,29 @@ public static class MaguireOpenControlExtensions
             MaguirePrometheusMetricsCollector collector) =>
         {
             // Defense-in-depth auth check directly inside the endpoint handler (in addition to middleware)
-            // so even non-canonical paths (e.g., /metrics/) or custom middleware orderings cannot bypass auth.
-            if (security.ApiKeys.Count > 0)
+            // so even non-canonical paths (e.g., /metrics/) or custom middleware orderings cannot bypass auth,
+            // and fail closed when ApiKeys is empty.
+            CallerPrincipal? principal = ctx.GetCallerPrincipal();
+            if (principal is null)
             {
-                CallerPrincipal? principal = ctx.GetCallerPrincipal();
-                if (principal is null)
-                {
-                    string? token = MaguireAuthHttpContextExtensions.ExtractCredentialToken(ctx.Request);
-                    if (!security.TryAuthenticate(token, out principal) || principal is null)
-                    {
-                        return MaguireAuthHttpContextExtensions.Problem(
-                            StatusCodes.Status401Unauthorized,
-                            "Unauthorized",
-                            "A valid Bearer token or X-Maguire-Api-Key header is required.",
-                            instance: ctx.Request.Path.Value);
-                    }
-                }
-
-                if (!principal.IsOperatorAdmin && !principal.HasScope("metrics:read"))
+                string? token = MaguireAuthHttpContextExtensions.ExtractCredentialToken(ctx.Request);
+                if (!security.TryAuthenticate(token, out principal) || principal is null)
                 {
                     return MaguireAuthHttpContextExtensions.Problem(
-                        StatusCodes.Status403Forbidden,
-                        "Forbidden",
-                        "Operator admin or metrics:read permission is required to access /metrics.",
+                        StatusCodes.Status401Unauthorized,
+                        "Unauthorized",
+                        "A valid Bearer token or X-Maguire-Api-Key header is required.",
                         instance: ctx.Request.Path.Value);
                 }
+            }
+
+            if (!principal.IsOperatorAdmin && !principal.HasScope("metrics:read"))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(
+                    StatusCodes.Status403Forbidden,
+                    "Forbidden",
+                    "Operator admin or metrics:read permission is required to access /metrics.",
+                    instance: ctx.Request.Path.Value);
             }
 
             return Results.Text(collector.RenderPrometheusText(), "text/plain; version=0.0.4; charset=utf-8");
@@ -338,8 +333,15 @@ public static class MaguireOpenControlExtensions
                 "run-assets",
                 "partitions",
                 "subscriptions",
+                "outbox-dlq",
                 "secrets",
                 "dev-sessions",
+                "attempt-phase-timings",
+                "wait-age-histogram",
+                "prometheus-histograms",
+                "cluster-plugins-matrix",
+                "outputs-summary",
+                "plan-manual-trigger",
             ];
             if (opts.EnablePackageUploads)
             {
@@ -350,7 +352,7 @@ public static class MaguireOpenControlExtensions
                 MaguireFrameworkVersion.ProductName,
                 MaguireFrameworkVersion.TargetFramework,
                 opts.Storage.ToString().ToLowerInvariant(),
-                11,
+                12,
                 opts.Role.ToString().ToLowerInvariant(),
                 ["http/1.1", "sse", "grpc", "openapi"],
                 features));
@@ -389,14 +391,22 @@ public static class MaguireOpenControlExtensions
         v1.MapPost("/plans", CreatePlanAsync);
         v1.MapGet("/plans/{id}", GetPlanAsync);
         v1.MapPatch("/plans/{id}", PatchPlanAsync);
+        v1.MapDelete("/plans/{id}", DeletePlanAsync);
+        v1.MapPost("/plans/{id}/trigger", TriggerPlanAsync);
 
         v1.MapGet("/workers", ListWorkersAsync);
         v1.MapPost("/workers/{id}/drain", DrainWorkerAsync);
         v1.MapGet("/partitions", ListPartitionsAsync);
         v1.MapGet("/operations/{id}", GetControlOperationAsync);
 
+        v1.MapGet("/subscriptions", ListSubscriptionsAsync);
         v1.MapPost("/subscriptions", CreateSubscriptionAsync);
+        v1.MapPatch("/subscriptions/{id}", PatchSubscriptionAsync);
+        v1.MapDelete("/subscriptions/{id}", DeleteSubscriptionAsync);
         v1.MapGet("/subscriptions/{id}/deliveries", GetSubscriptionDeliveriesAsync);
+
+        v1.MapGet("/outbox", QueryOutboxAsync);
+        v1.MapPost("/outbox/{eventId}/replay", ReplayOutboxEventAsync);
 
         v1.MapPut("/secrets/{secretRef}", UpsertTenantSecretAsync);
 
@@ -454,10 +464,21 @@ public static class MaguireOpenControlExtensions
     }
 
     private static async Task<IResult> ListSpidersAsync(
+        HttpContext ctx,
         IPluginRegistryStore store,
         string? packageId,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("spiders:read") &&
+            !caller.HasScope("spiders:write") &&
+            !caller.HasScope("spiders:invoke") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks spiders:read permission.");
+        }
+
         IReadOnlyList<PluginVersionRecord> records = await store
             .ListVersionsAsync(packageId, includeDevSessions: false, ct)
             .ConfigureAwait(false);
@@ -469,12 +490,23 @@ public static class MaguireOpenControlExtensions
     }
 
     private static async Task<IResult> GetSpiderOperationsAsync(
+        HttpContext ctx,
         string id,
         string? version,
         IPluginRegistryStore store,
         AuthoritativePluginRegistry registry,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("spiders:read") &&
+            !caller.HasScope("spiders:write") &&
+            !caller.HasScope("spiders:invoke") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks spiders:read permission.");
+        }
+
         SpiderId spiderId = new(id);
         PluginVersionRecord? resolved = null;
         if (!string.IsNullOrWhiteSpace(version))
@@ -755,6 +787,11 @@ public static class MaguireOpenControlExtensions
         IHostApplicationLifetime appLifetime)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("spiders:invoke") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks spiders:invoke or runs:write permission.");
+        }
+
         TenantId tenantId = string.IsNullOrWhiteSpace(request.TenantId) ? caller.TenantId : new TenantId(request.TenantId.Trim());
         if (!caller.CanAccessTenant(tenantId))
         {
@@ -989,6 +1026,12 @@ public static class MaguireOpenControlExtensions
         MaguireServerOptions serverOptions,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         if (!InvocationId.TryParse(id, CultureInfo.InvariantCulture, out InvocationId invId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Invocation ID", "Invocation ID must be a positive decimal integer.");
@@ -1000,7 +1043,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Invocation Not Found", $"Invocation '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(inv.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's invocation is forbidden.");
@@ -1065,6 +1107,11 @@ public static class MaguireOpenControlExtensions
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:write permission.");
+        }
+
         TenantId tenantId = string.IsNullOrWhiteSpace(request.TenantId) ? caller.TenantId : new TenantId(request.TenantId.Trim());
         if (!caller.CanAccessTenant(tenantId))
         {
@@ -1229,6 +1276,12 @@ public static class MaguireOpenControlExtensions
         RunCompletionNotifier notifier,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:write permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -1240,7 +1293,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Cannot submit tasks to another tenant's Run.");
@@ -1366,6 +1418,12 @@ public static class MaguireOpenControlExtensions
         RunCompletionNotifier notifier,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:write permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -1377,7 +1435,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run is forbidden.");
@@ -1552,6 +1609,12 @@ public static class MaguireOpenControlExtensions
         IRunStore runStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -1563,7 +1626,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run is forbidden.");
@@ -1579,6 +1641,12 @@ public static class MaguireOpenControlExtensions
         IFrontierStore frontierStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -1590,7 +1658,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run progress is forbidden.");
@@ -1642,6 +1709,12 @@ public static class MaguireOpenControlExtensions
         IOpenControlStore openControlStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -1653,7 +1726,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run tasks is forbidden.");
@@ -1700,6 +1772,12 @@ public static class MaguireOpenControlExtensions
         IOpenControlStore openControlStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -1711,7 +1789,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run results is forbidden.");
@@ -1754,6 +1831,19 @@ public static class MaguireOpenControlExtensions
         RunCompletionNotifier notifier,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await ctx.Response.WriteAsJsonAsync(new ProblemDetails
+            {
+                Status = StatusCodes.Status403Forbidden,
+                Title = "Forbidden",
+                Detail = "Caller lacks runs:read permission.",
+            }, JsonOptions, "application/problem+json", ct).ConfigureAwait(false);
+            return;
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -1779,7 +1869,6 @@ public static class MaguireOpenControlExtensions
             return;
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -1860,6 +1949,7 @@ public static class MaguireOpenControlExtensions
         await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
 
         DateTimeOffset lastKeepAlive = DateTimeOffset.UtcNow;
+        int idleDelayMs = 100;
         while (!ct.IsCancellationRequested)
         {
             IReadOnlyList<RunEventRecord> events = await openControlStore
@@ -1881,11 +1971,40 @@ public static class MaguireOpenControlExtensions
 
                 await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
                 lastKeepAlive = DateTimeOffset.UtcNow;
+                idleDelayMs = 100;
                 continue;
             }
 
             if (once == true)
             {
+                break;
+            }
+
+            RunRecord? latestRun = await runStore.GetRunAsync(runId, ct).ConfigureAwait(false);
+            if (latestRun is null || RunStateMachine.IsTerminal(latestRun.State))
+            {
+                IReadOnlyList<RunEventRecord> trailing = await openControlStore
+                    .QueryRunEventsAsync(runId, cursor, 100, ct)
+                    .ConfigureAwait(false);
+
+                if (trailing.Count > 0)
+                {
+                    foreach (RunEventRecord ev in trailing)
+                    {
+                        cursor = ev.EventSeq;
+                        string payload = Encoding.UTF8.GetString(ev.PayloadUtf8Json.Span);
+                        string formattedSse = FormatSseEvent(
+                            ev.EventSeq.ToString(CultureInfo.InvariantCulture),
+                            ev.EventType,
+                            payload);
+                        await ctx.Response.WriteAsync(formattedSse, ct).ConfigureAwait(false);
+                    }
+
+                    await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
+                    idleDelayMs = 100;
+                    continue;
+                }
+
                 break;
             }
 
@@ -1896,7 +2015,17 @@ public static class MaguireOpenControlExtensions
                 lastKeepAlive = DateTimeOffset.UtcNow;
             }
 
-            await notifier.WaitForUpdateAsync(runId, TimeSpan.FromMilliseconds(100), ct).ConfigureAwait(false);
+            bool notified = await notifier
+                .WaitForUpdateAsync(runId, TimeSpan.FromMilliseconds(idleDelayMs), ct)
+                .ConfigureAwait(false);
+            idleDelayMs = notified
+                ? 100
+                : idleDelayMs switch
+                {
+                    < 250 => 250,
+                    < 500 => 500,
+                    _ => 1000,
+                };
         }
     }
 
@@ -1907,6 +2036,12 @@ public static class MaguireOpenControlExtensions
         IRunStore runStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         if (!GlobalTaskId.TryParse(id, CultureInfo.InvariantCulture, out GlobalTaskId taskId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Task ID", "Task ID must be a positive decimal integer.");
@@ -1918,7 +2053,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Task Not Found", $"Task '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(task.Spec.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Task attempts is forbidden.");
@@ -1939,7 +2073,16 @@ public static class MaguireOpenControlExtensions
                 a.ErrorCategory,
                 a.ErrorMessage,
                 a.ClaimedAtUtc,
-                a.CompletedAtUtc)).ToArray(),
+                a.CompletedAtUtc,
+                a.QueueWaitMs,
+                a.QuotaWaitMs,
+                a.HttpMs,
+                a.PlaywrightMs,
+                a.DownloadMs,
+                a.ParseMs,
+                a.CommitMs,
+                a.HttpStatusCode,
+                a.ResponseBytes)).ToArray(),
         });
     }
 
@@ -1952,6 +2095,12 @@ public static class MaguireOpenControlExtensions
         RunCompletionNotifier notifier,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:write permission.");
+        }
+
         if (!GlobalTaskId.TryParse(id, CultureInfo.InvariantCulture, out GlobalTaskId taskId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Task ID", "Task ID must be a positive decimal integer.");
@@ -1963,7 +2112,6 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Task Not Found", $"Task '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(task.Spec.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Replaying another tenant's Task is forbidden.");
@@ -2001,6 +2149,15 @@ public static class MaguireOpenControlExtensions
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("policies:read") &&
+            !caller.HasScope("policies:write") &&
+            !caller.HasScope("resources:read") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks policies:read permission.");
+        }
+
         (ResourceScopeKey? resolvedKey, IResult? errorResult) = await TryResolveResourcePolicyScopeKeyAsync(
             caller,
             scope,
@@ -2321,6 +2478,11 @@ public static class MaguireOpenControlExtensions
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("plans:write") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks plans:write or runs:write permission.");
+        }
+
         TenantId tenantId = string.IsNullOrWhiteSpace(request.TenantId) ? caller.TenantId : new TenantId(request.TenantId.Trim());
         if (!caller.CanAccessTenant(tenantId))
         {
@@ -2398,8 +2560,36 @@ public static class MaguireOpenControlExtensions
             SealInput: request.SealInput,
             RootMaxAttempts: rootMaxAttempts);
 
-        await triggerEngine.RegisterPlanAsync(spec, ct).ConfigureAwait(false);
+        try
+        {
+            await triggerEngine.RegisterPlanAsync(spec, ct).ConfigureAwait(false);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", ex.Message);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status409Conflict, "Plan Conflict", ex.Message);
+        }
+
         TriggerPlanStateRecord? saved = await triggerStore.GetPlanAsync(spec.PlanId, ct).ConfigureAwait(false);
+        if (saved is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status409Conflict,
+                "Plan Conflict",
+                $"Plan '{spec.PlanId}' could not be verified after creation.");
+        }
+
+        if (saved.Plan.TenantId != tenantId)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status409Conflict,
+                "Plan Conflict",
+                $"Plan '{spec.PlanId}' is owned by another tenant.");
+        }
+
         return Results.Created($"/v1/plans/{spec.PlanId}", saved);
     }
 
@@ -2409,13 +2599,21 @@ public static class MaguireOpenControlExtensions
         ITriggerStore triggerStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("plans:read") &&
+            !caller.HasScope("plans:write") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks plans:read permission.");
+        }
+
         TriggerPlanStateRecord? plan = await triggerStore.GetPlanAsync(id, ct).ConfigureAwait(false);
         if (plan is null)
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Plan Not Found", $"Plan '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(plan.Plan.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Plan is forbidden.");
@@ -2432,13 +2630,18 @@ public static class MaguireOpenControlExtensions
         ITriggerEngine triggerEngine,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("plans:write") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks plans:write or runs:write permission.");
+        }
+
         TriggerPlanStateRecord? existing = await triggerStore.GetPlanAsync(id, ct).ConfigureAwait(false);
         if (existing is null)
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Plan Not Found", $"Plan '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(existing.Plan.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Modifying another tenant's Plan is forbidden.");
@@ -2458,6 +2661,165 @@ public static class MaguireOpenControlExtensions
         await triggerEngine.RegisterPlanAsync(updated, ct).ConfigureAwait(false);
         TriggerPlanStateRecord? saved = await triggerStore.GetPlanAsync(id, ct).ConfigureAwait(false);
         return Results.Ok(saved);
+    }
+
+    private static async Task<IResult> DeletePlanAsync(
+        HttpContext ctx,
+        string id,
+        ITriggerStore triggerStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("plans:write") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks plans:write or runs:write permission.");
+        }
+
+        TriggerPlanStateRecord? existing = await triggerStore.GetPlanAsync(id, ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Plan Not Found", $"Plan '{id}' was not found.");
+        }
+
+        if (!caller.CanAccessTenant(existing.Plan.TenantId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Deleting another tenant's Plan is forbidden.");
+        }
+
+        bool deleted = await triggerStore.DeletePlanAsync(existing.Plan.PlanId, existing.Plan.TenantId, ct).ConfigureAwait(false);
+        return deleted
+            ? Results.NoContent()
+            : MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Plan Not Found", $"Plan '{id}' was not found.");
+    }
+
+    private static async Task<IResult> TriggerPlanAsync(
+        HttpContext ctx,
+        string id,
+        ITriggerStore triggerStore,
+        RunCompletionNotifier notifier,
+        IRunStore runStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("plans:write") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks plans:write or runs:write permission.");
+        }
+
+        TriggerPlanHttpRequest? body = null;
+        if (ctx.Request.ContentLength is > 0 || !string.IsNullOrWhiteSpace(ctx.Request.ContentType))
+        {
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<TriggerPlanHttpRequest>(ctx.Request.Body, JsonOptions, ct).ConfigureAwait(false);
+            }
+            catch (JsonException)
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Request", "Malformed trigger plan request body.");
+            }
+        }
+
+        TriggerPlanStateRecord? existing = await triggerStore.GetPlanAsync(id, ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Plan Not Found", $"Plan '{id}' was not found.");
+        }
+
+        if (!caller.CanAccessTenant(existing.Plan.TenantId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Triggering another tenant's Plan is forbidden.");
+        }
+
+        TriggerPlanSpec plan = existing.Plan;
+        SpiderVersionId version = plan.SpiderVersion ?? new SpiderVersionId("Maguire.Triggered", "1.0.0", "sha256:trigger");
+        SolutionId solution = plan.SolutionId ?? new SolutionId("default");
+        string reason = string.IsNullOrWhiteSpace(body?.Reason) ? "ManualTrigger" : body.Reason.Trim();
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        TriggeredOccurrenceRecord? committed = null;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            DateTimeOffset fireSlot = now.AddMilliseconds(attempt);
+            string idemKey = $"{(string.IsNullOrWhiteSpace(plan.IdempotencyPrefix) ? $"plan:{plan.PlanId}" : plan.IdempotencyPrefix)}:manual:{fireSlot.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture)}";
+            CreateRunRequest runReq = new(
+                plan.TenantId,
+                solution,
+                plan.SpiderId,
+                version,
+                IsInputSealed: plan.SealInput && !string.IsNullOrWhiteSpace(plan.TargetOperation),
+                InitialState: RunState.Running,
+                IdempotencyKey: idemKey,
+                SourceKind: "ManualPlan",
+                PlanId: plan.PlanId);
+
+            committed = await triggerStore.TryFireOccurrenceAsync(new TriggerFireRequest(
+                plan.PlanId,
+                plan.ScheduleRevision,
+                fireSlot,
+                NextFireAtUtc: existing.NextFireAtUtc,
+                FiredAtUtc: now,
+                RunRequest: runReq,
+                OverlapPolicy: plan.OverlapPolicy,
+                MarkPlanCompleted: false,
+                SkipStatus: null,
+                Reason: reason,
+                AdvancePlanCursor: false,
+                AllowDisabledPlan: true), ct).ConfigureAwait(false);
+
+            if (committed is not null)
+            {
+                break;
+            }
+        }
+
+        if (committed is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status409Conflict,
+                "Plan Trigger Conflict",
+                $"Plan '{id}' could not be triggered because its schedule revision changed concurrently.");
+        }
+
+        if (committed.CreatedRunId is RunId createdRunId)
+        {
+            if (ctx.RequestServices.GetService<IExecutionObserver>() is IExecutionObserver observer)
+            {
+                RunRecord? startedRun = await runStore.GetRunAsync(createdRunId, ct).ConfigureAwait(false);
+                if (startedRun is not null)
+                {
+                    ExecutionInfo runStarted = new(
+                        ExecutionStage.Run,
+                        startedRun.CreatedAtUtc,
+                        startedRun.TenantId,
+                        startedRun.SolutionId,
+                        startedRun.SpiderId,
+                        startedRun.SpiderVersion,
+                        startedRun.RunId);
+                    observer.OnStarted(in runStarted);
+                }
+            }
+
+            notifier.NotifyRunUpdated(createdRunId);
+        }
+
+        TriggerPlanStateRecord? refreshed = await triggerStore.GetPlanAsync(id, ct).ConfigureAwait(false);
+        object payload = new
+        {
+            planId = committed.PlanId,
+            fireId = committed.FireId ?? TriggerPlanFireId.Format(committed.PlanId, committed.ScheduledFireUtc),
+            scheduledAtUtc = committed.ScheduledFireUtc,
+            actualTriggeredAtUtc = committed.ActualFiredAtUtc,
+            status = committed.Status,
+            reason = committed.Reason,
+            runId = committed.CreatedRunId?.ToString(),
+            replacedRunId = committed.ReplacedRunId?.ToString(),
+            nextFireAtUtc = refreshed?.NextFireAtUtc,
+            lastFireAtUtc = refreshed?.LastFireAtUtc,
+        };
+
+        return committed.CreatedRunId.HasValue
+            ? Results.Created($"/v1/runs/{committed.CreatedRunId.Value}", payload)
+            : Results.Ok(payload);
     }
 
     private static async Task<IResult> ListWorkersAsync(
@@ -2550,13 +2912,23 @@ public static class MaguireOpenControlExtensions
         IOpenControlStore openControlStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write") &&
+            !caller.HasScope("spiders:read") &&
+            !caller.HasScope("spiders:write") &&
+            !caller.HasScope("cluster:read") &&
+            !caller.HasScope("cluster:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks permission to inspect control operations.");
+        }
+
         ControlOperationRecord? op = await openControlStore.GetControlOperationAsync(id, ct).ConfigureAwait(false);
         if (op is null)
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Operation Not Found", $"Control operation '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(op.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's operation is forbidden.");
@@ -2584,6 +2956,14 @@ public static class MaguireOpenControlExtensions
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("subscriptions:write") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status403Forbidden,
+                "Forbidden",
+                "Caller lacks subscriptions:write or runs:write permission.");
+        }
+
         if (string.IsNullOrWhiteSpace(request.SubscriptionId) ||
             string.IsNullOrWhiteSpace(request.Kind) ||
             string.IsNullOrWhiteSpace(request.Destination))
@@ -2661,6 +3041,7 @@ public static class MaguireOpenControlExtensions
             tenantId = sub.TenantId.Value,
             kind = sub.Kind.ToString(),
             destination = sub.Destination,
+            secretRef = sub.SecretRef,
             eventTypeFilter = sub.EventTypeFilter,
             isActive = sub.IsActive,
             createdAtUtc = sub.CreatedAtUtc,
@@ -2674,14 +3055,28 @@ public static class MaguireOpenControlExtensions
         IOpenControlStore openControlStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("subscriptions:read") &&
+            !caller.HasScope("subscriptions:write") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks subscriptions:read permission.");
+        }
+
+        TenantId? ownerTenant = await openControlStore.GetSubscriptionOwnerTenantAsync(id, ct).ConfigureAwait(false);
+        if (ownerTenant.HasValue && !caller.CanAccessTenant(ownerTenant.Value))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's subscription deliveries is forbidden.");
+        }
+
         DeliverySubscription? sub = await openControlStore.GetSubscriptionAsync(id, ct).ConfigureAwait(false);
-        if (sub is null)
+        if (sub is null || !ownerTenant.HasValue)
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Subscription Not Found", $"Subscription '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
-        if (!caller.CanAccessTenant(sub.TenantId))
+        if (ownerTenant.Value != sub.TenantId || !caller.CanAccessTenant(sub.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's subscription deliveries is forbidden.");
         }
@@ -2704,6 +3099,331 @@ public static class MaguireOpenControlExtensions
                 nextRetryAtUtc = d.NextRetryAtUtc,
                 errorMessage = d.ErrorMessage,
             }).ToArray(),
+        });
+    }
+
+    private static async Task<IResult> ListSubscriptionsAsync(
+        HttpContext ctx,
+        string? tenantId,
+        bool? isActive,
+        string? kind,
+        int? limit,
+        ISubscriptionStore subscriptionStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("subscriptions:read") &&
+            !caller.HasScope("subscriptions:write") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks subscriptions:read permission.");
+        }
+
+        TenantId? tenantFilter = null;
+        if (!string.IsNullOrWhiteSpace(tenantId))
+        {
+            TenantId parsedTenant = new(tenantId.Trim());
+            if (!caller.CanAccessTenant(parsedTenant))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Cannot query subscriptions belonging to another tenant.");
+            }
+
+            tenantFilter = parsedTenant;
+        }
+
+        SubscriptionKind? kindFilter = null;
+        if (!string.IsNullOrWhiteSpace(kind))
+        {
+            if (!Enum.TryParse<SubscriptionKind>(kind, ignoreCase: true, out SubscriptionKind parsedKind) || !Enum.IsDefined(parsedKind))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Subscription Kind", $"Unsupported subscription kind '{kind}'.");
+            }
+
+            kindFilter = parsedKind;
+        }
+
+        IReadOnlyList<string>? allowedTenants = caller.IsOperatorAdmin ? null : [caller.TenantId.Value];
+        IReadOnlyList<DeliverySubscription> subs = await subscriptionStore
+            .ListSubscriptionsAsync(allowedTenants, tenantFilter, isActive, kindFilter, Math.Clamp(limit ?? 100, 1, 200), ct)
+            .ConfigureAwait(false);
+
+        return Results.Ok(new
+        {
+            items = subs.Select(static s => new
+            {
+                subscriptionId = s.SubscriptionId,
+                tenantId = s.TenantId.Value,
+                kind = s.Kind.ToString(),
+                destination = s.Destination,
+                secretRef = s.SecretRef,
+                eventTypeFilter = s.EventTypeFilter,
+                isActive = s.IsActive,
+                createdAtUtc = s.CreatedAtUtc,
+            }).ToArray(),
+        });
+    }
+
+    private static async Task<IResult> PatchSubscriptionAsync(
+        HttpContext ctx,
+        string id,
+        PatchSubscriptionHttpRequest request,
+        IOpenControlStore openControlStore,
+        ISubscriptionStore subscriptionStore,
+        MaguireServerOptions serverOptions,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("subscriptions:write") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks subscriptions:write or runs:write permission.");
+        }
+
+        DeliverySubscription? existing = await openControlStore.GetSubscriptionAsync(id, ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Subscription Not Found", $"Subscription '{id}' was not found.");
+        }
+
+        if (!caller.CanAccessTenant(existing.TenantId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Modifying another tenant's subscription is forbidden.");
+        }
+
+        string nextDestination = string.IsNullOrWhiteSpace(request.Destination) ? existing.Destination : request.Destination.Trim();
+        if (existing.Kind == SubscriptionKind.Webhook && !string.Equals(nextDestination, existing.Destination, StringComparison.Ordinal))
+        {
+            if (!Uri.TryCreate(nextDestination, UriKind.Absolute, out Uri? destUri))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Webhook URI", "Webhook destination must be an absolute URI.");
+            }
+
+            WebhookSecurityPolicy policy = serverOptions.AllowInsecureLoopbackWebhooks
+                ? new WebhookSecurityPolicy
+                {
+                    BlockLoopback = false,
+                    BlockPrivateNetworks = true,
+                    BlockLinkLocalAndMetadata = true,
+                    ResolveDns = true,
+                }
+                : new WebhookSecurityPolicy();
+
+            try
+            {
+                await new WebhookEndpointValidator(policy).ValidateOrThrowAsync(destUri, ct).ConfigureAwait(false);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "SSRF Policy Violation", ex.Message);
+            }
+        }
+
+        DeliverySubscription updated = existing with
+        {
+            Destination = nextDestination,
+            SecretRef = request.SecretRef ?? existing.SecretRef,
+            EventTypeFilter = request.EventTypeFilter ?? existing.EventTypeFilter,
+            IsActive = request.IsActive ?? existing.IsActive,
+        };
+
+        await subscriptionStore.UpsertSubscriptionAsync(updated, ct).ConfigureAwait(false);
+        return Results.Ok(new
+        {
+            subscriptionId = updated.SubscriptionId,
+            tenantId = updated.TenantId.Value,
+            kind = updated.Kind.ToString(),
+            destination = updated.Destination,
+            secretRef = updated.SecretRef,
+            eventTypeFilter = updated.EventTypeFilter,
+            isActive = updated.IsActive,
+            createdAtUtc = updated.CreatedAtUtc,
+        });
+    }
+
+    private static async Task<IResult> DeleteSubscriptionAsync(
+        HttpContext ctx,
+        string id,
+        IOpenControlStore openControlStore,
+        ISubscriptionStore subscriptionStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("subscriptions:write") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks subscriptions:write or runs:write permission.");
+        }
+
+        DeliverySubscription? existing = await openControlStore.GetSubscriptionAsync(id, ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Subscription Not Found", $"Subscription '{id}' was not found.");
+        }
+
+        if (!caller.CanAccessTenant(existing.TenantId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Deleting another tenant's subscription is forbidden.");
+        }
+
+        bool deleted = await subscriptionStore.DeleteSubscriptionAsync(existing.SubscriptionId, existing.TenantId, ct).ConfigureAwait(false);
+        return deleted
+            ? Results.NoContent()
+            : MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Subscription Not Found", $"Subscription '{id}' was not found.");
+    }
+
+    private static async Task<IResult> QueryOutboxAsync(
+        HttpContext ctx,
+        string? tenantId,
+        string? state,
+        string? subscriptionId,
+        int? limit,
+        IOutboxStore outboxStore,
+        IOpenControlStore openControlStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("subscriptions:read") &&
+            !caller.HasScope("subscriptions:write") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks subscriptions:read or runs:read permission.");
+        }
+
+        TenantId? tenantFilter = null;
+        if (!string.IsNullOrWhiteSpace(tenantId))
+        {
+            TenantId parsedTenant = new(tenantId.Trim());
+            if (!caller.CanAccessTenant(parsedTenant))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Cannot query outbox events belonging to another tenant.");
+            }
+
+            tenantFilter = parsedTenant;
+        }
+
+        OutboxDeliveryState? stateFilter = null;
+        if (!string.IsNullOrWhiteSpace(state))
+        {
+            if (!Enum.TryParse<OutboxDeliveryState>(state, ignoreCase: true, out OutboxDeliveryState parsedState) || !Enum.IsDefined(parsedState))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Outbox State", $"Unknown outbox delivery state '{state}'.");
+            }
+
+            stateFilter = parsedState;
+        }
+
+        if (!string.IsNullOrWhiteSpace(subscriptionId))
+        {
+            DeliverySubscription? sub = await openControlStore.GetSubscriptionAsync(subscriptionId.Trim(), ct).ConfigureAwait(false);
+            if (sub is not null && !caller.CanAccessTenant(sub.TenantId))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Cannot query outbox events for another tenant's subscription.");
+            }
+        }
+
+        OutboxEventsQuery query = new(
+            AllowedTenantIds: caller.IsOperatorAdmin ? null : [caller.TenantId.Value],
+            TenantId: tenantFilter,
+            State: stateFilter,
+            SubscriptionId: string.IsNullOrWhiteSpace(subscriptionId) ? null : subscriptionId.Trim(),
+            Limit: Math.Clamp(limit ?? 100, 1, 200));
+
+        IReadOnlyList<OutboxEventRecord> events = await outboxStore.QueryEventsAsync(query, ct).ConfigureAwait(false);
+        return Results.Ok(new
+        {
+            items = events.Select(static e =>
+            {
+                JsonElement? parsedPayload = null;
+                if (!e.PayloadUtf8Json.IsEmpty)
+                {
+                    try
+                    {
+                        using JsonDocument doc = JsonDocument.Parse(e.PayloadUtf8Json);
+                        parsedPayload = doc.RootElement.Clone();
+                    }
+                    catch (JsonException)
+                    {
+                    }
+                }
+
+                return new
+                {
+                    eventId = e.EventId.ToString(),
+                    runId = e.RunId.ToString(),
+                    taskId = e.TaskId.ToString(),
+                    tenantId = e.TenantId?.Value,
+                    eventType = e.EventType,
+                    deliveryState = e.DeliveryState.ToString(),
+                    attempts = e.Attempts,
+                    availableAtUtc = e.AvailableAtUtc,
+                    createdAtUtc = e.CreatedAtUtc,
+                    lastError = e.LastError,
+                    claimEpoch = e.ClaimEpoch,
+                    payload = parsedPayload,
+                };
+            }).ToArray(),
+        });
+    }
+
+    private static async Task<IResult> ReplayOutboxEventAsync(
+        HttpContext ctx,
+        string eventId,
+        IOutboxStore outboxStore,
+        IRunStore runStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("subscriptions:write") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks subscriptions:write or runs:write permission.");
+        }
+
+        if (!Maguire.Abstractions.Identifiers.EventId.TryParse(eventId, CultureInfo.InvariantCulture, out Maguire.Abstractions.Identifiers.EventId parsedEventId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Event ID", "eventId must be a positive decimal integer.");
+        }
+
+        OutboxEventRecord? ev = await outboxStore.GetEventAsync(parsedEventId, ct).ConfigureAwait(false);
+        if (ev is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Outbox Event Not Found", $"Outbox event '{eventId}' was not found.");
+        }
+
+        TenantId? ownerTenant = ev.TenantId;
+        if (!ownerTenant.HasValue)
+        {
+            RunRecord? run = await runStore.GetRunAsync(ev.RunId, ct).ConfigureAwait(false);
+            ownerTenant = run?.TenantId;
+        }
+
+        if (ownerTenant.HasValue)
+        {
+            if (!caller.CanAccessTenant(ownerTenant.Value))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Replaying another tenant's outbox event is forbidden.");
+            }
+        }
+        else if (!caller.IsOperatorAdmin)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Replaying an unattributed outbox event requires operator admin permission.");
+        }
+
+        bool replayed = await outboxStore
+            .ReplayDeadLetterAsync(parsedEventId, caller.TenantId.Value, DateTimeOffset.UtcNow, ct)
+            .ConfigureAwait(false);
+        if (!replayed)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status409Conflict,
+                "Outbox Event Not Replayable",
+                $"Outbox event '{eventId}' is in state '{ev.DeliveryState}' and can only be replayed from DeadLetter.");
+        }
+
+        return Results.Ok(new
+        {
+            eventId = parsedEventId.ToString(),
+            replayed = true,
+            deliveryState = OutboxDeliveryState.Pending.ToString(),
         });
     }
 

@@ -404,7 +404,7 @@ public sealed record WorkerRunActivityItem(
     DateTimeOffset LastActivityAtUtc);
 
 /// <summary>
-/// Non-overlapping .NET <c>Process</c> and optional GC delta sample (<c>M01</c>).
+/// Non-overlapping .NET <c>Process</c>, cgroup memory, child process tree RSS, and optional GC delta sample (<c>M01</c>).
 /// <see cref="ProcessCpuPercent"/> is <see langword="null"/> on the first sample.
 /// </summary>
 public sealed record ProcessResourceSample(
@@ -417,7 +417,10 @@ public sealed record ProcessResourceSample(
     long? GcGen0Delta,
     long? GcGen1Delta,
     long? GcGen2Delta,
-    bool IsStale);
+    bool IsStale,
+    long? CgroupMemoryBytes = null,
+    long? CgroupMemoryLimitBytes = null,
+    long? ChildProcessTreeRssBytes = null);
 
 /// <summary>
 /// Optional configured local staging volume disk capacity sample (<c>M01</c>).
@@ -455,7 +458,34 @@ public sealed record WorkerTelemetryReport(
     int ActiveDownloads,
     ProcessResourceSample? ProcessSample = null,
     LocalVolumeSample? VolumeSample = null,
-    HostHardwareSample? HardwareSample = null);
+    HostHardwareSample? HardwareSample = null,
+    int? HttpInUse = null,
+    int? BrowserSlotsInUse = null,
+    int? BrowserActiveSessions = null,
+    int? BrowserProcessCount = null,
+    long? BrowserCrashRestartCount = null,
+    int? DownloadsInUse = null,
+    long? CurrentWorkerBufferedBytes = null,
+    long? MaxBufferedBytesPerWorker = null,
+    WaiterMetricsSnapshot? HttpWaiters = null,
+    WaiterMetricsSnapshot? ByteWaiters = null,
+    KnownWaitCondition? PrimaryWaitCondition = null,
+    long? CgroupMemoryBytes = null,
+    long? CgroupMemoryLimitBytes = null,
+    long? ChildProcessTreeRssBytes = null,
+    IReadOnlyList<StageResourceSnapshot>? StageSnapshots = null);
+
+/// <summary>
+/// Read-only source exposing live headless browser process count and crash/restart counters.
+/// </summary>
+public interface IBrowserRuntimeMetricsSource
+{
+    /// <summary>Gets the number of active connected headless browser processes managed by this worker.</summary>
+    int BrowserProcessCount { get; }
+
+    /// <summary>Gets the cumulative count of headless browser crashes that triggered a relaunch.</summary>
+    long BrowserCrashRestartCount { get; }
+}
 
 /// <summary>
 /// Read-only source exposing the latest <see cref="ProcessResourceSample"/> (<c>M01</c>).

@@ -169,7 +169,16 @@ public sealed record RemoteTaskAttemptItem(
     string? ErrorCategory,
     string? ErrorMessage,
     DateTimeOffset ClaimedAtUtc,
-    DateTimeOffset? CompletedAtUtc);
+    DateTimeOffset? CompletedAtUtc,
+    double? QueueWaitMs = null,
+    double? QuotaWaitMs = null,
+    double? HttpMs = null,
+    double? PlaywrightMs = null,
+    double? DownloadMs = null,
+    double? ParseMs = null,
+    double? CommitMs = null,
+    int? HttpStatusCode = null,
+    long? ResponseBytes = null);
 
 /// <summary>
 /// Remote Task replay receipt returned by <c>POST /v1/tasks/{id}/replay</c>.
@@ -1017,6 +1026,651 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
         using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
         return (await ReadJsonAsync<RemoteSpiderVersionInfo>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Installs a Spider package from a host-accessible artifact path via <c>POST /v1/spiders</c>.
+    /// </summary>
+    public async ValueTask<RemoteSpiderVersionInfo> InstallSpiderAsync(
+        string sourcePath,
+        bool activate = false,
+        string? activationMode = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        object payload = new { sourcePath, activate, activationMode };
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, "/v1/spiders", payload);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteSpiderVersionInfo>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Activates a registered Spider package version via <c>POST /v1/spiders/{id}/versions/{version}/activate</c>.
+    /// </summary>
+    public async ValueTask<RemoteSpiderVersionControlResult> ActivateSpiderVersionAsync(
+        string spiderOrPackageId,
+        string version,
+        string? activationMode = null,
+        string? reason = null,
+        string? idempotencyKey = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(spiderOrPackageId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        string path = $"/v1/spiders/{Uri.EscapeDataString(spiderOrPackageId.Trim())}/versions/{Uri.EscapeDataString(version.Trim())}/activate";
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, path, new { activationMode, reason }, idempotencyKey);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteSpiderVersionControlResult>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Drains an active Spider package version via <c>POST /v1/spiders/{id}/versions/{version}/drain</c>.
+    /// </summary>
+    public async ValueTask<RemoteSpiderVersionControlResult> DrainSpiderVersionAsync(
+        string spiderOrPackageId,
+        string version,
+        string? reason = null,
+        string? idempotencyKey = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(spiderOrPackageId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        string path = $"/v1/spiders/{Uri.EscapeDataString(spiderOrPackageId.Trim())}/versions/{Uri.EscapeDataString(version.Trim())}/drain";
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, path, new { reason }, idempotencyKey);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteSpiderVersionControlResult>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Unloads a drained Spider package version via <c>POST /v1/spiders/{id}/versions/{version}/unload</c>.
+    /// </summary>
+    public async ValueTask<RemoteSpiderVersionControlResult> UnloadSpiderVersionAsync(
+        string spiderOrPackageId,
+        string version,
+        string? reason = null,
+        string? idempotencyKey = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(spiderOrPackageId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        string path = $"/v1/spiders/{Uri.EscapeDataString(spiderOrPackageId.Trim())}/versions/{Uri.EscapeDataString(version.Trim())}/unload";
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, path, new { reason }, idempotencyKey);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteSpiderVersionControlResult>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries keyset-paged tasks belonging to <paramref name="runId"/> via <c>GET /v1/runs/{id}/tasks</c>.
+    /// </summary>
+    public async ValueTask<RemoteRunTasksPage> QueryRunTasksAsync(
+        RunId runId,
+        string? state = null,
+        string? businessKey = null,
+        string? cursor = null,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        List<string> query = [$"limit={limit.ToString(CultureInfo.InvariantCulture)}"];
+        AddQueryParam(query, "state", state);
+        AddQueryParam(query, "businessKey", businessKey);
+        AddQueryParam(query, "cursor", cursor);
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/runs/{runId}/tasks?{string.Join('&', query)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteRunTasksPage>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Retrieves a single resource quota policy via <c>GET /v1/resource-policies/{scope}/{id}</c>.
+    /// </summary>
+    public async ValueTask<RemoteResourcePolicy?> GetResourcePolicyAsync(
+        string scope,
+        string scopeId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+        ArgumentException.ThrowIfNullOrWhiteSpace(scopeId);
+        string path = $"/v1/resource-policies/{Uri.EscapeDataString(scope.Trim())}/{Uri.EscapeDataString(scopeId.Trim())}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<RemoteResourcePolicy>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Creates or updates a resource quota policy via <c>PATCH /v1/resource-policies/{scope}/{id}</c>.
+    /// </summary>
+    public async ValueTask<RemoteResourcePolicy> PatchResourcePolicyAsync(
+        string scope,
+        string scopeId,
+        int maxConcurrency,
+        double? maxRequestsPerSecond = null,
+        long? maxBufferedBytes = null,
+        long? expectedRevision = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+        ArgumentException.ThrowIfNullOrWhiteSpace(scopeId);
+        string path = $"/v1/resource-policies/{Uri.EscapeDataString(scope.Trim())}/{Uri.EscapeDataString(scopeId.Trim())}";
+        object payload = new { maxConcurrency, maxRequestsPerSecond, maxBufferedBytes, expectedRevision };
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Patch, path, payload);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteResourcePolicy>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Creates or registers a durable schedule plan via <c>POST /v1/plans</c>.
+    /// </summary>
+    public async ValueTask<TriggerPlanStateRecord> CreatePlanAsync(
+        RemoteCreatePlanRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, "/v1/plans", request);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<TriggerPlanStateRecord>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Retrieves a durable schedule plan via <c>GET /v1/plans/{id}</c>.
+    /// </summary>
+    public async ValueTask<TriggerPlanStateRecord?> GetPlanAsync(
+        string planId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/plans/{Uri.EscapeDataString(planId.Trim())}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<TriggerPlanStateRecord>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Updates a durable schedule plan via <c>PATCH /v1/plans/{id}</c>.
+    /// </summary>
+    public async ValueTask<TriggerPlanStateRecord> PatchPlanAsync(
+        string planId,
+        RemotePatchPlanRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ArgumentNullException.ThrowIfNull(request);
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Patch, $"/v1/plans/{Uri.EscapeDataString(planId.Trim())}", request);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<TriggerPlanStateRecord>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Deletes a durable schedule plan via <c>DELETE /v1/plans/{id}</c>.
+    /// </summary>
+    public async ValueTask<bool> DeletePlanAsync(
+        string planId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Delete, $"/v1/plans/{Uri.EscapeDataString(planId.Trim())}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
+    /// Manually triggers an immediate Run for <paramref name="planId"/> via <c>POST /v1/plans/{id}/trigger</c>
+    /// without advancing the plan's recurring schedule cursor.
+    /// </summary>
+    public async ValueTask<RemotePlanTriggerResult> TriggerPlanAsync(
+        string planId,
+        string? reason = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        using HttpRequestMessage req = CreateJsonRequest(
+            HttpMethod.Post,
+            $"/v1/plans/{Uri.EscapeDataString(planId.Trim())}/trigger",
+            new { reason });
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemotePlanTriggerResult>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Lists registered cluster workers via <c>GET /v1/workers</c>.
+    /// </summary>
+    public async ValueTask<IReadOnlyList<RemoteWorkerNodeSummary>> ListWorkersAsync(CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, "/v1/workers");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<RemoteWorkerNodeSummary[]>(
+            doc.RootElement.GetProperty("items").GetRawText(),
+            JsonOptions) ?? [];
+    }
+
+    /// <summary>
+    /// Initiates graceful drain on a worker via <c>POST /v1/workers/{id}/drain</c>.
+    /// </summary>
+    public async ValueTask<RemoteWorkerDrainResult?> DrainWorkerAsync(
+        string workerId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Post, $"/v1/workers/{Uri.EscapeDataString(workerId.Trim())}/drain");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<RemoteWorkerDrainResult>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Lists current cluster partition ownership records via <c>GET /v1/partitions</c>.
+    /// </summary>
+    public async ValueTask<IReadOnlyList<RemotePartitionOwnership>> ListPartitionsAsync(CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, "/v1/partitions");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<RemotePartitionOwnership[]>(
+            doc.RootElement.GetProperty("items").GetRawText(),
+            JsonOptions) ?? [];
+    }
+
+    /// <summary>
+    /// Retrieves an asynchronous control plane operation status via <c>GET /v1/operations/{id}</c>.
+    /// </summary>
+    public async ValueTask<RemoteControlOperation?> GetControlOperationAsync(
+        string operationId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/operations/{Uri.EscapeDataString(operationId.Trim())}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<RemoteControlOperation>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Lists delivery subscriptions via <c>GET /v1/subscriptions</c>.
+    /// </summary>
+    public async ValueTask<IReadOnlyList<RemoteSubscription>> ListSubscriptionsAsync(
+        string? tenantId = null,
+        bool? isActive = null,
+        string? kind = null,
+        int limit = 100,
+        CancellationToken ct = default)
+    {
+        List<string> query = [$"limit={limit.ToString(CultureInfo.InvariantCulture)}"];
+        AddQueryParam(query, "tenantId", tenantId);
+        if (isActive.HasValue)
+        {
+            query.Add($"isActive={(isActive.Value ? "true" : "false")}");
+        }
+
+        AddQueryParam(query, "kind", kind);
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/subscriptions?{string.Join('&', query)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<RemoteSubscription[]>(
+            doc.RootElement.GetProperty("items").GetRawText(),
+            JsonOptions) ?? [];
+    }
+
+    /// <summary>
+    /// Creates or upserts a delivery subscription via <c>POST /v1/subscriptions</c>.
+    /// </summary>
+    public async ValueTask<RemoteSubscription> CreateSubscriptionAsync(
+        RemoteCreateSubscriptionRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, "/v1/subscriptions", request);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteSubscription>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Updates an existing delivery subscription via <c>PATCH /v1/subscriptions/{id}</c>.
+    /// </summary>
+    public async ValueTask<RemoteSubscription> PatchSubscriptionAsync(
+        string subscriptionId,
+        RemotePatchSubscriptionRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
+        ArgumentNullException.ThrowIfNull(request);
+        using HttpRequestMessage req = CreateJsonRequest(
+            HttpMethod.Patch,
+            $"/v1/subscriptions/{Uri.EscapeDataString(subscriptionId.Trim())}",
+            request);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteSubscription>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Deletes a delivery subscription via <c>DELETE /v1/subscriptions/{id}</c>.
+    /// </summary>
+    public async ValueTask<bool> DeleteSubscriptionAsync(
+        string subscriptionId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Delete,
+            $"/v1/subscriptions/{Uri.EscapeDataString(subscriptionId.Trim())}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
+    /// Queries delivery audit attempts for <paramref name="subscriptionId"/> via <c>GET /v1/subscriptions/{id}/deliveries</c>.
+    /// </summary>
+    public async ValueTask<RemoteSubscriptionDeliveriesResponse> GetSubscriptionDeliveriesAsync(
+        string subscriptionId,
+        int limit = 100,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
+        string path = $"/v1/subscriptions/{Uri.EscapeDataString(subscriptionId.Trim())}/deliveries?limit={limit.ToString(CultureInfo.InvariantCulture)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteSubscriptionDeliveriesResponse>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries transactional outbox / dead-letter events via <c>GET /v1/outbox</c>.
+    /// </summary>
+    public async ValueTask<IReadOnlyList<RemoteOutboxEvent>> QueryOutboxAsync(
+        string? tenantId = null,
+        string? state = null,
+        string? subscriptionId = null,
+        int limit = 100,
+        CancellationToken ct = default)
+    {
+        List<string> query = [$"limit={limit.ToString(CultureInfo.InvariantCulture)}"];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "state", state);
+        AddQueryParam(query, "subscriptionId", subscriptionId);
+
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/outbox?{string.Join('&', query)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<RemoteOutboxEvent[]>(
+            doc.RootElement.GetProperty("items").GetRawText(),
+            JsonOptions) ?? [];
+    }
+
+    /// <summary>
+    /// Replays a dead-lettered outbox event back to <c>Pending</c> via <c>POST /v1/outbox/{eventId}/replay</c>.
+    /// </summary>
+    public async ValueTask<RemoteOutboxReplayResult> ReplayOutboxEventAsync(
+        EventId eventId,
+        CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Post, $"/v1/outbox/{eventId}/replay");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteOutboxReplayResult>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries the cluster-wide Worker x Package/Version plugin matrix via <c>GET /v1/cluster/plugins/matrix</c>.
+    /// </summary>
+    public async ValueTask<RemoteClusterPluginsMatrix> GetClusterPluginsMatrixAsync(CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, "/v1/cluster/plugins/matrix");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteClusterPluginsMatrix>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries the wait-age histogram for a single Run via <c>GET /v1/runs/{id}/wait-age-histogram</c>.
+    /// </summary>
+    public async ValueTask<RemoteWaitAgeHistogram> GetRunWaitAgeHistogramAsync(
+        RunId runId,
+        CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/runs/{runId}/wait-age-histogram");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteWaitAgeHistogram>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries the cluster-wide (or tenant-filtered) wait-age histogram via <c>GET /v1/cluster/wait-age-histogram</c>.
+    /// </summary>
+    public async ValueTask<RemoteWaitAgeHistogram> GetClusterWaitAgeHistogramAsync(
+        string? tenantId = null,
+        CancellationToken ct = default)
+    {
+        string path = string.IsNullOrWhiteSpace(tenantId)
+            ? "/v1/cluster/wait-age-histogram"
+            : $"/v1/cluster/wait-age-histogram?tenantId={Uri.EscapeDataString(tenantId.Trim())}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteWaitAgeHistogram>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries unified crawl result &amp; asset storage statistics for a single Run via <c>GET /v1/runs/{id}/outputs/summary</c>.
+    /// </summary>
+    public async ValueTask<RemoteOutputsSummary> GetRunOutputsSummaryAsync(
+        RunId runId,
+        CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/runs/{runId}/outputs/summary");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteOutputsSummary>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries unified crawl result &amp; asset storage statistics via <c>GET /v1/outputs/summary</c>.
+    /// </summary>
+    public async ValueTask<RemoteOutputsSummary> GetOutputsSummaryAsync(
+        string? tenantId = null,
+        string? spiderId = null,
+        DateTimeOffset? fromUtc = null,
+        DateTimeOffset? toUtc = null,
+        CancellationToken ct = default)
+    {
+        List<string> query = [];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "spiderId", spiderId);
+        AddQueryParam(query, "fromUtc", fromUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        AddQueryParam(query, "toUtc", toUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+
+        string path = query.Count == 0 ? "/v1/outputs/summary" : $"/v1/outputs/summary?{string.Join('&', query)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteOutputsSummary>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Creates an isolated remote development session via <c>POST /v1/dev/sessions</c>.
+    /// </summary>
+    public async ValueTask<RemoteDevSession> CreateDevSessionAsync(
+        string? sessionId = null,
+        string? packageId = null,
+        int? ttlSeconds = null,
+        int? maxConcurrency = null,
+        CancellationToken ct = default)
+    {
+        object payload = new { sessionId, packageId, ttlSeconds, maxConcurrency };
+        using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, "/v1/dev/sessions", payload);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteDevSession>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Lists active isolated remote development sessions via <c>GET /v1/dev/sessions</c>.
+    /// </summary>
+    public async ValueTask<IReadOnlyList<RemoteDevSession>> ListDevSessionsAsync(CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, "/v1/dev/sessions");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<RemoteDevSession[]>(
+            doc.RootElement.GetProperty("items").GetRawText(),
+            JsonOptions) ?? [];
+    }
+
+    /// <summary>
+    /// Retrieves an isolated development session via <c>GET /v1/dev/sessions/{id}</c>.
+    /// </summary>
+    public async ValueTask<RemoteDevSession?> GetDevSessionAsync(
+        string sessionId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/dev/sessions/{Uri.EscapeDataString(sessionId.Trim())}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<RemoteDevSession>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Deploys a build output directory or <c>.spider</c> path into a development session via <c>POST /v1/dev/sessions/{id}/packages</c>.
+    /// </summary>
+    public async ValueTask<RemoteDevDeployResult> DeployDevPackageAsync(
+        string sessionId,
+        string sourcePath,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        using HttpRequestMessage req = CreateJsonRequest(
+            HttpMethod.Post,
+            $"/v1/dev/sessions/{Uri.EscapeDataString(sessionId.Trim())}/packages",
+            new { sourcePath });
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteDevDeployResult>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Streams a raw <c>.spider</c> archive into a development session via <c>POST /v1/dev/sessions/{id}/packages</c>.
+    /// </summary>
+    public async ValueTask<RemoteDevDeployResult> DeployDevPackageStreamAsync(
+        string sessionId,
+        Stream archiveStream,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        ArgumentNullException.ThrowIfNull(archiveStream);
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Post,
+            $"/v1/dev/sessions/{Uri.EscapeDataString(sessionId.Trim())}/packages");
+        StreamContent content = new(archiveStream);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        req.Content = content;
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteDevDeployResult>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Invokes a single operation in-process inside an isolated development session via <c>POST /v1/dev/sessions/{id}/invoke</c>.
+    /// </summary>
+    public async ValueTask<RemoteDevInvokeResult> InvokeDevSessionAsync(
+        string sessionId,
+        string spiderId,
+        string operationId,
+        object? input = null,
+        string? sourceId = null,
+        string? authorizationScope = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(spiderId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        object payload = new { spiderId, operationId, input, sourceId, authorizationScope };
+        using HttpRequestMessage req = CreateJsonRequest(
+            HttpMethod.Post,
+            $"/v1/dev/sessions/{Uri.EscapeDataString(sessionId.Trim())}/invoke",
+            payload);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteDevInvokeResult>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Closes and unloads an isolated development session via <c>DELETE /v1/dev/sessions/{id}</c>.
+    /// </summary>
+    public async ValueTask<bool> DeleteDevSessionAsync(
+        string sessionId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Delete,
+            $"/v1/dev/sessions/{Uri.EscapeDataString(sessionId.Trim())}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return true;
     }
 
     private static void AddQueryParam(List<string> query, string name, string? value)

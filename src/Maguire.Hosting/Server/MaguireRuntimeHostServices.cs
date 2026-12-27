@@ -143,6 +143,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
     private readonly ISessionManager? _sessionManager;
     private readonly IResourceGovernor? _resourceGovernor;
     private readonly IBrowserSessionTracker? _browserSessionTracker;
+    private readonly IBrowserRuntimeMetricsSource? _browserRuntimeMetrics;
     private readonly IActiveDownloadTracker? _activeDownloadTracker;
     private readonly IProcessResourceMetricsSource? _processMetrics;
     private readonly ILocalVolumeMetricsSource? _volumeMetrics;
@@ -224,7 +225,8 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         IActiveDownloadTracker? activeDownloadTracker = null,
         IProcessResourceMetricsSource? processMetrics = null,
         ILocalVolumeMetricsSource? volumeMetrics = null,
-        IHostHardwareMetricsSource? hardwareMetrics = null)
+        IHostHardwareMetricsSource? hardwareMetrics = null,
+        IBrowserRuntimeMetricsSource? browserRuntimeMetrics = null)
     {
         ArgumentNullException.ThrowIfNull(frontierStore);
         ArgumentNullException.ThrowIfNull(runStore);
@@ -249,6 +251,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         _sessionManager = sessionManager;
         _resourceGovernor = resourceGovernor;
         _browserSessionTracker = browserSessionTracker;
+        _browserRuntimeMetrics = browserRuntimeMetrics;
         _activeDownloadTracker = activeDownloadTracker;
         _processMetrics = processMetrics;
         _volumeMetrics = volumeMetrics;
@@ -1148,7 +1151,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
     {
         try
         {
-            WorkerTelemetryReport report = BuildTelemetryReport();
+            WorkerTelemetryReport report = await BuildTelemetryReportAsync(ct).ConfigureAwait(false);
             await _clusterCoordinator.ReportWorkerTelemetryAsync(report, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1160,7 +1163,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         }
     }
 
-    private WorkerTelemetryReport BuildTelemetryReport()
+    private async ValueTask<WorkerTelemetryReport> BuildTelemetryReportAsync(CancellationToken ct)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         BrowserSessionTrackerSnapshot? browserSnap = _browserSessionTracker?.GetSnapshot();
@@ -1211,6 +1214,30 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                 kv.Value.LastActivityAtUtc));
         }
 
+        ResourceGovernorSnapshot? govSnap = null;
+        if (_resourceGovernor is IResourceGovernorSnapshotProvider snapshotProvider)
+        {
+            try
+            {
+                govSnap = await snapshotProvider.GetSnapshotAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Best-effort governor snapshot; worker telemetry still reports activity and samples.
+            }
+        }
+
+        int? httpInUse = govSnap?.TotalHttpInUse is long hiu ? (int)Math.Clamp(hiu, 0, int.MaxValue) : null;
+        int? browserSlotsInUse = govSnap?.Stages.FirstOrDefault(static s => s.Stage == ResourceStageKind.Browser)?.InUse;
+        int activeBrowserSessions = browserSnap?.ActiveSessionCount ?? govSnap?.BrowserSessions?.ActiveSessionCount ?? 0;
+        int downloadsInUse = _activeDownloadTracker?.ActiveDownloadCount ?? 0;
+        KnownWaitCondition primaryWait = DerivePrimaryWaitCondition(govSnap);
+        ProcessResourceSample? processSample = _processMetrics?.GetLatestSample();
+
         long seq = Interlocked.Increment(ref _sharedTelemetrySeq);
         return new WorkerTelemetryReport(
             _workerIdentity.WorkerId,
@@ -1219,27 +1246,100 @@ public sealed class MaguireWorkerHostedService : BackgroundService
             now,
             items,
             _pluginRegistry.GetLocalPluginStatuses(),
-            browserSnap?.ActiveSessionCount ?? 0,
-            _activeDownloadTracker?.ActiveDownloadCount ?? 0,
-            _processMetrics?.GetLatestSample(),
+            activeBrowserSessions,
+            downloadsInUse,
+            processSample,
             _volumeMetrics?.GetLatestSample(),
-            _hardwareMetrics?.GetLatestSample());
+            _hardwareMetrics?.GetLatestSample(),
+            HttpInUse: httpInUse,
+            BrowserSlotsInUse: browserSlotsInUse,
+            BrowserActiveSessions: activeBrowserSessions,
+            BrowserProcessCount: _browserRuntimeMetrics?.BrowserProcessCount,
+            BrowserCrashRestartCount: _browserRuntimeMetrics?.BrowserCrashRestartCount,
+            DownloadsInUse: downloadsInUse,
+            CurrentWorkerBufferedBytes: govSnap?.CurrentWorkerBufferedBytes,
+            MaxBufferedBytesPerWorker: govSnap?.MaxBufferedBytesPerWorker,
+            HttpWaiters: govSnap?.HttpWaiters,
+            ByteWaiters: govSnap?.ByteWaiters,
+            PrimaryWaitCondition: primaryWait,
+            CgroupMemoryBytes: processSample?.CgroupMemoryBytes,
+            CgroupMemoryLimitBytes: processSample?.CgroupMemoryLimitBytes,
+            ChildProcessTreeRssBytes: processSample?.ChildProcessTreeRssBytes,
+            StageSnapshots: govSnap?.Stages);
     }
 
-    private static ActivityBucketKey BuildActivityBucketKey(LeasedTask task)
+    private static KnownWaitCondition DerivePrimaryWaitCondition(ResourceGovernorSnapshot? snap)
     {
-        string stage = task.Spec.Kind switch
+        if (snap is null)
         {
-            TaskKind.AssetDownload => "FileTransfer",
-            TaskKind.Operation => "Operation",
-            _ => "Http",
-        };
-        return new ActivityBucketKey(
+            return KnownWaitCondition.None;
+        }
+
+        if (snap.HttpWaiters is { CurrentWaiting: > 0, LastWaitCondition: not KnownWaitCondition.None })
+        {
+            return snap.HttpWaiters.LastWaitCondition;
+        }
+
+        if (snap.ByteWaiters is { CurrentWaiting: > 0 })
+        {
+            return KnownWaitCondition.BufferedBytes;
+        }
+
+        foreach (StageResourceSnapshot stage in snap.Stages)
+        {
+            if (stage.Waiters.CurrentWaiting > 0)
+            {
+                return KnownWaitCondition.StageSlot;
+            }
+        }
+
+        foreach (ResourceScopeSnapshotEntry scope in snap.Scopes)
+        {
+            if (scope.PrimaryWaitCondition != KnownWaitCondition.None)
+            {
+                return scope.PrimaryWaitCondition;
+            }
+        }
+
+        return KnownWaitCondition.None;
+    }
+
+    private static ActivityBucketKey BuildActivityBucketKey(LeasedTask task) =>
+        new(
             task.RunId?.Value ?? 0L,
             task.Spec.TenantId.Value,
             task.Spec.SpiderId.Value,
             task.Spec.SpiderVersion.Version,
-            stage);
+            ClassifyActivityStage(task.Spec));
+
+    internal static string ClassifyActivityStage(TaskSpec spec)
+    {
+        if (spec.Kind == TaskKind.AssetDownload)
+        {
+            return "FileTransfer";
+        }
+
+        if (spec.Kind == TaskKind.Operation)
+        {
+            return "Operation";
+        }
+
+        string? transportId = spec.DeclarativeRequest?.Target.TransportId;
+        if (!string.IsNullOrWhiteSpace(transportId))
+        {
+            if (string.Equals(transportId, "playwright", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(transportId, "browser", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Browser";
+            }
+
+            if (string.Equals(transportId, "downloader", StringComparison.OrdinalIgnoreCase))
+            {
+                return "FileTransfer";
+            }
+        }
+
+        return "Http";
     }
 
     private void RecordTaskLeasedPending(LeasedTask task)
@@ -1344,6 +1444,20 @@ internal static class RunFinalizationHelper
 }
 
 /// <summary>
+/// Optional distributed non-blocking sweep lock preventing overlapping concurrent sweeps across
+/// multiple <see cref="MaguireCoordinatorHostedService"/> replicas in HA deployments.
+/// </summary>
+public interface ICoordinatorSweepLock
+{
+    /// <summary>
+    /// Attempts to acquire exclusive ownership for a single coordinator sweep tick without blocking.
+    /// Returns a lease handle to dispose when the sweep finishes, or <see langword="null"/> if another
+    /// coordinator replica currently holds the lock.
+    /// </summary>
+    ValueTask<IAsyncDisposable?> TryAcquireAsync(CancellationToken ct = default);
+}
+
+/// <summary>
 /// Coordinator hosted service driving scheduled triggers, expired lease recovery,
 /// expired quota grant sweeping, L3 cold block expansion, pause barrier completion,
 /// sealed run finalization, and transactional outbox dispatch.
@@ -1361,6 +1475,7 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
     private readonly IExecutionObserver? _observer;
     private readonly ISessionManager? _sessionManager;
     private readonly IResourceGovernor? _resourceGovernor;
+    private readonly ICoordinatorSweepLock? _sweepLock;
     private readonly RunCompletionNotifier _notifier;
     private readonly MaguireServerOptions _options;
     private readonly ILogger<MaguireCoordinatorHostedService> _logger;
@@ -1382,7 +1497,8 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
         IL3BlockTaskSource? l3BlockTaskSource = null,
         IExecutionObserver? observer = null,
         ISessionManager? sessionManager = null,
-        IResourceGovernor? resourceGovernor = null)
+        IResourceGovernor? resourceGovernor = null,
+        ICoordinatorSweepLock? sweepLock = null)
     {
         ArgumentNullException.ThrowIfNull(frontierStore);
         ArgumentNullException.ThrowIfNull(runStore);
@@ -1405,6 +1521,7 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
         _observer = observer;
         _sessionManager = sessionManager;
         _resourceGovernor = resourceGovernor;
+        _sweepLock = sweepLock;
     }
 
     /// <inheritdoc />
@@ -1415,10 +1532,20 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
         {
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
-                DateTimeOffset now = DateTimeOffset.UtcNow;
-
+                IAsyncDisposable? leaderLease = null;
                 try
                 {
+                    if (_sweepLock is not null)
+                    {
+                        leaderLease = await _sweepLock.TryAcquireAsync(stoppingToken).ConfigureAwait(false);
+                        if (leaderLease is null)
+                        {
+                            continue;
+                        }
+                    }
+
+                    DateTimeOffset now = DateTimeOffset.UtcNow;
+
                     if (_triggerEngine is not null)
                     {
                         IReadOnlyList<TriggerFiredRunInfo> firedRuns = await _triggerEngine
@@ -1573,6 +1700,20 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Coordinator sweep tick encountered an error.");
+                }
+                finally
+                {
+                    if (leaderLease is not null)
+                    {
+                        try
+                        {
+                            await leaderLease.DisposeAsync().ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Failed to release coordinator sweep leader lock.");
+                        }
+                    }
                 }
             }
         }

@@ -1,13 +1,13 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Maguire.Abstractions.Ownership;
+using Maguire.Sdk.Internal;
 
 namespace Maguire.Parsing;
 
@@ -244,163 +244,10 @@ public sealed class JsonContentParser
             ctx.Unloading += static unloadingCtx =>
             {
                 StaticCollectibleOptions.Remove(unloadingCtx);
-                StjMemberAccessorEvictor.EvictUnloadedContextEntries(unloadingCtx);
+                StjCollectibleCacheEvictor.EvictUnloadedContextEntries(unloadingCtx);
             };
             return EvictionSentinel;
         });
-    }
-
-    private static class StjMemberAccessorEvictor
-    {
-        private static readonly Lock Gate = new();
-        private static Action<AssemblyLoadContext>? _targetedEvictor;
-        private static Action? _fallbackClear;
-        private static bool _initialized;
-
-        public static void EvictUnloadedContextEntries(AssemblyLoadContext unloadedContext)
-        {
-            EnsureInitialized();
-            if (_targetedEvictor is { } evict)
-            {
-                evict(unloadedContext);
-                return;
-            }
-
-            _fallbackClear?.Invoke();
-        }
-
-        private static void EnsureInitialized()
-        {
-            if (Volatile.Read(ref _initialized))
-            {
-                return;
-            }
-
-            lock (Gate)
-            {
-                if (_initialized)
-                {
-                    return;
-                }
-
-                Assembly stjAsm = typeof(JsonSerializerOptions).Assembly;
-                Type? memberAccessorType = stjAsm.GetType("System.Text.Json.Serialization.Metadata.MemberAccessor", throwOnError: false);
-                object? instance = memberAccessorType?.GetField("s_instance", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
-                if (instance is null)
-                {
-                    return;
-                }
-
-                MethodInfo? clearMethod = instance.GetType().GetMethod(
-                    "Clear",
-                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                    binder: null,
-                    types: Type.EmptyTypes,
-                    modifiers: null);
-                if (clearMethod is not null)
-                {
-                    _fallbackClear = clearMethod.CreateDelegate<Action>(instance);
-                }
-
-                object? outerCache = instance.GetType().GetField("_cache", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(instance);
-                object? innerDict = outerCache?.GetType().GetField("_cache", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(outerCache);
-                if (innerDict is not null)
-                {
-                    Type dictType = innerDict.GetType();
-                    if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(ConcurrentDictionary<,>))
-                    {
-                        Type[] args = dictType.GetGenericArguments();
-                        if (args.Length == 2 && args[0] == typeof((string, Type, MemberInfo)))
-                        {
-                            MethodInfo? builder = typeof(StjMemberAccessorEvictor).GetMethod(
-                                nameof(CreateTypedEvictor),
-                                BindingFlags.Static | BindingFlags.NonPublic);
-                            if (builder is not null)
-                            {
-                                _targetedEvictor = builder.MakeGenericMethod(args[1]).Invoke(null, [innerDict]) as Action<AssemblyLoadContext>;
-                            }
-                        }
-                    }
-                }
-
-                Volatile.Write(ref _initialized, true);
-            }
-        }
-
-        private static Action<AssemblyLoadContext> CreateTypedEvictor<TValue>(
-            ConcurrentDictionary<(string, Type, MemberInfo), TValue> cache) =>
-            unloadedContext =>
-            {
-                foreach (KeyValuePair<(string, Type, MemberInfo), TValue> pair in cache)
-                {
-                    (string, Type, MemberInfo) key = pair.Key;
-                    if (ReferencesContext(key.Item2, unloadedContext) ||
-                        MemberReferencesContext(key.Item3, unloadedContext))
-                    {
-                        cache.TryRemove(key, out _);
-                    }
-                }
-            };
-
-        private static bool MemberReferencesContext(MemberInfo? member, AssemblyLoadContext target)
-        {
-            if (member is null)
-            {
-                return false;
-            }
-
-            if (ReferencesContext(member.DeclaringType, target) ||
-                ReferencesContext(member.ReflectedType, target))
-            {
-                return true;
-            }
-
-            if (member is MethodBase { IsGenericMethod: true } method)
-            {
-                Type[] methodArgs = method.GetGenericArguments();
-                for (int i = 0; i < methodArgs.Length; i++)
-                {
-                    if (ReferencesContext(methodArgs[i], target))
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        }
-
-        private static bool ReferencesContext(Type? type, AssemblyLoadContext target)
-        {
-            if (type is null || !type.IsCollectible)
-            {
-                return false;
-            }
-
-            if (ReferenceEquals(AssemblyLoadContext.GetLoadContext(type.Assembly), target))
-            {
-                return true;
-            }
-
-            if (type.HasElementType && ReferencesContext(type.GetElementType(), target))
-            {
-                return true;
-            }
-
-            if (type.IsGenericType)
-            {
-                Type[] args = type.GetGenericArguments();
-                for (int i = 0; i < args.Length; i++)
-                {
-                    if (ReferencesContext(args[i], target))
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        }
     }
 
     /// <summary>

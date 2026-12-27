@@ -230,9 +230,14 @@ public sealed class WaveU4HardeningUnitTests
             Assert.True(ephemeralVault.IsEphemeralKey);
             Assert.Contains(logger.Entries, static e => e.Level == LogLevel.Warning && e.Message.Contains("ephemeral", StringComparison.OrdinalIgnoreCase));
 
-            // Explicit 256-bit key satisfies RequirePersistentMasterKey = true.
+            // Explicit 256-bit key with InMemoryTenantSecretStore MUST STILL fail closed when RequirePersistentMasterKey is enabled!
             string validKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-            AesGcmTenantSecretVault persistentVault = new(store, masterKeyBase64: validKey, requirePersistentMasterKey: true, logger);
+            Assert.Throws<InvalidOperationException>(() =>
+                new AesGcmTenantSecretVault(store, masterKeyBase64: validKey, requirePersistentMasterKey: true, logger));
+
+            // Explicit 256-bit key with a durable ITenantSecretStore satisfies RequirePersistentMasterKey = true.
+            DurableSecretStoreStub durableStore = new();
+            AesGcmTenantSecretVault persistentVault = new(durableStore, masterKeyBase64: validKey, requirePersistentMasterKey: true, logger);
             Assert.False(persistentVault.IsEphemeralKey);
             await persistentVault.UpsertSecretAsync(new TenantId("t-sec"), "api-key", "super-secret-value", ct);
             Assert.Equal("super-secret-value", await persistentVault.ResolveSecretAsync(new TenantId("t-sec"), "api-key", ct));
@@ -380,6 +385,23 @@ public sealed class WaveU4HardeningUnitTests
         if (proc.ExitCode != 0)
         {
             throw new InvalidOperationException($"mklink /J failed with exit code {proc.ExitCode}: {proc.StandardError.ReadToEnd()}");
+        }
+    }
+
+    private sealed class DurableSecretStoreStub : ITenantSecretStore
+    {
+        private readonly Dictionary<(string TenantId, string SecretRef), EncryptedTenantSecretRecord> _records = new();
+
+        public ValueTask UpsertEncryptedSecretAsync(EncryptedTenantSecretRecord record, CancellationToken ct = default)
+        {
+            _records[(record.TenantId.Value, record.SecretRef)] = record;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask<EncryptedTenantSecretRecord?> GetEncryptedSecretAsync(TenantId tenantId, string secretRef, CancellationToken ct = default)
+        {
+            _records.TryGetValue((tenantId.Value, secretRef), out EncryptedTenantSecretRecord? record);
+            return ValueTask.FromResult(record);
         }
     }
 

@@ -1450,6 +1450,24 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
     }
 
     /// <inheritdoc />
+    public async ValueTask<TenantId?> GetSubscriptionOwnerTenantAsync(
+        string subscriptionId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
+
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT tenant_id FROM events_subscription_ownership WHERE subscription_id = @id;";
+        cmd.Parameters.AddWithValue("@id", subscriptionId.Trim());
+
+        object? ownerObj = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return ownerObj is string owner && !string.IsNullOrWhiteSpace(owner)
+            ? new TenantId(owner)
+            : null;
+    }
+
+    /// <inheritdoc />
     public async ValueTask<DeliverySubscription?> GetSubscriptionAsync(string subscriptionId, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
@@ -2715,6 +2733,372 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
             reader.GetFieldValue<byte[]>(4),
             reader.GetFieldValue<byte[]>(5),
             ParseIso(reader.GetString(6)));
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<WaitAgeHistogramSnapshot> QueryWaitAgeHistogramAsync(
+        WaitAgeHistogramQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new WaitAgeHistogramSnapshot(query.RunId, asOfUtc, 0, 0, 0, null, BuildWaitAgeBuckets(null));
+        }
+
+        long nowMs = asOfUtc.ToUnixTimeMilliseconds();
+        string nowIso = FormatIso(asOfUtc);
+
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+
+        List<string> where =
+        [
+            "t.state IN (@ready, @retry_wait)",
+            "r.state <> @cancelled_run",
+        ];
+        cmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+        cmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
+        cmd.Parameters.AddWithValue("@cancelled_run", (int)RunState.Cancelled);
+        cmd.Parameters.AddWithValue("@now_ms", nowMs);
+        cmd.Parameters.AddWithValue("@now_iso", nowIso);
+
+        if (!wildcard)
+        {
+            string[] tenantParams = new string[allowedTenants.Length];
+            for (int i = 0; i < allowedTenants.Length; i++)
+            {
+                string pName = $"@at_{i.ToString(CultureInfo.InvariantCulture)}";
+                tenantParams[i] = pName;
+                cmd.Parameters.AddWithValue(pName, allowedTenants[i]);
+            }
+
+            where.Add($"r.tenant_id IN ({string.Join(", ", tenantParams)})");
+        }
+
+        if (query.TenantId.HasValue)
+        {
+            where.Add("r.tenant_id = @tenant_id");
+            cmd.Parameters.AddWithValue("@tenant_id", query.TenantId.Value.Value);
+        }
+
+        if (query.RunId.HasValue)
+        {
+            where.Add("t.run_id = @run_id");
+            cmd.Parameters.AddWithValue("@run_id", query.RunId.Value.Value);
+        }
+
+        cmd.CommandText = $"""
+            WITH waiting AS (
+                SELECT t.state,
+                       CASE
+                           WHEN t.state = @ready THEN MAX(0.0, CAST(@now_ms - t.available_at_unix_ms AS REAL))
+                           ELSE MAX(0.0, MAX(CAST(@now_ms - t.available_at_unix_ms AS REAL), (julianday(@now_iso) - julianday(t.updated_at_utc)) * 86400000.0))
+                       END AS age_ms
+                FROM runtime_task t
+                INNER JOIN runtime_run r ON r.run_id = t.run_id
+                WHERE {string.Join(" AND ", where)}
+            ),
+            bucketed AS (
+                SELECT state,
+                       age_ms,
+                       CASE
+                           WHEN age_ms < 1000.0 THEN 0
+                           WHEN age_ms < 5000.0 THEN 1
+                           WHEN age_ms < 30000.0 THEN 2
+                           WHEN age_ms < 120000.0 THEN 3
+                           WHEN age_ms < 600000.0 THEN 4
+                           ELSE 5
+                       END AS bucket_idx
+                FROM waiting
+            )
+            SELECT bucket_idx,
+                   COUNT(*) AS total_cnt,
+                   SUM(CASE WHEN state = @ready THEN 1 ELSE 0 END) AS ready_cnt,
+                   SUM(CASE WHEN state = @retry_wait THEN 1 ELSE 0 END) AS retry_cnt,
+                   MAX(age_ms) AS max_age_ms
+            FROM bucketed
+            GROUP BY bucket_idx
+            ORDER BY bucket_idx ASC;
+            """;
+
+        Dictionary<int, (long Total, long Ready, long Retry)> countsByBucket = new();
+        long totalWaiting = 0;
+        long totalReady = 0;
+        long totalRetry = 0;
+        double? oldestMs = null;
+
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            int idx = reader.GetInt32(0);
+            long total = reader.GetInt64(1);
+            long ready = reader.GetInt64(2);
+            long retry = reader.GetInt64(3);
+            double maxAge = reader.IsDBNull(4) ? 0.0 : reader.GetDouble(4);
+
+            countsByBucket[idx] = (total, ready, retry);
+            totalWaiting += total;
+            totalReady += ready;
+            totalRetry += retry;
+            if (!oldestMs.HasValue || maxAge > oldestMs.Value)
+            {
+                oldestMs = maxAge;
+            }
+        }
+
+        return new WaitAgeHistogramSnapshot(
+            query.RunId,
+            asOfUtc,
+            totalWaiting,
+            totalReady,
+            totalRetry,
+            totalWaiting > 0 ? oldestMs : null,
+            BuildWaitAgeBuckets(countsByBucket));
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<OutputsSummarySnapshot> QueryOutputsSummaryAsync(
+        OutputsSummaryQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new OutputsSummarySnapshot(query.RunId, asOfUtc, 0, 0, [], 0, 0, 0, 0, 0, []);
+        }
+
+        string? fromIso = query.FromUtc.HasValue ? FormatIso(query.FromUtc.Value) : null;
+        string? toIso = query.ToUtc.HasValue ? FormatIso(query.ToUtc.Value) : null;
+
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        List<OutputSchemaSummary> bySchema = [];
+        long validRecordCount = 0;
+        long totalJsonBytes = 0;
+
+        await using (SqliteCommand resCmd = conn.CreateCommand())
+        {
+            List<string> where = ["1 = 1"];
+            if (!wildcard)
+            {
+                string[] tenantParams = new string[allowedTenants.Length];
+                for (int i = 0; i < allowedTenants.Length; i++)
+                {
+                    string pName = $"@at_{i.ToString(CultureInfo.InvariantCulture)}";
+                    tenantParams[i] = pName;
+                    resCmd.Parameters.AddWithValue(pName, allowedTenants[i]);
+                }
+
+                where.Add($"r.tenant_id IN ({string.Join(", ", tenantParams)})");
+            }
+
+            if (query.TenantId.HasValue)
+            {
+                where.Add("r.tenant_id = @tenant_id");
+                resCmd.Parameters.AddWithValue("@tenant_id", query.TenantId.Value.Value);
+            }
+
+            if (query.RunId.HasValue)
+            {
+                where.Add("res.run_id = @run_id");
+                resCmd.Parameters.AddWithValue("@run_id", query.RunId.Value.Value);
+            }
+
+            if (query.SpiderId.HasValue)
+            {
+                where.Add("r.spider_id = @spider_id");
+                resCmd.Parameters.AddWithValue("@spider_id", query.SpiderId.Value.Value);
+            }
+
+            if (fromIso is not null)
+            {
+                where.Add("res.created_at_utc >= @from_iso");
+                resCmd.Parameters.AddWithValue("@from_iso", fromIso);
+            }
+
+            if (toIso is not null)
+            {
+                where.Add("res.created_at_utc <= @to_iso");
+                resCmd.Parameters.AddWithValue("@to_iso", toIso);
+            }
+
+            resCmd.CommandText = $"""
+                SELECT res.schema_id,
+                       COUNT(*) AS record_count,
+                       COALESCE(SUM(length(res.payload_json)), 0) AS total_json_bytes
+                FROM runtime_result res
+                INNER JOIN runtime_run r ON r.run_id = res.run_id
+                WHERE {string.Join(" AND ", where)}
+                GROUP BY res.schema_id
+                ORDER BY record_count DESC, res.schema_id ASC;
+                """;
+
+            await using SqliteDataReader reader = await resCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string schemaId = reader.GetString(0);
+                long count = reader.GetInt64(1);
+                long bytes = reader.GetInt64(2);
+                validRecordCount += count;
+                totalJsonBytes += bytes;
+                bySchema.Add(new OutputSchemaSummary(schemaId, count, bytes));
+            }
+        }
+
+        List<OutputContentTypeSummary> byContentType = [];
+        long fileRefCount = 0;
+        long distinctObjectCount = 0;
+        long totalLogicalBytes = 0;
+        long deduplicatedPhysicalBytes = 0;
+
+        await using (SqliteCommand assetCmd = conn.CreateCommand())
+        {
+            List<string> where = ["1 = 1"];
+            if (!wildcard)
+            {
+                string[] tenantParams = new string[allowedTenants.Length];
+                for (int i = 0; i < allowedTenants.Length; i++)
+                {
+                    string pName = $"@at_{i.ToString(CultureInfo.InvariantCulture)}";
+                    tenantParams[i] = pName;
+                    assetCmd.Parameters.AddWithValue(pName, allowedTenants[i]);
+                }
+
+                where.Add($"ar.tenant_id IN ({string.Join(", ", tenantParams)})");
+            }
+
+            if (query.TenantId.HasValue)
+            {
+                where.Add("ar.tenant_id = @tenant_id");
+                assetCmd.Parameters.AddWithValue("@tenant_id", query.TenantId.Value.Value);
+            }
+
+            if (query.RunId.HasValue)
+            {
+                where.Add("ar.run_id = @run_id");
+                assetCmd.Parameters.AddWithValue("@run_id", query.RunId.Value.Value);
+            }
+
+            if (query.SpiderId.HasValue)
+            {
+                where.Add("r.spider_id = @spider_id");
+                assetCmd.Parameters.AddWithValue("@spider_id", query.SpiderId.Value.Value);
+            }
+
+            if (fromIso is not null)
+            {
+                where.Add("ar.created_at_utc >= @from_iso");
+                assetCmd.Parameters.AddWithValue("@from_iso", fromIso);
+            }
+
+            if (toIso is not null)
+            {
+                where.Add("ar.created_at_utc <= @to_iso");
+                assetCmd.Parameters.AddWithValue("@to_iso", toIso);
+            }
+
+            assetCmd.CommandText = $"""
+                WITH matched_refs AS (
+                    SELECT ar.reference_id,
+                           ar.tenant_id,
+                           ar.sha256_digest,
+                           ao.length_bytes,
+                           COALESCE(NULLIF(ao.content_type, ''), 'application/octet-stream') AS content_type
+                    FROM assets_reference ar
+                    INNER JOIN assets_object ao
+                      ON ao.tenant_id = ar.tenant_id
+                     AND ao.sha256_digest = ar.sha256_digest
+                    LEFT JOIN runtime_run r ON r.run_id = ar.run_id
+                    WHERE {string.Join(" AND ", where)}
+                ),
+                distinct_objs AS (
+                    SELECT DISTINCT tenant_id, sha256_digest, length_bytes, content_type
+                    FROM matched_refs
+                ),
+                ref_by_ct AS (
+                    SELECT content_type,
+                           COUNT(*) AS ref_count,
+                           COALESCE(SUM(length_bytes), 0) AS logical_bytes
+                    FROM matched_refs
+                    GROUP BY content_type
+                ),
+                obj_by_ct AS (
+                    SELECT content_type,
+                           COUNT(*) AS obj_count,
+                           COALESCE(SUM(length_bytes), 0) AS physical_bytes
+                    FROM distinct_objs
+                    GROUP BY content_type
+                )
+                SELECT r.content_type,
+                       r.ref_count,
+                       o.obj_count,
+                       r.logical_bytes,
+                       o.physical_bytes
+                FROM ref_by_ct r
+                INNER JOIN obj_by_ct o ON o.content_type = r.content_type
+                ORDER BY r.logical_bytes DESC, r.content_type ASC;
+                """;
+
+            await using SqliteDataReader reader = await assetCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string ctName = reader.GetString(0);
+                long refs = reader.GetInt64(1);
+                long objs = reader.GetInt64(2);
+                long logical = reader.GetInt64(3);
+                long physical = reader.GetInt64(4);
+                fileRefCount += refs;
+                distinctObjectCount += objs;
+                totalLogicalBytes += logical;
+                deduplicatedPhysicalBytes += physical;
+                byContentType.Add(new OutputContentTypeSummary(ctName, refs, objs, logical, physical));
+            }
+        }
+
+        long dedupSavings = Math.Max(0L, totalLogicalBytes - deduplicatedPhysicalBytes);
+        return new OutputsSummarySnapshot(
+            query.RunId,
+            asOfUtc,
+            validRecordCount,
+            totalJsonBytes,
+            bySchema,
+            fileRefCount,
+            distinctObjectCount,
+            totalLogicalBytes,
+            deduplicatedPhysicalBytes,
+            dedupSavings,
+            byContentType);
+    }
+
+    private static WaitAgeBucket[] BuildWaitAgeBuckets(Dictionary<int, (long Total, long Ready, long Retry)>? counts)
+    {
+        (string Label, long Lower, long? Upper)[] defs =
+        [
+            ("<1s", 0L, 1_000L),
+            ("1-5s", 1_000L, 5_000L),
+            ("5-30s", 5_000L, 30_000L),
+            ("30s-2m", 30_000L, 120_000L),
+            ("2-10m", 120_000L, 600_000L),
+            (">10m", 600_000L, null),
+        ];
+
+        WaitAgeBucket[] buckets = new WaitAgeBucket[defs.Length];
+        for (int i = 0; i < defs.Length; i++)
+        {
+            (long Total, long Ready, long Retry) c = counts is not null && counts.TryGetValue(i, out var found)
+                ? found
+                : (0L, 0L, 0L);
+            buckets[i] = new WaitAgeBucket(defs[i].Label, defs[i].Lower, defs[i].Upper, c.Total, c.Ready, c.Retry);
+        }
+
+        return buckets;
     }
 
 }

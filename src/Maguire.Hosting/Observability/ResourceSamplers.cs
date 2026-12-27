@@ -223,6 +223,7 @@ public sealed class ProcessResourceSampler : IProcessResourceMetricsSource, IHos
 {
     private readonly NonOverlappingSamplerRunner _runner;
     private readonly Func<CancellationToken, ValueTask<(long WorkingSetBytes, TimeSpan CpuTime, long HeapBytes, long TotalAllocatedBytes, int Gen0, int Gen1, int Gen2)>> _probe;
+    private readonly Func<(long? CgroupMemoryBytes, long? CgroupMemoryLimitBytes, long? ChildProcessTreeRssBytes)> _containerMemoryProbe;
     private readonly TimeProvider _timeProvider;
     private readonly Lock _sampleLock = new();
     private ProcessResourceSample? _latest;
@@ -240,10 +241,12 @@ public sealed class ProcessResourceSampler : IProcessResourceMetricsSource, IHos
         TimeSpan? interval = null,
         TimeProvider? timeProvider = null,
         ILogger<ProcessResourceSampler>? logger = null,
-        Func<CancellationToken, ValueTask<(long WorkingSetBytes, TimeSpan CpuTime, long HeapBytes, long TotalAllocatedBytes, int Gen0, int Gen1, int Gen2)>>? customProbe = null)
+        Func<CancellationToken, ValueTask<(long WorkingSetBytes, TimeSpan CpuTime, long HeapBytes, long TotalAllocatedBytes, int Gen0, int Gen1, int Gen2)>>? customProbe = null,
+        Func<(long? CgroupMemoryBytes, long? CgroupMemoryLimitBytes, long? ChildProcessTreeRssBytes)>? customContainerMemoryProbe = null)
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
         _probe = customProbe ?? DefaultProbeAsync;
+        _containerMemoryProbe = customContainerMemoryProbe ?? SampleContainerAndChildMemorySafe;
         _runner = new NonOverlappingSamplerRunner(
             "process-m01",
             interval ?? TimeSpan.FromSeconds(30),
@@ -280,6 +283,7 @@ public sealed class ProcessResourceSampler : IProcessResourceMetricsSource, IHos
     {
         (long workingSet, TimeSpan cpuTime, long heapBytes, long totalAllocated, int gen0, int gen1, int gen2) =
             await _probe(ct).ConfigureAwait(false);
+        (long? cgroupMemBytes, long? cgroupLimitBytes, long? childTreeRssBytes) = _containerMemoryProbe();
 
         long nowTicks = Stopwatch.GetTimestamp();
         DateTimeOffset nowUtc = _timeProvider.GetUtcNow().ToUniversalTime();
@@ -323,7 +327,10 @@ public sealed class ProcessResourceSampler : IProcessResourceMetricsSource, IHos
                 g0Delta,
                 g1Delta,
                 g2Delta,
-                IsStale: false));
+                IsStale: false,
+                CgroupMemoryBytes: cgroupMemBytes,
+                CgroupMemoryLimitBytes: cgroupLimitBytes,
+                ChildProcessTreeRssBytes: childTreeRssBytes));
         }
 
         return true;
@@ -357,6 +364,189 @@ public sealed class ProcessResourceSampler : IProcessResourceMetricsSource, IHos
             GC.CollectionCount(0),
             GC.CollectionCount(1),
             GC.CollectionCount(2)));
+    }
+
+    internal static (long? CgroupMemoryBytes, long? CgroupMemoryLimitBytes, long? ChildProcessTreeRssBytes) SampleContainerAndChildMemorySafe()
+    {
+        long? cgroupBytes = null;
+        long? cgroupLimit = null;
+        long? childRssBytes = null;
+
+        if (OperatingSystem.IsLinux())
+        {
+            (cgroupBytes, cgroupLimit) = TryReadLinuxCgroupMemory("/sys/fs/cgroup");
+            childRssBytes = TrySampleLinuxChildProcessTreeRss("/proc", Environment.ProcessId, Environment.SystemPageSize);
+        }
+
+        return (cgroupBytes, cgroupLimit, childRssBytes);
+    }
+
+    internal static (long? CurrentBytes, long? LimitBytes) TryReadLinuxCgroupMemory(string cgroupRoot)
+    {
+        const long UnboundedCgroupLimitThreshold = 1L << 60;
+        try
+        {
+            string v2CurrentPath = Path.Combine(cgroupRoot, "memory.current");
+            string v2MaxPath = Path.Combine(cgroupRoot, "memory.max");
+            if (File.Exists(v2CurrentPath))
+            {
+                long? current = TryReadInt64File(v2CurrentPath);
+                long? limit = File.Exists(v2MaxPath) ? TryReadInt64File(v2MaxPath) : null;
+                if (limit is >= UnboundedCgroupLimitThreshold)
+                {
+                    limit = null;
+                }
+
+                return (current, limit);
+            }
+
+            string v1UsagePath = Path.Combine(cgroupRoot, "memory", "memory.usage_in_bytes");
+            string v1LimitPath = Path.Combine(cgroupRoot, "memory", "memory.limit_in_bytes");
+            if (File.Exists(v1UsagePath))
+            {
+                long? current = TryReadInt64File(v1UsagePath);
+                long? limit = File.Exists(v1LimitPath) ? TryReadInt64File(v1LimitPath) : null;
+                if (limit is >= UnboundedCgroupLimitThreshold)
+                {
+                    limit = null;
+                }
+
+                return (current, limit);
+            }
+        }
+        catch
+        {
+            // Best-effort cgroup sampling never fails the process sampler.
+        }
+
+        return (null, null);
+    }
+
+    internal static long? TrySampleLinuxChildProcessTreeRss(string procRoot, int rootPid, int pageSize)
+    {
+        try
+        {
+            if (!Directory.Exists(procRoot) || rootPid <= 0 || pageSize <= 0)
+            {
+                return null;
+            }
+
+            Dictionary<int, List<int>> childrenByParent = new();
+            Dictionary<int, long> rssBytesByPid = new();
+
+            foreach (string entry in Directory.EnumerateDirectories(procRoot))
+            {
+                ReadOnlySpan<char> dirName = Path.GetFileName(entry.AsSpan());
+                if (!int.TryParse(dirName, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int pid) || pid <= 0)
+                {
+                    continue;
+                }
+
+                string statPath = Path.Combine(entry, "stat");
+                string statText;
+                try
+                {
+                    statText = File.ReadAllText(statPath);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                // /proc/<pid>/stat format: "<pid> (<comm>) <state> <ppid> ... <rss is field 24>"
+                int closeParen = statText.LastIndexOf(')');
+                if (closeParen < 0 || closeParen + 2 >= statText.Length)
+                {
+                    continue;
+                }
+
+                string[] fields = statText[(closeParen + 2)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                // After ')': [0]=state, [1]=ppid, ..., [21]=rss (in pages)
+                if (fields.Length <= 21)
+                {
+                    continue;
+                }
+
+                if (!int.TryParse(fields[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int ppid))
+                {
+                    continue;
+                }
+
+                if (!long.TryParse(fields[21], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long rssPages) || rssPages < 0)
+                {
+                    continue;
+                }
+
+                if (!childrenByParent.TryGetValue(ppid, out List<int>? list))
+                {
+                    list = [];
+                    childrenByParent[ppid] = list;
+                }
+
+                list.Add(pid);
+                rssBytesByPid[pid] = rssPages * pageSize;
+            }
+
+            long totalChildRss = 0;
+            Queue<int> queue = new();
+            HashSet<int> visited = [rootPid];
+            if (childrenByParent.TryGetValue(rootPid, out List<int>? directChildren))
+            {
+                foreach (int child in directChildren)
+                {
+                    if (visited.Add(child))
+                    {
+                        queue.Enqueue(child);
+                    }
+                }
+            }
+
+            while (queue.Count > 0)
+            {
+                int cur = queue.Dequeue();
+                if (rssBytesByPid.TryGetValue(cur, out long rss))
+                {
+                    totalChildRss += rss;
+                }
+
+                if (childrenByParent.TryGetValue(cur, out List<int>? nextChildren))
+                {
+                    foreach (int child in nextChildren)
+                    {
+                        if (visited.Add(child))
+                        {
+                            queue.Enqueue(child);
+                        }
+                    }
+                }
+            }
+
+            return totalChildRss;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static long? TryReadInt64File(string path)
+    {
+        try
+        {
+            string raw = File.ReadAllText(path).Trim();
+            if (string.Equals(raw, "max", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return long.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long val) && val >= 0
+                ? val
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <inheritdoc />

@@ -595,6 +595,7 @@ public sealed class RequestExecutor : IRequestExecutor
                             capturedRevision,
                             context,
                             attemptKey,
+                            currentTarget.TransportId,
                             currentIntentTs,
                             currentAdmissionWait,
                             currentWaitReason,
@@ -753,6 +754,7 @@ public sealed class RequestExecutor : IRequestExecutor
         PolicyRevision policyRevision,
         RequestExecutionContext context,
         (long TaskId, long Epoch) attemptKey,
+        string transportId,
         long intentTimestamp,
         TimeSpan admissionWait,
         ResourceWaitReason waitReason,
@@ -764,6 +766,15 @@ public sealed class RequestExecutor : IRequestExecutor
             TotalElapsed = Stopwatch.GetElapsedTime(intentTimestamp),
             CompletedAtUtc = _options.TimeProvider.GetUtcNow(),
         };
+
+        long? observedBytes = response.Metadata.ContentLength
+            ?? (response.Body.Kind == ResponseBodyKind.Buffered ? response.Body.ReservedBytes : response.Body.KnownLength);
+        AttemptTelemetryScope.Current?.RecordTransport(
+            transportId,
+            admissionWaitMs: admissionWait.TotalMilliseconds,
+            transportElapsedMs: Math.Max(0.0, (updatedTimings.TotalElapsed - admissionWait).TotalMilliseconds),
+            httpStatusCode: response.Metadata.StatusCode,
+            responseBytes: observedBytes);
 
         TransportMetadata updatedMetadata = response.Metadata with { Timings = updatedTimings };
 
@@ -1631,6 +1642,176 @@ public sealed class RequestExecutor : IRequestExecutor
             {
                 _onCompleted(new StreamCompletionInfo(kind, errorCategory));
             }
+        }
+    }
+}
+
+/// <summary>
+/// Async-flow-scoped accumulator capturing <see cref="RequestExecutor"/> transport timings, HTTP status codes,
+/// and response bytes inside an active <see cref="ExecutionEngine"/> Task attempt (Schema V12).
+/// </summary>
+internal sealed class AttemptTelemetryScope : IDisposable
+{
+    private static readonly AsyncLocal<AttemptTelemetryScope?> ActiveScope = new();
+
+    private readonly AttemptTelemetryScope? _previous;
+    private readonly Lock _gate = new();
+    private double _quotaWaitMs;
+    private bool _hasQuotaWait;
+    private double _httpMs;
+    private bool _hasHttp;
+    private double _playwrightMs;
+    private bool _hasPlaywright;
+    private double _downloadMs;
+    private bool _hasDownload;
+    private double _parseMs;
+    private bool _hasParse;
+    private double _commitMs;
+    private bool _hasCommit;
+    private int? _httpStatusCode;
+    private long _responseBytes;
+    private bool _hasResponseBytes;
+    private bool _disposed;
+
+    private AttemptTelemetryScope()
+    {
+        _previous = ActiveScope.Value;
+        ActiveScope.Value = this;
+    }
+
+    public static AttemptTelemetryScope? Current => ActiveScope.Value;
+
+    public static AttemptTelemetryScope Begin() => new();
+
+    public void RecordQuotaWait(double waitMs)
+    {
+        if (waitMs < 0)
+        {
+            waitMs = 0;
+        }
+
+        using (_gate.EnterScope())
+        {
+            _quotaWaitMs += waitMs;
+            _hasQuotaWait = true;
+        }
+    }
+
+    public void RecordTransport(
+        string? transportId,
+        double admissionWaitMs,
+        double transportElapsedMs,
+        int? httpStatusCode,
+        long? responseBytes)
+    {
+        double clampedWait = Math.Max(0.0, admissionWaitMs);
+        double clampedElapsed = Math.Max(0.0, transportElapsedMs);
+
+        using (_gate.EnterScope())
+        {
+            _quotaWaitMs += clampedWait;
+            _hasQuotaWait = true;
+
+            if (string.Equals(transportId, "playwright", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(transportId, "browser", StringComparison.OrdinalIgnoreCase))
+            {
+                _playwrightMs += clampedElapsed;
+                _hasPlaywright = true;
+            }
+            else if (string.Equals(transportId, "downloader", StringComparison.OrdinalIgnoreCase))
+            {
+                _downloadMs += clampedElapsed;
+                _hasDownload = true;
+            }
+            else
+            {
+                _httpMs += clampedElapsed;
+                _hasHttp = true;
+            }
+
+            if (httpStatusCode.HasValue)
+            {
+                _httpStatusCode = httpStatusCode.Value;
+            }
+
+            if (responseBytes.HasValue && responseBytes.Value >= 0)
+            {
+                _responseBytes += responseBytes.Value;
+                _hasResponseBytes = true;
+            }
+        }
+    }
+
+    public void RecordDownload(double elapsedMs, long? sizeBytes)
+    {
+        using (_gate.EnterScope())
+        {
+            if (!_hasDownload)
+            {
+                _downloadMs = Math.Max(0.0, elapsedMs);
+                _hasDownload = true;
+            }
+
+            if (!_hasResponseBytes && sizeBytes.HasValue && sizeBytes.Value >= 0)
+            {
+                _responseBytes = sizeBytes.Value;
+                _hasResponseBytes = true;
+            }
+        }
+    }
+
+    public void RecordParse(double parseMs)
+    {
+        using (_gate.EnterScope())
+        {
+            _parseMs += Math.Max(0.0, parseMs);
+            _hasParse = true;
+        }
+    }
+
+    public void RecordCommit(double commitMs)
+    {
+        using (_gate.EnterScope())
+        {
+            _commitMs = Math.Max(0.0, commitMs);
+            _hasCommit = true;
+        }
+    }
+
+    public double TotalRecordedTransportMs
+    {
+        get
+        {
+            using (_gate.EnterScope())
+            {
+                return _quotaWaitMs + _httpMs + _playwrightMs + _downloadMs;
+            }
+        }
+    }
+
+    public AttemptPhaseTimings Snapshot(double? queueWaitMs = null)
+    {
+        using (_gate.EnterScope())
+        {
+            return new AttemptPhaseTimings(
+                QueueWaitMs: queueWaitMs,
+                QuotaWaitMs: _hasQuotaWait ? _quotaWaitMs : null,
+                HttpMs: _hasHttp ? _httpMs : null,
+                PlaywrightMs: _hasPlaywright ? _playwrightMs : null,
+                DownloadMs: _hasDownload ? _downloadMs : null,
+                ParseMs: _hasParse ? _parseMs : null,
+                CommitMs: _hasCommit ? _commitMs : null,
+                HttpStatusCode: _httpStatusCode,
+                ResponseBytes: _hasResponseBytes ? _responseBytes : null);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            ActiveScope.Value = _previous;
         }
     }
 }

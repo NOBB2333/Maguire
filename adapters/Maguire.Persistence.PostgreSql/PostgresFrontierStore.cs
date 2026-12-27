@@ -752,7 +752,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
     {
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
-            SELECT task_id, lease_epoch, run_id, worker_id, worker_incarnation, outcome, error_category, error_message, claimed_at, completed_at
+            SELECT task_id, lease_epoch, run_id, worker_id, worker_incarnation, outcome, error_category, error_message, claimed_at, completed_at,
+                   queue_wait_ms, quota_wait_ms, http_ms, playwright_ms, download_ms, parse_ms, commit_ms, http_status_code, response_bytes
             FROM runtime.attempt
             WHERE task_id = @task_id
             ORDER BY lease_epoch ASC;
@@ -773,7 +774,16 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 reader.IsDBNull(6) ? null : reader.GetString(6),
                 reader.IsDBNull(7) ? null : reader.GetString(7),
                 reader.GetFieldValue<DateTimeOffset>(8),
-                reader.IsDBNull(9) ? null : reader.GetFieldValue<DateTimeOffset>(9)));
+                reader.IsDBNull(9) ? null : reader.GetFieldValue<DateTimeOffset>(9),
+                reader.IsDBNull(10) ? null : reader.GetDouble(10),
+                reader.IsDBNull(11) ? null : reader.GetDouble(11),
+                reader.IsDBNull(12) ? null : reader.GetDouble(12),
+                reader.IsDBNull(13) ? null : reader.GetDouble(13),
+                reader.IsDBNull(14) ? null : reader.GetDouble(14),
+                reader.IsDBNull(15) ? null : reader.GetDouble(15),
+                reader.IsDBNull(16) ? null : reader.GetDouble(16),
+                reader.IsDBNull(17) ? null : reader.GetInt32(17),
+                reader.IsDBNull(18) ? null : reader.GetInt64(18)));
         }
 
         return attempts;
@@ -1084,7 +1094,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         // - Multi-tenant path selects unlocked bounded per-run LATERAL candidates first, ranks & picks strictly LIMIT @remaining,
         //   and locks ONLY the chosen task_ids via FOR UPDATE SKIP LOCKED (with bounded retry on contention)
         //   so concurrent workers never over-lock unchosen rows or starve across tenants!
-        List<(long TaskId, long RunId, long Epoch, DateTimeOffset LeaseUntil, byte[] SpecJson, string TenantId)> claimed = [];
+        List<(long TaskId, long RunId, long Epoch, DateTimeOffset LeaseUntil, byte[] SpecJson, string TenantId, double QueueWaitMs)> claimed = [];
         if (distinctActiveTenants <= 1)
         {
             const string singleTenantClaimSql = """
@@ -1136,7 +1146,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                             AND (@fenced_owner_epoch IS NULL OR cp.owner_epoch = @fenced_owner_epoch)
                       )
                   )
-                RETURNING t.task_id, t.run_id, t.lease_epoch, t.lease_until, t.spec_json, picked.tenant_id;
+                RETURNING t.task_id, t.run_id, t.lease_epoch, t.lease_until, t.spec_json, picked.tenant_id,
+                          GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - t.available_at)) * 1000.0);
                 """;
 
             await using NpgsqlCommand claimCmd = new(singleTenantClaimSql, conn, tx);
@@ -1177,7 +1188,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     reader.GetInt64(2),
                     reader.GetFieldValue<DateTimeOffset>(3),
                     reader.GetFieldValue<byte[]>(4),
-                    reader.GetString(5)));
+                    reader.GetString(5),
+                    reader.IsDBNull(6) ? 0.0 : reader.GetDouble(6)));
             }
         }
         else
@@ -1326,7 +1338,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                                 AND (@fenced_owner_epoch IS NULL OR cp.owner_epoch = @fenced_owner_epoch)
                           )
                       )
-                    RETURNING t.task_id, t.run_id, t.lease_epoch, t.lease_until, t.spec_json;
+                    RETURNING t.task_id, t.run_id, t.lease_epoch, t.lease_until, t.spec_json,
+                              GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - t.available_at)) * 1000.0);
                     """, conn, tx))
                 {
                     lockUpdateCmd.Parameters.Add(new NpgsqlParameter("@picked_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
@@ -1357,7 +1370,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                             updReader.GetInt64(2),
                             updReader.GetFieldValue<DateTimeOffset>(3),
                             updReader.GetFieldValue<byte[]>(4),
-                            pickedTenants[tid]));
+                            pickedTenants[tid],
+                            updReader.IsDBNull(5) ? 0.0 : updReader.GetDouble(5)));
                         claimedInAttempt++;
                     }
                 }
@@ -1397,28 +1411,29 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         }
 
         await using NpgsqlBatch attemptBatch = new(conn, tx);
-        foreach ((long taskId, long runId, long epoch, _, _, _) in claimed)
+        foreach ((long taskId, long runId, long epoch, _, _, _, double queueWaitMs) in claimed)
         {
             NpgsqlBatchCommand cmd = new("""
                 INSERT INTO runtime.attempt (
                     task_id, lease_epoch, run_id, worker_id, worker_incarnation,
-                    outcome, error_category, error_message, claimed_at, completed_at)
+                    outcome, error_category, error_message, claimed_at, completed_at, queue_wait_ms)
                 VALUES (
                     @task_id, @epoch, @run_id, @worker_id, @worker_incarnation,
-                    NULL, NULL, NULL, clock_timestamp(), NULL);
+                    NULL, NULL, NULL, clock_timestamp(), NULL, @queue_wait_ms);
                 """);
             cmd.Parameters.AddWithValue("@task_id", taskId);
             cmd.Parameters.AddWithValue("@epoch", epoch);
             cmd.Parameters.AddWithValue("@run_id", runId);
             cmd.Parameters.AddWithValue("@worker_id", request.Worker.WorkerId.Value);
             cmd.Parameters.AddWithValue("@worker_incarnation", request.Worker.Incarnation);
+            cmd.Parameters.AddWithValue("@queue_wait_ms", queueWaitMs);
             attemptBatch.BatchCommands.Add(cmd);
         }
 
         await attemptBatch.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
         List<LeasedTask> result = new(claimed.Count);
-        foreach ((long taskId, long runId, long epoch, DateTimeOffset leaseUntil, byte[] specJson, _) in claimed)
+        foreach ((long taskId, long runId, long epoch, DateTimeOffset leaseUntil, byte[] specJson, _, _) in claimed)
         {
             result.Add(new LeasedTask(
                 new GlobalTaskId(taskId),
@@ -2068,6 +2083,42 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             TaskState committedNextState;
             if (outcome.Kind == AttemptOutcomeKind.Succeeded)
             {
+                // Verify 304 Not Modified staged assets still exist in assets.object (holding FOR KEY SHARE)
+                // BEFORE emitting any commit batch mutations so GC-deleted objects are NEVER resurrected.
+                string? missingNotModifiedDigest = null;
+                foreach (StagedAssetCommitRecord staged in outcome.Effects.StagedAssets)
+                {
+                    if (!staged.ReusedFromNotModified)
+                    {
+                        continue;
+                    }
+
+                    await using NpgsqlCommand existsCmd = new("""
+                        SELECT 1
+                        FROM assets.object
+                        WHERE tenant_id = @tenant_id AND sha256_digest = @digest
+                        FOR KEY SHARE;
+                        """, conn, tx);
+                    existsCmd.Parameters.AddWithValue("@tenant_id", staged.TenantId.Value);
+                    existsCmd.Parameters.AddWithValue("@digest", staged.ContentSha256);
+                    object? found = await existsCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                    if (found is null || found is DBNull)
+                    {
+                        missingNotModifiedDigest = staged.ContentSha256;
+                        break;
+                    }
+                }
+
+                if (missingNotModifiedDigest is not null)
+                {
+                    results.Add(new CommitItemResult(
+                        item.TaskId,
+                        item.AttemptEpoch,
+                        false,
+                        $"Staged 304 Not Modified asset object '{missingNotModifiedDigest}' no longer exists in catalog."));
+                    continue;
+                }
+
                 for (int i = 0; i < outcome.Effects.Results.Count; i++)
                 {
                     ResultEffect r = outcome.Effects.Results[i];
@@ -2091,21 +2142,24 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
 
                 foreach (StagedAssetCommitRecord staged in outcome.Effects.StagedAssets)
                 {
-                    NpgsqlBatchCommand objCmd = new("""
-                        INSERT INTO assets.object (
-                            tenant_id, sha256_digest, store_id, bucket, object_key, length_bytes, content_type, created_at)
-                        VALUES (
-                            @tenant_id, @digest, @store_id, @bucket, @object_key, @length_bytes, @content_type, clock_timestamp())
-                        ON CONFLICT (tenant_id, sha256_digest) DO NOTHING;
-                        """);
-                    objCmd.Parameters.AddWithValue("@tenant_id", staged.TenantId.Value);
-                    objCmd.Parameters.AddWithValue("@digest", staged.ContentSha256);
-                    objCmd.Parameters.AddWithValue("@store_id", staged.StoreId);
-                    objCmd.Parameters.AddWithValue("@bucket", staged.Bucket);
-                    objCmd.Parameters.AddWithValue("@object_key", staged.StorageKey);
-                    objCmd.Parameters.AddWithValue("@length_bytes", staged.SizeBytes);
-                    objCmd.Parameters.Add(new NpgsqlParameter("@content_type", NpgsqlDbType.Text) { Value = (object?)staged.ContentType ?? DBNull.Value });
-                    commitWriteBatch.BatchCommands.Add(objCmd);
+                    if (!staged.ReusedFromNotModified)
+                    {
+                        NpgsqlBatchCommand objCmd = new("""
+                            INSERT INTO assets.object (
+                                tenant_id, sha256_digest, store_id, bucket, object_key, length_bytes, content_type, created_at)
+                            VALUES (
+                                @tenant_id, @digest, @store_id, @bucket, @object_key, @length_bytes, @content_type, clock_timestamp())
+                            ON CONFLICT (tenant_id, sha256_digest) DO NOTHING;
+                            """);
+                        objCmd.Parameters.AddWithValue("@tenant_id", staged.TenantId.Value);
+                        objCmd.Parameters.AddWithValue("@digest", staged.ContentSha256);
+                        objCmd.Parameters.AddWithValue("@store_id", staged.StoreId);
+                        objCmd.Parameters.AddWithValue("@bucket", staged.Bucket);
+                        objCmd.Parameters.AddWithValue("@object_key", staged.StorageKey);
+                        objCmd.Parameters.AddWithValue("@length_bytes", staged.SizeBytes);
+                        objCmd.Parameters.Add(new NpgsqlParameter("@content_type", NpgsqlDbType.Text) { Value = (object?)staged.ContentType ?? DBNull.Value });
+                        commitWriteBatch.BatchCommands.Add(objCmd);
+                    }
 
                     string sourceUri = !string.IsNullOrWhiteSpace(staged.SourceUri)
                         ? staged.SourceUri
@@ -3482,6 +3536,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         string? commitIdempotencyKey,
         TaskState resultingState)
     {
+        AttemptPhaseTimings? pt = outcome.PhaseTimings;
         NpgsqlBatchCommand cmd = new("""
             UPDATE runtime.attempt
             SET outcome = @outcome,
@@ -3489,7 +3544,16 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 error_message = @err_msg,
                 commit_idempotency_key = COALESCE(@idem_key, commit_idempotency_key),
                 resulting_state = @resulting_state,
-                completed_at = clock_timestamp()
+                completed_at = clock_timestamp(),
+                queue_wait_ms = COALESCE(@queue_wait_ms, queue_wait_ms),
+                quota_wait_ms = COALESCE(@quota_wait_ms, quota_wait_ms),
+                http_ms = COALESCE(@http_ms, http_ms),
+                playwright_ms = COALESCE(@playwright_ms, playwright_ms),
+                download_ms = COALESCE(@download_ms, download_ms),
+                parse_ms = COALESCE(@parse_ms, parse_ms),
+                commit_ms = COALESCE(@commit_ms, GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - transaction_timestamp())) * 1000.0)),
+                http_status_code = COALESCE(@http_status_code, http_status_code),
+                response_bytes = COALESCE(@response_bytes, response_bytes)
             WHERE task_id = @task_id AND lease_epoch = @epoch;
             """);
         cmd.Parameters.AddWithValue("@outcome", (int)outcome.Kind);
@@ -3497,6 +3561,15 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         cmd.Parameters.Add(new NpgsqlParameter("@err_msg", NpgsqlDbType.Text) { Value = (object?)outcome.ErrorMessage ?? DBNull.Value });
         cmd.Parameters.Add(new NpgsqlParameter("@idem_key", NpgsqlDbType.Text) { Value = (object?)commitIdempotencyKey ?? DBNull.Value });
         cmd.Parameters.AddWithValue("@resulting_state", (int)resultingState);
+        cmd.Parameters.Add(new NpgsqlParameter("@queue_wait_ms", NpgsqlDbType.Double) { Value = pt?.QueueWaitMs is double qw ? qw : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@quota_wait_ms", NpgsqlDbType.Double) { Value = pt?.QuotaWaitMs is double qtw ? qtw : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@http_ms", NpgsqlDbType.Double) { Value = pt?.HttpMs is double hm ? hm : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@playwright_ms", NpgsqlDbType.Double) { Value = pt?.PlaywrightMs is double pm ? pm : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@download_ms", NpgsqlDbType.Double) { Value = pt?.DownloadMs is double dm ? dm : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@parse_ms", NpgsqlDbType.Double) { Value = pt?.ParseMs is double pam ? pam : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@commit_ms", NpgsqlDbType.Double) { Value = pt?.CommitMs is double cm ? cm : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@http_status_code", NpgsqlDbType.Integer) { Value = pt?.HttpStatusCode is int sc ? sc : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@response_bytes", NpgsqlDbType.Bigint) { Value = pt?.ResponseBytes is long rb ? rb : DBNull.Value });
         cmd.Parameters.AddWithValue("@task_id", taskId.Value);
         cmd.Parameters.AddWithValue("@epoch", epoch.Value);
         return cmd;
@@ -3558,17 +3631,36 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         AttemptOutcome outcome,
         CancellationToken ct)
     {
+        AttemptPhaseTimings? pt = outcome.PhaseTimings;
         await using NpgsqlCommand cmd = new("""
             UPDATE runtime.attempt
             SET outcome = @outcome,
                 error_category = @err_cat,
                 error_message = @err_msg,
-                completed_at = clock_timestamp()
+                completed_at = clock_timestamp(),
+                queue_wait_ms = COALESCE(@queue_wait_ms, queue_wait_ms),
+                quota_wait_ms = COALESCE(@quota_wait_ms, quota_wait_ms),
+                http_ms = COALESCE(@http_ms, http_ms),
+                playwright_ms = COALESCE(@playwright_ms, playwright_ms),
+                download_ms = COALESCE(@download_ms, download_ms),
+                parse_ms = COALESCE(@parse_ms, parse_ms),
+                commit_ms = COALESCE(@commit_ms, GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - transaction_timestamp())) * 1000.0)),
+                http_status_code = COALESCE(@http_status_code, http_status_code),
+                response_bytes = COALESCE(@response_bytes, response_bytes)
             WHERE task_id = @task_id AND lease_epoch = @epoch;
             """, conn, tx);
         cmd.Parameters.AddWithValue("@outcome", (int)outcome.Kind);
         cmd.Parameters.Add(new NpgsqlParameter("@err_cat", NpgsqlDbType.Text) { Value = (object?)outcome.ErrorCategory ?? DBNull.Value });
         cmd.Parameters.Add(new NpgsqlParameter("@err_msg", NpgsqlDbType.Text) { Value = (object?)outcome.ErrorMessage ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@queue_wait_ms", NpgsqlDbType.Double) { Value = pt?.QueueWaitMs is double qw ? qw : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@quota_wait_ms", NpgsqlDbType.Double) { Value = pt?.QuotaWaitMs is double qtw ? qtw : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@http_ms", NpgsqlDbType.Double) { Value = pt?.HttpMs is double hm ? hm : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@playwright_ms", NpgsqlDbType.Double) { Value = pt?.PlaywrightMs is double pm ? pm : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@download_ms", NpgsqlDbType.Double) { Value = pt?.DownloadMs is double dm ? dm : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@parse_ms", NpgsqlDbType.Double) { Value = pt?.ParseMs is double pam ? pam : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@commit_ms", NpgsqlDbType.Double) { Value = pt?.CommitMs is double cm ? cm : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@http_status_code", NpgsqlDbType.Integer) { Value = pt?.HttpStatusCode is int sc ? sc : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@response_bytes", NpgsqlDbType.Bigint) { Value = pt?.ResponseBytes is long rb ? rb : DBNull.Value });
         cmd.Parameters.AddWithValue("@task_id", taskId.Value);
         cmd.Parameters.AddWithValue("@epoch", epoch.Value);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);

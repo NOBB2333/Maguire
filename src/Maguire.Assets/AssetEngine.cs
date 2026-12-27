@@ -79,10 +79,10 @@ public sealed class AssetEngine
     }
 
     /// <summary>
-    /// Gets the configured tenant-scoped CAS object key (<c>{escapedTenantId}/cas/{sha256}</c>).
+    /// Gets the canonical tenant-scoped CAS object key (<c>tenants/{escapedTenantId}/cas/sha256/{sha256}</c>).
     /// </summary>
     public static string FormatCasObjectKey(TenantId tenantId, AssetId digest) =>
-        $"{ObjectStoreKeyUtility.EscapeTenantSegment(tenantId.Value)}/cas/{digest.Value}";
+        FormatTenantCasObjectKey(tenantId, digest);
 
     /// <summary>
     /// Gets the tenant-isolated runtime CAS object key (<c>tenants/{escapedTenantId}/cas/sha256/{sha256}</c>).
@@ -183,7 +183,6 @@ public sealed class AssetEngine
 
         StagedTransferResult staged = await DownloadAndStageCoreAsync(
             request,
-            useTenantPrefixCasLayout: true,
             forceUnconditional: false,
             ct).ConfigureAwait(false);
 
@@ -201,7 +200,10 @@ public sealed class AssetEngine
             Bucket: staged.Bucket,
             SourceUri: request.Request.RequestUri.OriginalString,
             AuthorizationScope: request.Request.Target.AuthorizationScope,
-            ETag: staged.FinalETag);
+            ETag: staged.FinalETag)
+        {
+            ReusedFromNotModified = staged.ReusedFromNotModified,
+        };
     }
 
     /// <summary>
@@ -218,7 +220,6 @@ public sealed class AssetEngine
         {
             StagedTransferResult staged = await DownloadAndStageCoreAsync(
                 request,
-                useTenantPrefixCasLayout: false,
                 forceUnconditional: forceUnconditional,
                 ct).ConfigureAwait(false);
 
@@ -289,7 +290,6 @@ public sealed class AssetEngine
 
     private async ValueTask<StagedTransferResult> DownloadAndStageCoreAsync(
         AssetDownloadRequest request,
-        bool useTenantPrefixCasLayout,
         bool forceUnconditional,
         CancellationToken ct)
     {
@@ -307,465 +307,537 @@ public sealed class AssetEngine
             .ConfigureAwait(false);
         using IDisposable? activeDownload = _downloadTracker?.BeginDownload(request.TenantId, request.RunId, request.SpiderId);
 
-        string stagingPath = GetStagingFilePath(request.TenantId, request.AssetKey);
-        string? stagingDir = Path.GetDirectoryName(stagingPath);
-        if (!string.IsNullOrEmpty(stagingDir))
+        (string tenantStagingDir, string keyHash, string stagingPath) = AllocateUniqueStagingFilePath(request.TenantId, request.AssetKey);
+        Directory.CreateDirectory(tenantStagingDir);
+
+        string? resumedSourcePath = null;
+        bool persistedCheckpointInThisAttempt = false;
+        bool completedSuccessfully = false;
+
+        try
         {
-            Directory.CreateDirectory(stagingDir);
-        }
+            AssetDownloadCheckpoint? checkpoint = request.AllowRangeResume
+                ? await _catalogStore.GetCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false)
+                : null;
 
-        AssetDownloadCheckpoint? checkpoint = request.AllowRangeResume
-            ? await _catalogStore.GetCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false)
-            : null;
+            long resumeFromOffset = 0;
+            long checkpointVersion = checkpoint?.Version ?? 0;
+            bool hasOwnedCheckpoint = checkpoint is not null;
+            string? expectedStrongETag = null;
+            long? expectedTotalLength = null;
+            List<string> chunkHashes = [];
+            bool restartedFromZeroOnFallback = false;
 
-        long resumeFromOffset = 0;
-        long checkpointVersion = checkpoint?.Version ?? 0;
-        string? expectedStrongETag = null;
-        long? expectedTotalLength = null;
-        List<string> chunkHashes = [];
-        bool restartedFromZeroOnFallback = false;
-
-        if (checkpoint is not null && File.Exists(stagingPath))
-        {
-            FileInfo fi = new(stagingPath);
-            if (checkpoint.FlushedBytes > 0 &&
-                fi.Length >= checkpoint.FlushedBytes &&
-                string.Equals(checkpoint.AuthorizationScope, request.Request.Target.AuthorizationScope, StringComparison.Ordinal) &&
-                IsStrongETag(checkpoint.StrongETag))
+            if (checkpoint is not null)
             {
-                // Truncate any unflushed trailing bytes beyond the durable flushed checkpoint (R09).
-                if (fi.Length > checkpoint.FlushedBytes)
+                if (checkpoint.FlushedBytes > 0 &&
+                    string.Equals(checkpoint.AuthorizationScope, request.Request.Target.AuthorizationScope, StringComparison.Ordinal) &&
+                    IsStrongETag(checkpoint.StrongETag))
                 {
-                    using SafeFileHandle truncateHandle = File.OpenHandle(stagingPath, FileMode.Open, FileAccess.Write, FileShare.None);
-                    RandomAccess.SetLength(truncateHandle, checkpoint.FlushedBytes);
-                    RandomAccess.FlushToDisk(truncateHandle);
-                }
+                    (bool restored, string? matchedSourcePath, string? tamperedLegacyPath) = await TryRestoreVerifiedCheckpointPrefixAsync(
+                        tenantStagingDir,
+                        keyHash,
+                        stagingPath,
+                        checkpoint,
+                        ct).ConfigureAwait(false);
 
-                // Strictly verify every flushed chunk digest covering [0, checkpoint.FlushedBytes) BEFORE resuming!
-                if (await VerifyChunkHashesPrefixAsync(stagingPath, checkpoint, ct).ConfigureAwait(false))
-                {
-                    resumeFromOffset = checkpoint.FlushedBytes;
-                    expectedStrongETag = checkpoint.StrongETag!.Trim();
-                    expectedTotalLength = checkpoint.TotalLength;
-                    chunkHashes.AddRange(checkpoint.PartialChunkHashes);
+                    if (restored)
+                    {
+                        resumedSourcePath = matchedSourcePath;
+                        resumeFromOffset = checkpoint.FlushedBytes;
+                        expectedStrongETag = checkpoint.StrongETag!.Trim();
+                        expectedTotalLength = checkpoint.TotalLength;
+                        chunkHashes.AddRange(checkpoint.PartialChunkHashes);
+                    }
+                    else
+                    {
+                        TryDeleteFile(stagingPath);
+                        if (tamperedLegacyPath is not null)
+                        {
+                            TryDeleteFile(tamperedLegacyPath);
+                        }
+
+                        await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, checkpointVersion, ct).ConfigureAwait(false);
+                        checkpointVersion = 0;
+                        hasOwnedCheckpoint = false;
+                        restartedFromZeroOnFallback = true;
+                    }
                 }
                 else
                 {
-                    TryDeleteFile(stagingPath);
-                    await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
+                    await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, checkpointVersion, ct).ConfigureAwait(false);
                     checkpointVersion = 0;
-                    restartedFromZeroOnFallback = true;
+                    hasOwnedCheckpoint = false;
                 }
             }
-            else
+
+            bool resumedFromCheckpoint = false;
+            bool stripConditionalHeaders = forceUnconditional;
+            long bytesWrittenThisCall = 0;
+            string? finalETag = null;
+            string? contentType = null;
+            int finalStatusCode = 0;
+            long totalFileLength = 0;
+            string bucket = request.Bucket ?? _options.DefaultBucket;
+
+            RequestExecutionContext execCtx = new(
+                request.TenantId,
+                request.SolutionId,
+                request.SpiderId,
+                request.SpiderVersion,
+                request.RunId,
+                request.TaskId,
+                request.AttemptEpoch,
+                request.Worker,
+                Session: null,
+                ct);
+
+            const int maxOuterPasses = 4;
+            bool completedBodyTransfer = false;
+
+            for (int pass = 0; pass < maxOuterPasses && !completedBodyTransfer; pass++)
             {
-                TryDeleteFile(stagingPath);
-                await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
-                checkpointVersion = 0;
-            }
-        }
-        else if (checkpoint is not null)
-        {
-            await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
-            checkpointVersion = 0;
-        }
+                long currentResumeOffset = resumeFromOffset;
+                string? currentETag = expectedStrongETag;
+                Uri currentUri = request.Request.RequestUri;
+                string currentMethod = request.Request.Method;
+                RequestTarget currentTarget = request.Request.Target;
+                IReadOnlyDictionary<string, IReadOnlyList<string>> currentHeaders = request.Request.Headers;
+                int redirectCount = 0;
 
-        bool resumedFromCheckpoint = false;
-        bool stripConditionalHeaders = forceUnconditional;
-        long bytesWrittenThisCall = 0;
-        string? finalETag = null;
-        string? contentType = null;
-        int finalStatusCode = 0;
-        long totalFileLength = 0;
-        string bucket = request.Bucket ?? _options.DefaultBucket;
-
-        RequestExecutionContext execCtx = new(
-            request.TenantId,
-            request.SolutionId,
-            request.SpiderId,
-            request.SpiderVersion,
-            request.RunId,
-            request.TaskId,
-            request.AttemptEpoch,
-            request.Worker,
-            Session: null,
-            ct);
-
-        const int maxOuterPasses = 4;
-        bool completedBodyTransfer = false;
-
-        for (int pass = 0; pass < maxOuterPasses && !completedBodyTransfer; pass++)
-        {
-            long currentResumeOffset = resumeFromOffset;
-            string? currentETag = expectedStrongETag;
-            Uri currentUri = request.Request.RequestUri;
-            string currentMethod = request.Request.Method;
-            RequestTarget currentTarget = request.Request.Target;
-            IReadOnlyDictionary<string, IReadOnlyList<string>> currentHeaders = request.Request.Headers;
-            int redirectCount = 0;
-
-            while (true)
-            {
-                await ValidateAssetUriSsrfAsync(
-                    currentUri,
-                    request.Request.Target.AllowedOrigin,
-                    ct).ConfigureAwait(false);
-
-                TransportResponse response = await ExecuteAssetRequestAsync(
-                    execCtx,
-                    request.Request,
-                    currentTarget,
-                    currentMethod,
-                    currentUri,
-                    currentHeaders,
-                    currentResumeOffset,
-                    currentETag,
-                    stripConditionalHeaders,
-                    ct).ConfigureAwait(false);
-
-                bool responseDisposed = false;
-                async ValueTask DisposeResponseOnceAsync()
+                while (true)
                 {
-                    if (!responseDisposed)
+                    await ValidateAssetUriSsrfAsync(
+                        currentUri,
+                        request.Request.Target.AllowedOrigin,
+                        ct).ConfigureAwait(false);
+
+                    TransportResponse response = await ExecuteAssetRequestAsync(
+                        execCtx,
+                        request.Request,
+                        currentTarget,
+                        currentMethod,
+                        currentUri,
+                        currentHeaders,
+                        currentResumeOffset,
+                        currentETag,
+                        stripConditionalHeaders,
+                        ct).ConfigureAwait(false);
+
+                    bool responseDisposed = false;
+                    async ValueTask DisposeResponseOnceAsync()
                     {
-                        responseDisposed = true;
-                        await response.DisposeAsync().ConfigureAwait(false);
-                    }
-                }
-
-                try
-                {
-                    finalStatusCode = response.Metadata.StatusCode;
-                    contentType = response.Metadata.ContentType;
-                    string? responseETag = TryGetHeader(response.Metadata.Headers, "ETag");
-                    string? responseStrongETag = IsStrongETag(responseETag) ? responseETag!.Trim() : null;
-                    bool isCompressed = HasNonIdentityContentEncoding(response.Metadata.Headers);
-
-                    // 0. Hop-by-hop SSRF-validated redirect handling (301/302/303/307/308).
-                    if (finalStatusCode is 301 or 302 or 303 or 307 or 308 &&
-                        TryGetLocationHeaderValues(response.Metadata.Headers, out List<string> locations) &&
-                        locations.Count > 0)
-                    {
-                        await DisposeResponseOnceAsync().ConfigureAwait(false);
-
-                        if (locations.Count > 1)
+                        if (!responseDisposed)
                         {
-                            throw new UnauthorizedAccessException(
-                                $"Asset download blocked: ambiguous multiple Location headers returned for '{request.AssetKey}'.");
+                            responseDisposed = true;
+                            await response.DisposeAsync().ConfigureAwait(false);
                         }
-
-                        if (redirectCount >= _options.MaxRedirects)
-                        {
-                            throw new HttpRequestException(
-                                $"Asset download exceeded maximum redirect hops ({_options.MaxRedirects}) for '{request.AssetKey}'.",
-                                inner: null,
-                                (HttpStatusCode)finalStatusCode);
-                        }
-
-                        Uri nextUri = ResolveRedirectUri(currentUri, locations[0]);
-                        await ValidateAssetUriSsrfAsync(
-                            nextUri,
-                            request.Request.Target.AllowedOrigin,
-                            ct).ConfigureAwait(false);
-
-                        currentHeaders = StripSensitiveRedirectHeaders(currentHeaders);
-                        if (finalStatusCode == 303 ||
-                            ((finalStatusCode is 301 or 302) && string.Equals(currentMethod, "POST", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            currentMethod = "GET";
-                        }
-
-                        Uri nextOrigin = new(nextUri.GetLeftPart(UriPartial.Authority), UriKind.Absolute);
-                        currentTarget = new RequestTarget(
-                            currentTarget.SourceId,
-                            nextOrigin,
-                            currentTarget.AuthorizationScope,
-                            currentTarget.SessionId,
-                            currentTarget.TransportId);
-                        currentUri = nextUri;
-                        redirectCount++;
-                        continue;
                     }
 
-                    // 1. Handle HTTP 304 Not Modified WITHOUT resurrecting GC-deleted CAS objects!
-                    if (finalStatusCode == (int)HttpStatusCode.NotModified)
+                    try
                     {
-                        await DisposeResponseOnceAsync().ConfigureAwait(false);
+                        finalStatusCode = response.Metadata.StatusCode;
+                        contentType = response.Metadata.ContentType;
+                        string? responseETag = TryGetHeader(response.Metadata.Headers, "ETag");
+                        string? responseStrongETag = IsStrongETag(responseETag) ? responseETag!.Trim() : null;
+                        bool isCompressed = HasNonIdentityContentEncoding(response.Metadata.Headers);
 
-                        if (request.ExpectedDigest is AssetId cachedDigest)
+                        // 0. Hop-by-hop SSRF-validated redirect handling (301/302/303/307/308).
+                        if (finalStatusCode is 301 or 302 or 303 or 307 or 308 &&
+                            TryGetLocationHeaderValues(response.Metadata.Headers, out List<string> locations) &&
+                            locations.Count > 0)
                         {
-                            AssetObjectRecord? existingCas = await _catalogStore
-                                .FindObjectByDigestAsync(request.TenantId, cachedDigest, ct)
-                                .ConfigureAwait(false);
+                            await DisposeResponseOnceAsync().ConfigureAwait(false);
 
-                            if (existingCas is not null &&
-                                string.Equals(existingCas.StoreId, _options.StoreId, StringComparison.Ordinal))
+                            if (locations.Count > 1)
                             {
-                                ObjectMetadata? headCheck = await _objectStore
-                                    .HeadAsync(existingCas.Bucket, existingCas.ObjectKey, ct)
+                                throw new UnauthorizedAccessException(
+                                    $"Asset download blocked: ambiguous multiple Location headers returned for '{request.AssetKey}'.");
+                            }
+
+                            if (redirectCount >= _options.MaxRedirects)
+                            {
+                                throw new HttpRequestException(
+                                    $"Asset download exceeded maximum redirect hops ({_options.MaxRedirects}) for '{request.AssetKey}'.",
+                                    inner: null,
+                                    (HttpStatusCode)finalStatusCode);
+                            }
+
+                            Uri nextUri = ResolveRedirectUri(currentUri, locations[0]);
+                            await ValidateAssetUriSsrfAsync(
+                                nextUri,
+                                request.Request.Target.AllowedOrigin,
+                                ct).ConfigureAwait(false);
+
+                            currentHeaders = StripSensitiveRedirectHeaders(currentHeaders);
+                            if (finalStatusCode == 303 ||
+                                ((finalStatusCode is 301 or 302) && string.Equals(currentMethod, "POST", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                currentMethod = "GET";
+                            }
+
+                            Uri nextOrigin = new(nextUri.GetLeftPart(UriPartial.Authority), UriKind.Absolute);
+                            currentTarget = new RequestTarget(
+                                currentTarget.SourceId,
+                                nextOrigin,
+                                currentTarget.AuthorizationScope,
+                                currentTarget.SessionId,
+                                currentTarget.TransportId);
+                            currentUri = nextUri;
+                            redirectCount++;
+                            continue;
+                        }
+
+                        // 1. Handle HTTP 304 Not Modified WITHOUT resurrecting GC-deleted CAS objects!
+                        if (finalStatusCode == (int)HttpStatusCode.NotModified)
+                        {
+                            await DisposeResponseOnceAsync().ConfigureAwait(false);
+
+                            if (request.ExpectedDigest is AssetId cachedDigest)
+                            {
+                                AssetObjectRecord? existingCas = await _catalogStore
+                                    .FindObjectByDigestAsync(request.TenantId, cachedDigest, ct)
                                     .ConfigureAwait(false);
 
-                                if (headCheck is not null && headCheck.LengthBytes == existingCas.LengthBytes)
+                                if (existingCas is not null &&
+                                    string.Equals(existingCas.StoreId, _options.StoreId, StringComparison.Ordinal))
                                 {
-                                    TryDeleteFile(stagingPath);
-                                    await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
+                                    ObjectMetadata? headCheck = await _objectStore
+                                        .HeadAsync(existingCas.Bucket, existingCas.ObjectKey, ct)
+                                        .ConfigureAwait(false);
 
-                                    return new StagedTransferResult(
-                                        existingCas.Digest,
-                                        existingCas.Bucket,
-                                        existingCas.ObjectKey,
-                                        existingCas.LengthBytes,
-                                        existingCas.ContentType ?? contentType,
-                                        responseETag ?? expectedStrongETag,
-                                        headCheck.VersionId,
-                                        DeduplicatedByCas: true,
-                                        ResumedFromCheckpoint: false,
-                                        RestartedFromZeroOnFallback: restartedFromZeroOnFallback,
-                                        FinalStatusCode: finalStatusCode,
-                                        BytesWrittenThisCall: 0,
-                                        ReusedFromNotModified: true);
+                                    if (headCheck is not null && headCheck.LengthBytes == existingCas.LengthBytes)
+                                    {
+                                        completedSuccessfully = true;
+                                        TryDeleteFile(stagingPath);
+                                        if (resumedSourcePath is not null)
+                                        {
+                                            TryDeleteFile(resumedSourcePath);
+                                        }
+
+                                        if (hasOwnedCheckpoint)
+                                        {
+                                            await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, checkpointVersion, ct).ConfigureAwait(false);
+                                            hasOwnedCheckpoint = false;
+                                        }
+
+                                        return new StagedTransferResult(
+                                            existingCas.Digest,
+                                            existingCas.Bucket,
+                                            existingCas.ObjectKey,
+                                            existingCas.LengthBytes,
+                                            existingCas.ContentType ?? contentType,
+                                            responseETag ?? expectedStrongETag,
+                                            headCheck.VersionId,
+                                            DeduplicatedByCas: true,
+                                            ResumedFromCheckpoint: false,
+                                            RestartedFromZeroOnFallback: restartedFromZeroOnFallback,
+                                            FinalStatusCode: finalStatusCode,
+                                            BytesWrittenThisCall: 0,
+                                            ReusedFromNotModified: true);
+                                    }
                                 }
                             }
-                        }
 
-                        // Cached CAS object was GC-deleted or not resolvable -> strip conditional headers & retry unconditionally!
-                        stripConditionalHeaders = true;
-                        resumeFromOffset = 0;
-                        expectedStrongETag = null;
-                        expectedTotalLength = null;
-                        chunkHashes.Clear();
-                        break;
-                    }
-
-                    // 2. Handle HTTP 416 Range Not Satisfiable -> discard stale checkpoint & restart cleanly from offset 0.
-                    if (finalStatusCode == (int)HttpStatusCode.RequestedRangeNotSatisfiable)
-                    {
-                        await DisposeResponseOnceAsync().ConfigureAwait(false);
-
-                        if (currentResumeOffset > 0)
-                        {
-                            TryDeleteFile(stagingPath);
-                            await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
+                            // Cached CAS object was GC-deleted or not resolvable -> strip conditional headers & retry unconditionally!
+                            stripConditionalHeaders = true;
                             resumeFromOffset = 0;
-                            checkpointVersion = 0;
                             expectedStrongETag = null;
                             expectedTotalLength = null;
                             chunkHashes.Clear();
-                            restartedFromZeroOnFallback = true;
                             break;
                         }
 
+                        // 2. Handle HTTP 416 Range Not Satisfiable -> discard stale checkpoint & restart cleanly from offset 0.
+                        if (finalStatusCode == (int)HttpStatusCode.RequestedRangeNotSatisfiable)
+                        {
+                            await DisposeResponseOnceAsync().ConfigureAwait(false);
+
+                            if (currentResumeOffset > 0)
+                            {
+                                TryDeleteFile(stagingPath);
+                                if (resumedSourcePath is not null)
+                                {
+                                    TryDeleteFile(resumedSourcePath);
+                                    resumedSourcePath = null;
+                                }
+
+                                await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, checkpointVersion, ct).ConfigureAwait(false);
+                                persistedCheckpointInThisAttempt = false;
+                                resumeFromOffset = 0;
+                                checkpointVersion = 0;
+                                hasOwnedCheckpoint = false;
+                                expectedStrongETag = null;
+                                expectedTotalLength = null;
+                                chunkHashes.Clear();
+                                restartedFromZeroOnFallback = true;
+                                break;
+                            }
+
+                            throw new HttpRequestException(
+                                $"Asset request returned HTTP 416 Range Not Satisfiable at offset 0 for '{request.AssetKey}'.",
+                                inner: null,
+                                HttpStatusCode.RequestedRangeNotSatisfiable);
+                        }
+
+                        // 3. Handle HTTP 200 OK
+                        if (finalStatusCode == (int)HttpStatusCode.OK)
+                        {
+                            if (currentResumeOffset > 0)
+                            {
+                                // R09: Server ignored Range and returned 200 OK — NEVER append to existing partial file!
+                                TryDeleteFile(stagingPath);
+                                if (resumedSourcePath is not null)
+                                {
+                                    TryDeleteFile(resumedSourcePath);
+                                    resumedSourcePath = null;
+                                }
+
+                                await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, checkpointVersion, ct).ConfigureAwait(false);
+                                persistedCheckpointInThisAttempt = false;
+                                resumeFromOffset = 0;
+                                checkpointVersion = 0;
+                                hasOwnedCheckpoint = false;
+                                expectedStrongETag = null;
+                                expectedTotalLength = null;
+                                chunkHashes.Clear();
+                                restartedFromZeroOnFallback = true;
+                            }
+
+                            long? declaredLength = isCompressed ? null : response.Metadata.ContentLength;
+                            string? persistStrongETag = isCompressed ? null : responseStrongETag;
+                            bool allowCheckpointing = request.AllowRangeResume && !isCompressed;
+
+                            (long written, long finalOffset, long nextVersion) = await StreamResponseToStagingAsync(
+                                response.Body,
+                                stagingPath,
+                                startOffset: 0,
+                                truncateExisting: true,
+                                request,
+                                persistStrongETag,
+                                declaredLength,
+                                chunkHashes,
+                                checkpointVersion,
+                                allowCheckpointing,
+                                () =>
+                                {
+                                    persistedCheckpointInThisAttempt = true;
+                                    hasOwnedCheckpoint = true;
+                                },
+                                ct).ConfigureAwait(false);
+
+                            checkpointVersion = nextVersion;
+                            bytesWrittenThisCall += written;
+                            totalFileLength = finalOffset;
+                            finalETag = isCompressed ? null : responseETag;
+
+                            // Release HTTP response, socket, and HTTP permit IMMEDIATELY after reading body —
+                            // BEFORE SHA-256 verification, IObjectStore upload, and DB catalog commit!
+                            await DisposeResponseOnceAsync().ConfigureAwait(false);
+
+                            if (declaredLength.HasValue && totalFileLength != declaredLength.Value)
+                            {
+                                throw new IOException(
+                                    $"Truncated response body for '{request.AssetKey}': expected {declaredLength.Value} bytes, got {totalFileLength}.");
+                            }
+
+                            completedBodyTransfer = true;
+                            break;
+                        }
+
+                        // 4. Handle HTTP 206 Partial Content
+                        if (finalStatusCode == (int)HttpStatusCode.PartialContent)
+                        {
+                            if (currentResumeOffset <= 0)
+                            {
+                                await DisposeResponseOnceAsync().ConfigureAwait(false);
+                                throw new IOException($"Unexpected HTTP 206 Partial Content without Range request for '{request.AssetKey}'.");
+                            }
+
+                            string? contentRangeRaw = TryGetHeader(response.Metadata.Headers, "Content-Range");
+                            if (isCompressed ||
+                                !TryValidatePartialResponse(
+                                    contentRangeRaw,
+                                    currentResumeOffset,
+                                    expectedTotalLength,
+                                    expectedStrongETag,
+                                    responseETag,
+                                    response.Metadata.ContentLength,
+                                    out long? rangeTotalLength))
+                            {
+                                // R09: Compressed 206, Content-Range mismatch, '*' unknown length, or ETag rotation — NEVER splice!
+                                await DisposeResponseOnceAsync().ConfigureAwait(false);
+                                TryDeleteFile(stagingPath);
+                                if (resumedSourcePath is not null)
+                                {
+                                    TryDeleteFile(resumedSourcePath);
+                                    resumedSourcePath = null;
+                                }
+
+                                await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, checkpointVersion, ct).ConfigureAwait(false);
+                                persistedCheckpointInThisAttempt = false;
+                                resumeFromOffset = 0;
+                                checkpointVersion = 0;
+                                hasOwnedCheckpoint = false;
+                                expectedStrongETag = null;
+                                expectedTotalLength = null;
+                                chunkHashes.Clear();
+                                restartedFromZeroOnFallback = true;
+                                break;
+                            }
+
+                            resumedFromCheckpoint = true;
+                            long? effectiveTotalLength = rangeTotalLength ?? expectedTotalLength;
+
+                            (long written, long finalOffset, long nextVersion) = await StreamResponseToStagingAsync(
+                                response.Body,
+                                stagingPath,
+                                startOffset: currentResumeOffset,
+                                truncateExisting: false,
+                                request,
+                                responseStrongETag ?? expectedStrongETag,
+                                effectiveTotalLength,
+                                chunkHashes,
+                                checkpointVersion,
+                                allowCheckpointing: request.AllowRangeResume,
+                                () =>
+                                {
+                                    persistedCheckpointInThisAttempt = true;
+                                    hasOwnedCheckpoint = true;
+                                },
+                                ct).ConfigureAwait(false);
+
+                            checkpointVersion = nextVersion;
+                            bytesWrittenThisCall += written;
+                            totalFileLength = finalOffset;
+                            finalETag = responseETag ?? expectedStrongETag;
+
+                            // Release HTTP response, socket, and HTTP permit BEFORE hashing/upload/DB commit!
+                            await DisposeResponseOnceAsync().ConfigureAwait(false);
+
+                            if (effectiveTotalLength.HasValue && totalFileLength != effectiveTotalLength.Value)
+                            {
+                                throw new IOException(
+                                    $"Resumed download incomplete for '{request.AssetKey}': expected total {effectiveTotalLength.Value} bytes, got {totalFileLength}.");
+                            }
+
+                            completedBodyTransfer = true;
+                            break;
+                        }
+
+                        await DisposeResponseOnceAsync().ConfigureAwait(false);
                         throw new HttpRequestException(
-                            $"Asset request returned HTTP 416 Range Not Satisfiable at offset 0 for '{request.AssetKey}'.",
+                            $"Asset download failed with HTTP {finalStatusCode} for '{request.AssetKey}'.",
                             inner: null,
-                            HttpStatusCode.RequestedRangeNotSatisfiable);
+                            (HttpStatusCode)finalStatusCode);
                     }
-
-                    // 3. Handle HTTP 200 OK
-                    if (finalStatusCode == (int)HttpStatusCode.OK)
+                    finally
                     {
-                        if (currentResumeOffset > 0)
-                        {
-                            // R09: Server ignored Range and returned 200 OK — NEVER append to existing partial file!
-                            TryDeleteFile(stagingPath);
-                            await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
-                            resumeFromOffset = 0;
-                            checkpointVersion = 0;
-                            expectedStrongETag = null;
-                            expectedTotalLength = null;
-                            chunkHashes.Clear();
-                            restartedFromZeroOnFallback = true;
-                        }
-
-                        long? declaredLength = isCompressed ? null : response.Metadata.ContentLength;
-                        string? persistStrongETag = isCompressed ? null : responseStrongETag;
-                        bool allowCheckpointing = request.AllowRangeResume && !isCompressed;
-
-                        (long written, long finalOffset, long nextVersion) = await StreamResponseToStagingAsync(
-                            response.Body,
-                            stagingPath,
-                            startOffset: 0,
-                            truncateExisting: true,
-                            request,
-                            persistStrongETag,
-                            declaredLength,
-                            chunkHashes,
-                            checkpointVersion,
-                            allowCheckpointing,
-                            ct).ConfigureAwait(false);
-
-                        checkpointVersion = nextVersion;
-                        bytesWrittenThisCall += written;
-                        totalFileLength = finalOffset;
-                        finalETag = isCompressed ? null : responseETag;
-
-                        // Release HTTP response, socket, and HTTP permit IMMEDIATELY after reading body —
-                        // BEFORE SHA-256 verification, IObjectStore upload, and DB catalog commit!
                         await DisposeResponseOnceAsync().ConfigureAwait(false);
-
-                        if (declaredLength.HasValue && totalFileLength != declaredLength.Value)
-                        {
-                            throw new IOException(
-                                $"Truncated response body for '{request.AssetKey}': expected {declaredLength.Value} bytes, got {totalFileLength}.");
-                        }
-
-                        completedBodyTransfer = true;
-                        break;
                     }
-
-                    // 4. Handle HTTP 206 Partial Content
-                    if (finalStatusCode == (int)HttpStatusCode.PartialContent)
-                    {
-                        if (currentResumeOffset <= 0)
-                        {
-                            await DisposeResponseOnceAsync().ConfigureAwait(false);
-                            throw new IOException($"Unexpected HTTP 206 Partial Content without Range request for '{request.AssetKey}'.");
-                        }
-
-                        string? contentRangeRaw = TryGetHeader(response.Metadata.Headers, "Content-Range");
-                        if (isCompressed ||
-                            !TryValidatePartialResponse(
-                                contentRangeRaw,
-                                currentResumeOffset,
-                                expectedTotalLength,
-                                expectedStrongETag,
-                                responseETag,
-                                response.Metadata.ContentLength,
-                                out long? rangeTotalLength))
-                        {
-                            // R09: Compressed 206, Content-Range mismatch, '*' unknown length, or ETag rotation — NEVER splice!
-                            await DisposeResponseOnceAsync().ConfigureAwait(false);
-                            TryDeleteFile(stagingPath);
-                            await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
-                            resumeFromOffset = 0;
-                            checkpointVersion = 0;
-                            expectedStrongETag = null;
-                            expectedTotalLength = null;
-                            chunkHashes.Clear();
-                            restartedFromZeroOnFallback = true;
-                            break;
-                        }
-
-                        resumedFromCheckpoint = true;
-                        long? effectiveTotalLength = rangeTotalLength ?? expectedTotalLength;
-
-                        (long written, long finalOffset, long nextVersion) = await StreamResponseToStagingAsync(
-                            response.Body,
-                            stagingPath,
-                            startOffset: currentResumeOffset,
-                            truncateExisting: false,
-                            request,
-                            responseStrongETag ?? expectedStrongETag,
-                            effectiveTotalLength,
-                            chunkHashes,
-                            checkpointVersion,
-                            allowCheckpointing: request.AllowRangeResume,
-                            ct).ConfigureAwait(false);
-
-                        checkpointVersion = nextVersion;
-                        bytesWrittenThisCall += written;
-                        totalFileLength = finalOffset;
-                        finalETag = responseETag ?? expectedStrongETag;
-
-                        // Release HTTP response, socket, and HTTP permit BEFORE hashing/upload/DB commit!
-                        await DisposeResponseOnceAsync().ConfigureAwait(false);
-
-                        if (effectiveTotalLength.HasValue && totalFileLength != effectiveTotalLength.Value)
-                        {
-                            throw new IOException(
-                                $"Resumed download incomplete for '{request.AssetKey}': expected total {effectiveTotalLength.Value} bytes, got {totalFileLength}.");
-                        }
-
-                        completedBodyTransfer = true;
-                        break;
-                    }
-
-                    await DisposeResponseOnceAsync().ConfigureAwait(false);
-                    throw new HttpRequestException(
-                        $"Asset download failed with HTTP {finalStatusCode} for '{request.AssetKey}'.",
-                        inner: null,
-                        (HttpStatusCode)finalStatusCode);
-                }
-                finally
-                {
-                    await DisposeResponseOnceAsync().ConfigureAwait(false);
                 }
             }
-        }
 
-        if (!completedBodyTransfer)
-        {
-            throw new IOException($"Asset download exceeded maximum restart attempts for '{request.AssetKey}'.");
-        }
-
-        // Compute authoritative full-file SHA-256 directly from the flushed staging file (HTTP permit is already released!).
-        AssetId actualDigest = await ComputeFileSha256Async(stagingPath, ct).ConfigureAwait(false);
-        if (request.ExpectedDigest.HasValue && actualDigest != request.ExpectedDigest.Value)
-        {
-            TryDeleteFile(stagingPath);
-            await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
-            throw new InvalidDataException(
-                $"Asset SHA-256 verification failed for '{request.AssetKey}': expected {request.ExpectedDigest.Value}, got {actualDigest}.");
-        }
-
-        string casKey = useTenantPrefixCasLayout
-            ? FormatTenantCasObjectKey(request.TenantId, actualDigest)
-            : FormatCasObjectKey(request.TenantId, actualDigest);
-
-        // Tenant-scoped CAS check + staging-before-DB-commit (§11.2 & §12.5.2).
-        AssetObjectRecord? existingCasObj = await _catalogStore
-            .FindObjectByDigestAsync(request.TenantId, actualDigest, ct)
-            .ConfigureAwait(false);
-
-        bool deduplicatedByCas = false;
-        ObjectMetadata? headMeta = null;
-        if (existingCasObj is not null &&
-            string.Equals(existingCasObj.Bucket, bucket, StringComparison.Ordinal) &&
-            string.Equals(existingCasObj.ObjectKey, casKey, StringComparison.Ordinal))
-        {
-            headMeta = await _objectStore.HeadAsync(bucket, casKey, ct).ConfigureAwait(false);
-            if (headMeta is not null && headMeta.LengthBytes == totalFileLength)
+            if (!completedBodyTransfer)
             {
-                deduplicatedByCas = true;
+                throw new IOException($"Asset download exceeded maximum restart attempts for '{request.AssetKey}'.");
             }
-        }
 
-        if (!deduplicatedByCas)
-        {
-            await using FileStream uploadStream = new(
-                stagingPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                _options.StreamChunkSizeBytes,
-                FileOptions.Asynchronous);
+            // Compute authoritative full-file SHA-256 directly from the flushed staging file (HTTP permit is already released!).
+            AssetId actualDigest = await ComputeFileSha256Async(stagingPath, ct).ConfigureAwait(false);
+            if (request.ExpectedDigest.HasValue && actualDigest != request.ExpectedDigest.Value)
+            {
+                persistedCheckpointInThisAttempt = false;
+                TryDeleteFile(stagingPath);
+                if (resumedSourcePath is not null)
+                {
+                    TryDeleteFile(resumedSourcePath);
+                    resumedSourcePath = null;
+                }
 
-            headMeta = await _objectStore.PutAsync(
+                if (hasOwnedCheckpoint)
+                {
+                    await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, checkpointVersion, ct).ConfigureAwait(false);
+                    hasOwnedCheckpoint = false;
+                }
+                throw new InvalidDataException(
+                    $"Asset SHA-256 verification failed for '{request.AssetKey}': expected {request.ExpectedDigest.Value}, got {actualDigest}.");
+            }
+
+            string casKey = FormatTenantCasObjectKey(request.TenantId, actualDigest);
+
+            // Tenant-scoped CAS check + staging-before-DB-commit (§11.2 & §12.5.2).
+            AssetObjectRecord? existingCasObj = await _catalogStore
+                .FindObjectByDigestAsync(request.TenantId, actualDigest, ct)
+                .ConfigureAwait(false);
+
+            bool deduplicatedByCas = false;
+            ObjectMetadata? headMeta = null;
+            if (existingCasObj is not null &&
+                string.Equals(existingCasObj.Bucket, bucket, StringComparison.Ordinal) &&
+                string.Equals(existingCasObj.ObjectKey, casKey, StringComparison.Ordinal))
+            {
+                headMeta = await _objectStore.HeadAsync(bucket, casKey, ct).ConfigureAwait(false);
+                if (headMeta is not null && headMeta.LengthBytes == totalFileLength)
+                {
+                    deduplicatedByCas = true;
+                }
+            }
+
+            if (!deduplicatedByCas)
+            {
+                await using FileStream uploadStream = new(
+                    stagingPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    _options.StreamChunkSizeBytes,
+                    FileOptions.Asynchronous);
+
+                headMeta = await _objectStore.PutAsync(
+                    bucket,
+                    casKey,
+                    uploadStream,
+                    contentType,
+                    expectedDigest: actualDigest,
+                    ct).ConfigureAwait(false);
+            }
+
+            completedSuccessfully = true;
+            TryDeleteFile(stagingPath);
+            if (resumedSourcePath is not null)
+            {
+                TryDeleteFile(resumedSourcePath);
+            }
+
+            if (hasOwnedCheckpoint)
+            {
+                await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, checkpointVersion, ct).ConfigureAwait(false);
+                hasOwnedCheckpoint = false;
+            }
+
+            return new StagedTransferResult(
+                actualDigest,
                 bucket,
                 casKey,
-                uploadStream,
+                totalFileLength,
                 contentType,
-                expectedDigest: actualDigest,
-                ct).ConfigureAwait(false);
+                finalETag,
+                headMeta?.VersionId,
+                deduplicatedByCas,
+                resumedFromCheckpoint,
+                restartedFromZeroOnFallback,
+                finalStatusCode,
+                bytesWrittenThisCall,
+                ReusedFromNotModified: false);
         }
-
-        TryDeleteFile(stagingPath);
-        await _catalogStore.DeleteCheckpointAsync(request.TenantId, request.AssetKey, ct).ConfigureAwait(false);
-
-        return new StagedTransferResult(
-            actualDigest,
-            bucket,
-            casKey,
-            totalFileLength,
-            contentType,
-            finalETag,
-            headMeta?.VersionId,
-            deduplicatedByCas,
-            resumedFromCheckpoint,
-            restartedFromZeroOnFallback,
-            finalStatusCode,
-            bytesWrittenThisCall,
-            ReusedFromNotModified: false);
+        finally
+        {
+            if (completedSuccessfully || !persistedCheckpointInThisAttempt)
+            {
+                TryDeleteFile(stagingPath);
+            }
+        }
     }
 
     private sealed record StagedTransferResult(
@@ -795,58 +867,61 @@ public sealed class AssetEngine
         bool stripConditionalHeaders,
         CancellationToken ct)
     {
-        return _requestExecutor.ExecuteAsync(
-            execCtx,
-            hopTarget,
-            builder =>
+        Dictionary<string, IReadOnlyList<string>> headers = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string name, IReadOnlyList<string> values) in sourceHeaders)
+        {
+            if (name.Equals("Range", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("If-Range", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase))
             {
-                builder.WithMethod(method)
-                    .WithUri(targetUri.OriginalString)
-                    .WithBody(string.Equals(method, baseRequest.Method, StringComparison.OrdinalIgnoreCase)
-                        ? baseRequest.Body
-                        : RequestBodySpec.Empty)
-                    .WithResponseMode(ResponseMode.Stream)
-                    .WithIdempotency(baseRequest.Idempotency)
-                    .WithTimeout(baseRequest.Timeout)
-                    .WithRetryPolicy(baseRequest.RetryPolicy)
-                    .WithDedupPolicy(baseRequest.DedupPolicy)
-                    .WithSessionAffinity(baseRequest.SessionAffinityKey);
+                continue;
+            }
 
-                foreach ((string name, IReadOnlyList<string> values) in sourceHeaders)
-                {
-                    if (name.Equals("Range", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("If-Range", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
+            if (stripConditionalHeaders &&
+                (name.Equals("If-None-Match", StringComparison.OrdinalIgnoreCase) ||
+                 name.Equals("If-Modified-Since", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
 
-                    if (stripConditionalHeaders &&
-                        (name.Equals("If-None-Match", StringComparison.OrdinalIgnoreCase) ||
-                         name.Equals("If-Modified-Since", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        continue;
-                    }
+            if (values.Count > 0)
+            {
+                headers[name] = values.ToArray();
+            }
+        }
 
-                    if (values.Count > 0)
-                    {
-                        builder.WithHeader(name, values[0]);
-                    }
-                }
+        // Always request uncompressed identity bytes for deterministic asset hashing and exact Range offsets.
+        headers["Accept-Encoding"] = ["identity"];
 
-                // Always request uncompressed identity bytes for deterministic asset hashing and exact Range offsets.
-                builder.WithHeader("Accept-Encoding", "identity");
+        if (resumeFromOffset > 0)
+        {
+            headers["Range"] = [string.Create(CultureInfo.InvariantCulture, $"bytes={resumeFromOffset}-")];
+            if (!string.IsNullOrWhiteSpace(strongETag))
+            {
+                headers["If-Range"] = [strongETag];
+            }
+        }
 
-                if (resumeFromOffset > 0)
-                {
-                    builder.WithHeader("Range", string.Create(CultureInfo.InvariantCulture, $"bytes={resumeFromOffset}-"));
-                    if (!string.IsNullOrWhiteSpace(strongETag))
-                    {
-                        builder.WithHeader("If-Range", strongETag);
-                    }
-                }
-            },
-            ct);
+        RequestSpec hopSpec = new(
+            method,
+            targetUri,
+            hopTarget,
+            headers,
+            string.Equals(method, baseRequest.Method, StringComparison.OrdinalIgnoreCase)
+                ? baseRequest.Body
+                : RequestBodySpec.Empty,
+            ResponseMode.Stream,
+            baseRequest.Idempotency,
+            baseRequest.Timeout,
+            baseRequest.RetryPolicy,
+            baseRequest.DedupPolicy,
+            baseRequest.HandlerId,
+            baseRequest.SessionAffinityKey,
+            baseRequest.Priority,
+            baseRequest.DueAtUtc,
+            baseRequest.DeadlineUtc);
+
+        return _requestExecutor.ExecuteAsync(execCtx, hopSpec, ct);
     }
 
     private async ValueTask<(long WrittenBytes, long FinalOffset, long CheckpointVersion)> StreamResponseToStagingAsync(
@@ -860,6 +935,7 @@ public sealed class AssetEngine
         List<string> chunkHashes,
         long checkpointVersion,
         bool allowCheckpointing,
+        Action onCheckpointPersisted,
         CancellationToken ct)
     {
         await using Stream stream = body.Kind switch
@@ -932,6 +1008,7 @@ public sealed class AssetEngine
                             chunkHashes,
                             checkpointVersion,
                             ct).ConfigureAwait(false);
+                        onCheckpointPersisted();
                     }
                 }
             }
@@ -958,6 +1035,7 @@ public sealed class AssetEngine
                         chunkHashes,
                         checkpointVersion,
                         ct).ConfigureAwait(false);
+                    onCheckpointPersisted();
                 }
             }
 
@@ -1103,74 +1181,6 @@ public sealed class AssetEngine
         return true;
     }
 
-    private static async ValueTask<bool> VerifyChunkHashesPrefixAsync(
-        string stagingPath,
-        AssetDownloadCheckpoint checkpoint,
-        CancellationToken ct)
-    {
-        if (checkpoint.FlushedBytes == 0)
-        {
-            return true;
-        }
-
-        if (checkpoint.PartialChunkHashes is null || checkpoint.PartialChunkHashes.Count == 0)
-        {
-            return false;
-        }
-
-        using SafeFileHandle handle = File.OpenHandle(
-            stagingPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            FileOptions.Asynchronous);
-
-        byte[] buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
-        try
-        {
-            long expectedOffset = 0;
-            for (int i = 0; i < checkpoint.PartialChunkHashes.Count; i++)
-            {
-                if (!TryParseChunkHashEntry(checkpoint.PartialChunkHashes[i], out long offset, out long length, out string expectedSha) ||
-                    offset != expectedOffset)
-                {
-                    return false;
-                }
-
-                using IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                long remaining = length;
-                long pos = offset;
-                while (remaining > 0)
-                {
-                    int toRead = (int)Math.Min(buf.Length, remaining);
-                    int read = await RandomAccess.ReadAsync(handle, buf.AsMemory(0, toRead), pos, ct).ConfigureAwait(false);
-                    if (read == 0)
-                    {
-                        return false;
-                    }
-
-                    hasher.AppendData(buf, 0, read);
-                    pos += read;
-                    remaining -= read;
-                }
-
-                string actualSha = Convert.ToHexStringLower(hasher.GetHashAndReset());
-                if (!FixedTimeEqualsAscii(expectedSha, actualSha))
-                {
-                    return false;
-                }
-
-                expectedOffset += length;
-            }
-
-            return expectedOffset == checkpoint.FlushedBytes;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buf);
-        }
-    }
-
     private static bool FixedTimeEqualsAscii(string expected, string actual)
     {
         byte[] e = Encoding.ASCII.GetBytes(expected);
@@ -1243,7 +1253,7 @@ public sealed class AssetEngine
             throw new UnauthorizedAccessException("Protocol-relative redirect Location header is blocked by SSRF policy.");
         }
 
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absolute))
+        if (!trimmed.StartsWith('/') && Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absolute))
         {
             return absolute;
         }
@@ -1337,12 +1347,21 @@ public sealed class AssetEngine
         IPAddress[] addresses;
         try
         {
-            addresses = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            addresses = _options.DnsResolver is not null
+                ? await _options.DnsResolver(host, ct).ConfigureAwait(false)
+                : await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
         }
-        catch (SocketException)
+        catch (SocketException ex)
         {
-            // Let downstream transport / test stubs handle synthetic non-DNS hostnames if not an IP/localhost.
-            return;
+            throw new UnauthorizedAccessException(
+                $"DNS resolution failed for asset host '{host}'; blocked by SSRF fail-closed policy.",
+                ex);
+        }
+
+        if (addresses.Length == 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"DNS resolution returned no addresses for asset host '{host}'; blocked by SSRF fail-closed policy.");
         }
 
         foreach (IPAddress address in addresses)
@@ -1440,11 +1459,185 @@ public sealed class AssetEngine
         return null;
     }
 
-    private string GetStagingFilePath(TenantId tenantId, string assetKey)
+    private (string TenantDir, string KeyHash, string UniqueStagingPath) AllocateUniqueStagingFilePath(
+        TenantId tenantId,
+        string assetKey)
     {
         string tenantHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(tenantId.Value)))[..16];
         string keyHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(assetKey)));
-        return Path.Combine(_options.StagingDirectory, tenantHash, $"{keyHash}.part");
+        string tenantDir = Path.Combine(_options.StagingDirectory, tenantHash);
+        string uniquePath = Path.Combine(tenantDir, $"{keyHash}.{Guid.NewGuid():N}.part");
+        return (tenantDir, keyHash, uniquePath);
+    }
+
+    private static async ValueTask<(bool Restored, string? MatchedSourcePath, string? TamperedLegacyPath)> TryRestoreVerifiedCheckpointPrefixAsync(
+        string tenantStagingDir,
+        string keyHash,
+        string targetAttemptPath,
+        AssetDownloadCheckpoint checkpoint,
+        CancellationToken ct)
+    {
+        List<string> candidates = [];
+        string legacyPath = Path.Combine(tenantStagingDir, $"{keyHash}.part");
+        if (File.Exists(legacyPath))
+        {
+            candidates.Add(legacyPath);
+        }
+
+        try
+        {
+            string[] attemptFiles = Directory.GetFiles(tenantStagingDir, $"{keyHash}.*.part", SearchOption.TopDirectoryOnly);
+            Array.Sort(attemptFiles, static (a, b) => File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a)));
+            foreach (string path in attemptFiles)
+            {
+                if (!string.Equals(path, targetAttemptPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidates.Add(path);
+                }
+            }
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+
+        string? tamperedLegacyPath = null;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string candidate = candidates[i];
+            try
+            {
+                using SafeFileHandle srcHandle = File.OpenHandle(
+                    candidate,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    FileOptions.Asynchronous);
+
+                if (RandomAccess.GetLength(srcHandle) < checkpoint.FlushedBytes)
+                {
+                    continue;
+                }
+
+                if (!await VerifyChunkHashesPrefixAsync(srcHandle, checkpoint, ct).ConfigureAwait(false))
+                {
+                    if (string.Equals(candidate, legacyPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        tamperedLegacyPath = legacyPath;
+                    }
+
+                    continue;
+                }
+
+                using SafeFileHandle dstHandle = File.OpenHandle(
+                    targetAttemptPath,
+                    FileMode.Create,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    FileOptions.Asynchronous | FileOptions.RandomAccess);
+
+                byte[] buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
+                try
+                {
+                    long copied = 0;
+                    while (copied < checkpoint.FlushedBytes)
+                    {
+                        int toRead = (int)Math.Min(buf.Length, checkpoint.FlushedBytes - copied);
+                        int read = await RandomAccess.ReadAsync(srcHandle, buf.AsMemory(0, toRead), copied, ct).ConfigureAwait(false);
+                        if (read == 0)
+                        {
+                            break;
+                        }
+
+                        await RandomAccess.WriteAsync(dstHandle, buf.AsMemory(0, read), copied, ct).ConfigureAwait(false);
+                        copied += read;
+                    }
+
+                    if (copied == checkpoint.FlushedBytes)
+                    {
+                        RandomAccess.FlushToDisk(dstHandle);
+                        return (true, candidate, null);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buf);
+                }
+
+                TryDeleteFile(targetAttemptPath);
+            }
+            catch (IOException)
+            {
+                // Candidate is locked by an active concurrent attempt or was removed; skip cleanly.
+                TryDeleteFile(targetAttemptPath);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                TryDeleteFile(targetAttemptPath);
+            }
+        }
+
+        return (false, null, tamperedLegacyPath);
+    }
+
+    private static async ValueTask<bool> VerifyChunkHashesPrefixAsync(
+        SafeFileHandle handle,
+        AssetDownloadCheckpoint checkpoint,
+        CancellationToken ct)
+    {
+        if (checkpoint.FlushedBytes == 0)
+        {
+            return true;
+        }
+
+        if (checkpoint.PartialChunkHashes is null || checkpoint.PartialChunkHashes.Count == 0)
+        {
+            return false;
+        }
+
+        byte[] buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            long expectedOffset = 0;
+            for (int i = 0; i < checkpoint.PartialChunkHashes.Count; i++)
+            {
+                if (!TryParseChunkHashEntry(checkpoint.PartialChunkHashes[i], out long offset, out long length, out string expectedSha) ||
+                    offset != expectedOffset)
+                {
+                    return false;
+                }
+
+                using IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                long remaining = length;
+                long pos = offset;
+                while (remaining > 0)
+                {
+                    int toRead = (int)Math.Min(buf.Length, remaining);
+                    int read = await RandomAccess.ReadAsync(handle, buf.AsMemory(0, toRead), pos, ct).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        return false;
+                    }
+
+                    hasher.AppendData(buf, 0, read);
+                    pos += read;
+                    remaining -= read;
+                }
+
+                string actualSha = Convert.ToHexStringLower(hasher.GetHashAndReset());
+                if (!FixedTimeEqualsAscii(expectedSha, actualSha))
+                {
+                    return false;
+                }
+
+                expectedOffset += length;
+            }
+
+            return expectedOffset == checkpoint.FlushedBytes;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
     }
 
     private static async ValueTask<AssetId> ComputeFileSha256Async(string path, CancellationToken ct)

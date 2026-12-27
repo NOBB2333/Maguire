@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
@@ -17,7 +18,29 @@ internal static class StjCollectibleCacheEvictor
     private static readonly Lock InitGate = new();
     private static Action<AssemblyLoadContext>? _targetedEvictor;
     private static Action? _fallbackMemberAccessorClear;
+    private static long _fallbackClearCount;
+    private static int _fallbackWarningEmitted;
     private static bool _initialized;
+
+    /// <summary>
+    /// Gets whether targeted per-ALC dictionary eviction was successfully bound via reflection.
+    /// </summary>
+    internal static bool IsUsingTargetedEviction => Volatile.Read(ref _initialized) && _targetedEvictor is not null;
+
+    /// <summary>
+    /// Gets whether initialization fell back to global <c>MemberAccessor.Clear()</c> because STJ internals changed.
+    /// </summary>
+    internal static bool IsUsingFallbackClear => Volatile.Read(ref _initialized) && _targetedEvictor is null;
+
+    /// <summary>
+    /// Gets the number of times eviction fell back to global <c>MemberAccessor.Clear()</c>.
+    /// </summary>
+    internal static long FallbackClearCount => Volatile.Read(ref _fallbackClearCount);
+
+    /// <summary>
+    /// Optional diagnostic callback invoked whenever reflection lookup falls back to global cache clear.
+    /// </summary>
+    internal static Action<string>? DiagnosticSink { get; set; }
 
     public static void EvictUnloadedContextEntries(AssemblyLoadContext unloadedContext)
     {
@@ -32,7 +55,13 @@ internal static class StjCollectibleCacheEvictor
         }
 
         // Safe fallback only if a future .NET runtime alters private ReflectionEmitCachingMemberAccessor field layout.
-        _fallbackMemberAccessorClear?.Invoke();
+        if (_fallbackMemberAccessorClear is { } clear)
+        {
+            long count = Interlocked.Increment(ref _fallbackClearCount);
+            EmitFallbackDiagnosticOnce(
+                $"StjCollectibleCacheEvictor fell back to global MemberAccessor.Clear() during ALC unload (invocations={count}).");
+            clear();
+        }
     }
 
     private static void EnsureInitialized()
@@ -74,6 +103,20 @@ internal static class StjCollectibleCacheEvictor
 
             _targetedEvictor = TryBuildTargetedConcurrentDictionaryEvictor(memberAccessorInstance);
             Volatile.Write(ref _initialized, true);
+            if (_targetedEvictor is null)
+            {
+                EmitFallbackDiagnosticOnce(
+                    "StjCollectibleCacheEvictor could not locate System.Text.Json MemberAccessor._cache._cache ConcurrentDictionary; falling back to global MemberAccessor.Clear() on plugin ALC unload.");
+            }
+        }
+    }
+
+    private static void EmitFallbackDiagnosticOnce(string message)
+    {
+        if (Interlocked.CompareExchange(ref _fallbackWarningEmitted, 1, 0) == 0)
+        {
+            Trace.TraceWarning(message);
+            DiagnosticSink?.Invoke(message);
         }
     }
 

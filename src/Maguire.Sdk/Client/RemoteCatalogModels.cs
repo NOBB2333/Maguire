@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Maguire.Sdk.Client;
 
 /// <summary>
@@ -216,6 +218,32 @@ public sealed record RemoteBrowserSessionSnapshot(
     DateTimeOffset? LastCloseErrorAtUtc);
 
 /// <summary>
+/// Per-worker resource and container telemetry summary returned inside <see cref="RemoteResourcesSnapshot"/>.
+/// </summary>
+public sealed record RemoteWorkerResourceTelemetry(
+    string WorkerId,
+    long Incarnation,
+    string State,
+    bool IsStale,
+    DateTimeOffset LastSeenUtc,
+    DateTimeOffset? TelemetryUpdatedAtUtc,
+    int? HttpInUse,
+    int? BrowserSlotsInUse,
+    int BrowserActiveSessions,
+    int? BrowserProcessCount,
+    long? BrowserCrashRestartCount,
+    int DownloadsInUse,
+    long? CurrentWorkerBufferedBytes,
+    long? MaxBufferedBytesPerWorker,
+    RemoteWaiterMetrics? HttpWaiters,
+    RemoteWaiterMetrics? ByteWaiters,
+    string? PrimaryWaitCondition,
+    long? CgroupMemoryBytes,
+    long? CgroupMemoryLimitBytes,
+    long? ChildProcessTreeRssBytes,
+    bool IsTelemetryStale = false);
+
+/// <summary>
 /// Read-only resource snapshot returned by <c>GET /v1/resources/snapshot</c> (<c>F03</c>).
 /// </summary>
 public sealed record RemoteResourcesSnapshot(
@@ -232,7 +260,14 @@ public sealed record RemoteResourcesSnapshot(
     IReadOnlyList<RemoteStageResourceSnapshot> Stages,
     RemoteBrowserSessionSnapshot? BrowserSessions,
     RemoteWaiterMetrics? HttpWaiters,
-    RemoteWaiterMetrics? ByteWaiters);
+    RemoteWaiterMetrics? ByteWaiters,
+    IReadOnlyList<RemoteWorkerResourceTelemetry>? Workers = null,
+    int? TotalBrowserProcessCount = null,
+    long? TotalBrowserCrashRestartCount = null,
+    int? TotalDownloadsInUse = null,
+    long? TotalCgroupMemoryBytes = null,
+    long? TotalCgroupMemoryLimitBytes = null,
+    long? TotalChildProcessTreeRssBytes = null);
 
 /// <summary>
 /// Worker plugin version load/unload diagnostic returned by <c>GET /v1/workers/{id}/activity</c> (<c>F04</c>).
@@ -274,7 +309,10 @@ public sealed record RemoteProcessResourceSample(
     long? GcGen0Delta,
     long? GcGen1Delta,
     long? GcGen2Delta,
-    bool IsStale);
+    bool IsStale,
+    long? CgroupMemoryBytes = null,
+    long? CgroupMemoryLimitBytes = null,
+    long? ChildProcessTreeRssBytes = null);
 
 /// <summary>
 /// Local staging volume sample returned inside <see cref="RemoteWorkerActivityResponse"/> (<c>M01</c>).
@@ -318,7 +356,20 @@ public sealed record RemoteWorkerActivityResponse(
     IReadOnlyList<RemoteWorkerPluginStatus> Plugins,
     RemoteProcessResourceSample? ProcessSample,
     RemoteLocalVolumeSample? VolumeSample,
-    RemoteHostHardwareSample? HardwareSample);
+    RemoteHostHardwareSample? HardwareSample,
+    int? HttpInUse = null,
+    int? BrowserSlotsInUse = null,
+    int? BrowserProcessCount = null,
+    long? BrowserCrashRestartCount = null,
+    long? CurrentWorkerBufferedBytes = null,
+    long? MaxBufferedBytesPerWorker = null,
+    RemoteWaiterMetrics? HttpWaiters = null,
+    RemoteWaiterMetrics? ByteWaiters = null,
+    string? PrimaryWaitCondition = null,
+    long? CgroupMemoryBytes = null,
+    long? CgroupMemoryLimitBytes = null,
+    long? ChildProcessTreeRssBytes = null,
+    bool IsTelemetryStale = false);
 
 /// <summary>
 /// Per-worker contribution row returned inside <see cref="RemoteRunWorkersResponse"/> (<c>F04</c>).
@@ -433,7 +484,7 @@ public sealed class RemoteAssetContentStream : IAsyncDisposable, IDisposable
 }
 
 /// <summary>
-/// Registered Spider package version receipt returned by <c>POST /v1/packages/uploads</c> (<c>F06</c>).
+/// Registered Spider package version receipt returned by <c>POST /v1/packages/uploads</c> and <c>POST /v1/spiders</c> (<c>F06</c>).
 /// </summary>
 public sealed record RemoteSpiderVersionInfo(
     string PackageId,
@@ -445,3 +496,382 @@ public sealed record RemoteSpiderVersionInfo(
     bool IsDefaultActive,
     long Revision,
     DateTimeOffset UpdatedAtUtc);
+
+/// <summary>
+/// Result of activating, draining, or unloading a Spider plugin version.
+/// </summary>
+public sealed record RemoteSpiderVersionControlResult(
+    string OperationId,
+    string Status,
+    string? PackageId = null,
+    string? Version = null,
+    string? ContentHash = null,
+    string? State = null,
+    bool? IsDefaultActive = null,
+    long? Revision = null,
+    string? TargetState = null);
+
+/// <summary>
+/// Single task projection row returned by <c>GET /v1/runs/{id}/tasks</c>.
+/// </summary>
+public sealed record RemoteRunTaskItem(
+    string TaskId,
+    string RunId,
+    string State,
+    long AttemptEpoch,
+    string Kind,
+    string TargetName,
+    string? BusinessKey,
+    string SourceId,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset UpdatedAtUtc);
+
+/// <summary>
+/// Keyset-paged response returned by <c>GET /v1/runs/{id}/tasks</c>.
+/// </summary>
+public sealed record RemoteRunTasksPage(
+    IReadOnlyList<RemoteRunTaskItem> Items,
+    string? NextCursor,
+    bool HasMore);
+
+/// <summary>
+/// Resource quota policy snapshot returned by <c>GET</c> and <c>PATCH /v1/resource-policies/{scope}/{id}</c>.
+/// </summary>
+public sealed record RemoteResourcePolicy(
+    string Scope,
+    string ScopeId,
+    long PolicyRevision,
+    int MaxConcurrency,
+    double? MaxRequestsPerSecond,
+    long? MaxBufferedBytes,
+    string EnforcementState,
+    int ActiveConcurrency,
+    int FrozenConcurrency,
+    int? AvailableConcurrency = null,
+    double? AvailableRateTokens = null);
+
+/// <summary>
+/// Request payload for <see cref="RemoteMaguireClient.CreatePlanAsync"/> (<c>POST /v1/plans</c>).
+/// </summary>
+public sealed record RemoteCreatePlanRequest(
+    string PlanId,
+    string SpiderId,
+    string? TenantId = null,
+    string? SolutionId = null,
+    string? CronExpression = null,
+    long? IntervalMs = null,
+    DateTimeOffset? OneShotAtUtc = null,
+    string TimeZoneId = "UTC",
+    bool Enabled = true,
+    string? MisfirePolicy = null,
+    string? OverlapPolicy = null,
+    int MaxCatchUpCount = 5,
+    string? IdempotencyPrefix = null,
+    string? TargetOperation = null,
+    object? Input = null,
+    string? SourceId = null,
+    string? AuthorizationScope = null,
+    bool SealInput = true,
+    string? SpiderVersion = null);
+
+/// <summary>
+/// Request payload for <see cref="RemoteMaguireClient.PatchPlanAsync"/> (<c>PATCH /v1/plans/{id}</c>).
+/// </summary>
+public sealed record RemotePatchPlanRequest(
+    bool? Enabled = null,
+    string? CronExpression = null,
+    long? IntervalMs = null,
+    string? TimeZoneId = null,
+    string? MisfirePolicy = null,
+    string? OverlapPolicy = null);
+
+/// <summary>
+/// Manual trigger receipt returned by <c>POST /v1/plans/{id}/trigger</c>.
+/// </summary>
+public sealed record RemotePlanTriggerResult(
+    string PlanId,
+    string FireId,
+    DateTimeOffset ScheduledAtUtc,
+    DateTimeOffset ActualTriggeredAtUtc,
+    string Status,
+    string? Reason,
+    string? RunId,
+    string? ReplacedRunId,
+    DateTimeOffset? NextFireAtUtc,
+    DateTimeOffset? LastFireAtUtc);
+
+/// <summary>
+/// Cluster worker summary row returned by <c>GET /v1/workers</c>.
+/// </summary>
+public sealed record RemoteWorkerNodeSummary(
+    string WorkerId,
+    long Incarnation,
+    string? Zone,
+    string State,
+    DateTimeOffset LastSeenUtc,
+    long TelemetrySequence);
+
+/// <summary>
+/// Worker drain receipt returned by <c>POST /v1/workers/{id}/drain</c>.
+/// </summary>
+public sealed record RemoteWorkerDrainResult(
+    string WorkerId,
+    long Incarnation,
+    string State,
+    DateTimeOffset LastSeenUtc);
+
+/// <summary>
+/// Cluster partition ownership row returned by <c>GET /v1/partitions</c>.
+/// </summary>
+public sealed record RemotePartitionOwnership(
+    int PartitionId,
+    string OwnerWorkerId,
+    long OwnerEpoch,
+    DateTimeOffset LeaseExpiresAtUtc,
+    string Phase);
+
+/// <summary>
+/// Control plane operation status returned by <c>GET /v1/operations/{id}</c>.
+/// </summary>
+public sealed record RemoteControlOperation(
+    string OperationId,
+    string TenantId,
+    string OperationKind,
+    string TargetId,
+    string Status,
+    string TargetState,
+    long? AppliedRevision,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset? CompletedAtUtc);
+
+/// <summary>
+/// Request payload for <see cref="RemoteMaguireClient.CreateSubscriptionAsync"/> (<c>POST /v1/subscriptions</c>).
+/// </summary>
+public sealed record RemoteCreateSubscriptionRequest(
+    string SubscriptionId,
+    string Kind,
+    string Destination,
+    string? TenantId = null,
+    string? SecretRef = null,
+    string? EventTypeFilter = null,
+    bool IsActive = true);
+
+/// <summary>
+/// Request payload for <see cref="RemoteMaguireClient.PatchSubscriptionAsync"/> (<c>PATCH /v1/subscriptions/{id}</c>).
+/// </summary>
+public sealed record RemotePatchSubscriptionRequest(
+    string? Destination = null,
+    string? SecretRef = null,
+    string? EventTypeFilter = null,
+    bool? IsActive = null);
+
+/// <summary>
+/// Delivery subscription representation returned by <c>/v1/subscriptions</c> endpoints.
+/// </summary>
+public sealed record RemoteSubscription(
+    string SubscriptionId,
+    string TenantId,
+    string Kind,
+    string Destination,
+    string? EventTypeFilter,
+    bool IsActive,
+    DateTimeOffset CreatedAtUtc,
+    string? SecretRef = null);
+
+/// <summary>
+/// Single delivery audit attempt row returned by <c>GET /v1/subscriptions/{id}/deliveries</c>.
+/// </summary>
+public sealed record RemoteDeliveryAttempt(
+    string DeliveryId,
+    string EventId,
+    string SubscriptionId,
+    int AttemptNumber,
+    string Status,
+    DateTimeOffset AttemptedAtUtc,
+    DateTimeOffset? NextRetryAtUtc,
+    string? ErrorMessage);
+
+/// <summary>
+/// Delivery audit response returned by <c>GET /v1/subscriptions/{id}/deliveries</c>.
+/// </summary>
+public sealed record RemoteSubscriptionDeliveriesResponse(
+    string SubscriptionId,
+    IReadOnlyList<RemoteDeliveryAttempt> Items);
+
+/// <summary>
+/// Transactional outbox event row returned by <c>GET /v1/outbox</c>.
+/// </summary>
+public sealed record RemoteOutboxEvent(
+    string EventId,
+    string RunId,
+    string TaskId,
+    string? TenantId,
+    string EventType,
+    string DeliveryState,
+    int Attempts,
+    DateTimeOffset AvailableAtUtc,
+    DateTimeOffset CreatedAtUtc,
+    string? LastError,
+    long ClaimEpoch,
+    JsonElement? Payload);
+
+/// <summary>
+/// Replay confirmation returned by <c>POST /v1/outbox/{eventId}/replay</c>.
+/// </summary>
+public sealed record RemoteOutboxReplayResult(
+    string EventId,
+    bool Replayed,
+    string DeliveryState);
+
+/// <summary>
+/// Single wait-age bucket returned inside <see cref="RemoteWaitAgeHistogram"/>.
+/// </summary>
+public sealed record RemoteWaitAgeBucket(
+    string Label,
+    long LowerBoundMs,
+    long? UpperBoundMs,
+    long Count,
+    long ReadyCount,
+    long RetryWaitCount);
+
+/// <summary>
+/// Wait-age histogram returned by <c>GET /v1/runs/{id}/wait-age-histogram</c> and <c>GET /v1/cluster/wait-age-histogram</c>.
+/// </summary>
+public sealed record RemoteWaitAgeHistogram(
+    string? RunId,
+    DateTimeOffset AsOfUtc,
+    long TotalWaiting,
+    long ReadyCount,
+    long RetryWaitCount,
+    double? OldestWaitingMs,
+    IReadOnlyList<RemoteWaitAgeBucket> Buckets);
+
+/// <summary>
+/// Per-schema committed result rollup inside <see cref="RemoteOutputsSummary"/>.
+/// </summary>
+public sealed record RemoteOutputSchemaSummary(
+    string SchemaId,
+    long RecordCount,
+    long TotalJsonBytes);
+
+/// <summary>
+/// Per-content-type asset storage rollup inside <see cref="RemoteOutputsSummary"/>.
+/// </summary>
+public sealed record RemoteOutputContentTypeSummary(
+    string ContentType,
+    long FileReferenceCount,
+    long DistinctObjectCount,
+    long TotalLogicalBytes,
+    long DeduplicatedPhysicalBytes);
+
+/// <summary>
+/// Unified crawl output &amp; storage summary returned by <c>GET /v1/runs/{id}/outputs/summary</c> and <c>GET /v1/outputs/summary</c>.
+/// </summary>
+public sealed record RemoteOutputsSummary(
+    string? RunId,
+    DateTimeOffset AsOfUtc,
+    long ValidRecordCount,
+    long TotalJsonBytes,
+    IReadOnlyList<RemoteOutputSchemaSummary> BySchemaId,
+    long FileReferenceCount,
+    long DistinctObjectCount,
+    long TotalLogicalBytes,
+    long DeduplicatedPhysicalBytes,
+    long DedupSavingsBytes,
+    IReadOnlyList<RemoteOutputContentTypeSummary> ByContentType);
+
+/// <summary>
+/// Per-worker status cell inside <see cref="RemoteClusterPluginsMatrix"/>.
+/// </summary>
+public sealed record RemoteClusterPluginWorkerCell(
+    string WorkerId,
+    long Incarnation,
+    string WorkerState,
+    bool IsStale,
+    string PluginState,
+    string? SanitizedError,
+    DateTimeOffset? ConfirmedAtUtc,
+    bool IsTelemetryStale = false);
+
+/// <summary>
+/// Package version row inside <see cref="RemoteClusterPluginsMatrix"/>.
+/// </summary>
+public sealed record RemoteClusterPluginMatrixRow(
+    string PackageId,
+    string Version,
+    string ContentHash,
+    IReadOnlyList<string> SpiderIds,
+    string AuthoritativeState,
+    bool IsDefaultActive,
+    long Revision,
+    int LoadedWorkerCount,
+    int ActiveWorkerCount,
+    int FailedWorkerCount,
+    int MissingWorkerCount,
+    IReadOnlyList<RemoteClusterPluginWorkerCell> WorkerStates);
+
+/// <summary>
+/// Worker column inside <see cref="RemoteClusterPluginsMatrix"/>.
+/// </summary>
+public sealed record RemoteClusterPluginMatrixWorker(
+    string WorkerId,
+    long Incarnation,
+    string? Zone,
+    string State,
+    bool IsStale,
+    DateTimeOffset LastSeenUtc,
+    DateTimeOffset? TelemetryUpdatedAtUtc,
+    IReadOnlyList<RemoteWorkerPluginStatus> Plugins,
+    bool IsTelemetryStale = false);
+
+/// <summary>
+/// Cluster-wide Worker x Package/Version matrix returned by <c>GET /v1/cluster/plugins/matrix</c>.
+/// </summary>
+public sealed record RemoteClusterPluginsMatrix(
+    DateTimeOffset AsOfUtc,
+    string Coverage,
+    IReadOnlyList<RemoteClusterPluginMatrixWorker> Workers,
+    IReadOnlyList<RemoteClusterPluginMatrixRow> Versions);
+
+/// <summary>
+/// Isolated remote development session descriptor returned by <c>/v1/dev/sessions</c>.
+/// </summary>
+public sealed record RemoteDevSession(
+    string SessionId,
+    string PackageId,
+    string IsolatedTenantId,
+    string? OwnerTenantId,
+    int MaxConcurrency,
+    long CurrentSequence,
+    string? CurrentVersion,
+    int DeployedCount,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset ExpiresAtUtc);
+
+/// <summary>
+/// Development session deploy receipt returned by <c>POST /v1/dev/sessions/{id}/packages</c>.
+/// </summary>
+public sealed record RemoteDevDeployResult(
+    bool Succeeded,
+    string SessionId,
+    long Sequence,
+    string VersionId,
+    string PackageId,
+    string Version,
+    string ContentHash,
+    IReadOnlyList<string> SpiderIds);
+
+/// <summary>
+/// Development session single-operation invocation result returned by <c>POST /v1/dev/sessions/{id}/invoke</c>.
+/// </summary>
+public sealed record RemoteDevInvokeResult(
+    string SessionId,
+    string VersionId,
+    string RunId,
+    string TaskId,
+    string Outcome,
+    int ResultsCount,
+    int DerivedChildTasksCount,
+    JsonElement? Output,
+    string? ErrorCategory,
+    string? ErrorMessage);

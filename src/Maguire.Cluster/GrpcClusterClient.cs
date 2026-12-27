@@ -625,6 +625,54 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
                 : item.Outcome.CompletedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
         };
 
+        if (item.Outcome.PhaseTimings is { } pt)
+        {
+            if (pt.QueueWaitMs.HasValue)
+            {
+                grpc.QueueWaitMs = pt.QueueWaitMs.Value;
+            }
+
+            if (pt.QuotaWaitMs.HasValue)
+            {
+                grpc.QuotaWaitMs = pt.QuotaWaitMs.Value;
+            }
+
+            if (pt.HttpMs.HasValue)
+            {
+                grpc.HttpMs = pt.HttpMs.Value;
+            }
+
+            if (pt.PlaywrightMs.HasValue)
+            {
+                grpc.PlaywrightMs = pt.PlaywrightMs.Value;
+            }
+
+            if (pt.DownloadMs.HasValue)
+            {
+                grpc.DownloadMs = pt.DownloadMs.Value;
+            }
+
+            if (pt.ParseMs.HasValue)
+            {
+                grpc.ParseMs = pt.ParseMs.Value;
+            }
+
+            if (pt.CommitMs.HasValue)
+            {
+                grpc.CommitMs = pt.CommitMs.Value;
+            }
+
+            if (pt.HttpStatusCode.HasValue)
+            {
+                grpc.HttpStatusCode = pt.HttpStatusCode.Value;
+            }
+
+            if (pt.ResponseBytes.HasValue)
+            {
+                grpc.ResponseBytes = pt.ResponseBytes.Value;
+            }
+        }
+
         foreach (ResultEffect result in item.Outcome.Effects.Results)
         {
             grpc.Results.Add(new ResultEffectGrpc
@@ -681,6 +729,7 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
                 SourceUri = asset.SourceUri ?? string.Empty,
                 AuthorizationScope = asset.AuthorizationScope ?? string.Empty,
                 Etag = asset.ETag ?? string.Empty,
+                ReusedFromNotModified = asset.ReusedFromNotModified,
             });
         }
 

@@ -437,6 +437,37 @@ public sealed class SqliteAssetCatalogStore : IAssetCatalogStore, IAsyncDisposab
     }
 
     /// <inheritdoc />
+    public async ValueTask<bool> DeleteCheckpointAsync(
+        TenantId tenantId,
+        string assetKey,
+        long expectedVersion,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(assetKey);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM assets_download_checkpoint
+                WHERE tenant_id = @tenant_id AND asset_key = @asset_key AND version = @expected_version;
+                """;
+            cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value);
+            cmd.Parameters.AddWithValue("@asset_key", assetKey.Trim());
+            cmd.Parameters.AddWithValue("@expected_version", expectedVersion);
+            int deleted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return deleted > 0;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
     public async ValueTask<RunAssetsPage> QueryRunAssetsPagedAsync(
         TenantId tenantId,
         RunId runId,

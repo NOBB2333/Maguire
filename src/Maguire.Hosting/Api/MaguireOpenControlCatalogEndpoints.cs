@@ -44,6 +44,13 @@ internal static class MaguireOpenControlCatalogEndpoints
 
         // F06: Streaming .spider package upload
         v1.MapPost("/packages/uploads", UploadSpiderPackageAsync);
+
+        // Phase 1 Enterprise Telemetry & Query Contracts:
+        v1.MapGet("/runs/{id}/wait-age-histogram", GetRunWaitAgeHistogramAsync);
+        v1.MapGet("/cluster/wait-age-histogram", GetClusterWaitAgeHistogramAsync);
+        v1.MapGet("/cluster/plugins/matrix", GetClusterPluginsMatrixAsync);
+        v1.MapGet("/runs/{id}/outputs/summary", GetRunOutputsSummaryAsync);
+        v1.MapGet("/outputs/summary", GetOutputsSummaryAsync);
     }
 
     private static async Task<IResult> QueryRunsCatalogAsync(
@@ -62,6 +69,11 @@ internal static class MaguireOpenControlCatalogEndpoints
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         (IReadOnlyList<string>? allowedTenants, TenantId? tenantFilter, IResult? tenantErr) =
             ResolveTenantScope(caller, tenantId);
         if (tenantErr is not null)
@@ -127,6 +139,11 @@ internal static class MaguireOpenControlCatalogEndpoints
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         (IReadOnlyList<string>? allowedTenants, TenantId? tenantFilter, IResult? tenantErr) =
             ResolveTenantScope(caller, tenantId);
         if (tenantErr is not null)
@@ -197,6 +214,11 @@ internal static class MaguireOpenControlCatalogEndpoints
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         (IReadOnlyList<string>? allowedTenants, TenantId? tenantFilter, IResult? tenantErr) =
             ResolveTenantScope(caller, tenantId);
         if (tenantErr is not null)
@@ -299,6 +321,14 @@ internal static class MaguireOpenControlCatalogEndpoints
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("plans:read") &&
+            !caller.HasScope("plans:write") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks plans:read permission.");
+        }
+
         (IReadOnlyList<string>? allowedTenants, TenantId? tenantFilter, IResult? tenantErr) =
             ResolveTenantScope(caller, tenantId);
         if (tenantErr is not null)
@@ -362,14 +392,28 @@ internal static class MaguireOpenControlCatalogEndpoints
         ITriggerStore triggerStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("plans:read") &&
+            !caller.HasScope("plans:write") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks plans:read permission.");
+        }
+
+        TenantId? ownerTenant = await triggerStore.GetPlanOwnerTenantAsync(id, ct).ConfigureAwait(false);
+        if (ownerTenant.HasValue && !caller.CanAccessTenant(ownerTenant.Value))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Plan executions is forbidden.");
+        }
+
         TriggerPlanStateRecord? plan = await triggerStore.GetPlanAsync(id, ct).ConfigureAwait(false);
-        if (plan is null)
+        if (plan is null || !ownerTenant.HasValue)
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Plan Not Found", $"Plan '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
-        if (!caller.CanAccessTenant(plan.Plan.TenantId))
+        if (ownerTenant.Value != plan.Plan.TenantId || !caller.CanAccessTenant(plan.Plan.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Plan executions is forbidden.");
         }
@@ -418,9 +462,20 @@ internal static class MaguireOpenControlCatalogEndpoints
         [Microsoft.AspNetCore.Mvc.FromServices] IResourceGovernor? resourceGovernor,
         [Microsoft.AspNetCore.Mvc.FromServices] IQuotaGrantAuthority? quotaAuthority,
         [Microsoft.AspNetCore.Mvc.FromServices] IBrowserSessionTracker? browserTracker,
+        [Microsoft.AspNetCore.Mvc.FromServices] IOpenControlStore? openControlStore,
+        [Microsoft.AspNetCore.Mvc.FromServices] MaguireServerOptions? serverOptions,
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("resources:read") &&
+            !caller.HasScope("policies:read") &&
+            !caller.HasScope("policies:write") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks resources:read permission.");
+        }
+
         if (!string.IsNullOrWhiteSpace(tenantId) && !caller.CanAccessTenant(new TenantId(tenantId.Trim())))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Cannot inspect another tenant's resource snapshot.");
@@ -610,21 +665,342 @@ internal static class MaguireOpenControlCatalogEndpoints
                     LastCloseErrorAtUtc: null);
         }
 
+        long? totalHttpInUse = govSnap?.TotalHttpInUse;
+        long? totalHttpWaiters = govSnap?.TotalHttpWaiters;
+        long? currentBufferedBytes = govSnap?.CurrentWorkerBufferedBytes;
+        long? maxBufferedBytes = govSnap?.MaxBufferedBytesPerWorker;
+        WaiterMetricsDto? httpWaitersDto = govSnap?.HttpWaiters is not null ? ToWaiterDto(govSnap.HttpWaiters) : null;
+        WaiterMetricsDto? byteWaitersDto = govSnap?.ByteWaiters is not null ? ToWaiterDto(govSnap.ByteWaiters) : null;
+        List<WorkerResourceTelemetryDto>? workerTelemetryDtos = null;
+        int? totalBrowserProcessCount = null;
+        long? totalBrowserCrashRestartCount = null;
+        int? totalDownloadsInUse = null;
+        long? totalCgroupMemoryBytes = null;
+        long? totalCgroupMemoryLimitBytes = null;
+        long? totalChildProcessTreeRssBytes = null;
+
+        if (isAdmin && openControlStore is not null)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            TimeSpan staleThreshold = serverOptions?.WorkerStaleThreshold ?? TimeSpan.FromSeconds(15);
+            IReadOnlyList<WorkerNodeRecord> registeredWorkers = await openControlStore.ListWorkersAsync(ct).ConfigureAwait(false);
+            List<WorkerNodeRecord> candidateWorkers = registeredWorkers
+                .Where(w => trimmedWorker is null || string.Equals(w.WorkerId.Value, trimmedWorker, StringComparison.Ordinal))
+                .ToList();
+
+            bool isSplitApiNode = serverOptions?.Role == MaguireHostRole.Api;
+            string? localWorkerId = govSnap?.WorkerId?.Value;
+            bool hasRemoteWorkers = candidateWorkers.Any(w =>
+                w.State is not WorkerState.Offline and not WorkerState.Expired &&
+                (isSplitApiNode || !string.Equals(w.WorkerId.Value, localWorkerId, StringComparison.Ordinal)));
+
+            if (candidateWorkers.Count > 0)
+            {
+                workerTelemetryDtos = [];
+                int freshWorkerCount = 0;
+                int nonOfflineCount = 0;
+                bool anyStaleOrMissingTelemetry = false;
+
+                long aggHttpInUse = 0;
+                long aggBufferedBytes = 0;
+                long aggMaxBufferedBytes = 0;
+                bool anyMaxBuffered = false;
+                int aggBrowserActiveSessions = 0;
+                int aggBrowserProcessCount = 0;
+                bool anyBrowserProc = false;
+                long aggBrowserCrashRestarts = 0;
+                bool anyBrowserCrash = false;
+                int aggDownloads = 0;
+                long aggCgroupBytes = 0;
+                bool anyCgroupBytes = false;
+                long aggCgroupLimit = 0;
+                bool anyCgroupLimit = false;
+                long aggChildRss = 0;
+                bool anyChildRss = false;
+
+                long aggHttpWaitCurrent = 0, aggHttpWaitTotal = 0;
+                double aggHttpWaitMs = 0.0;
+                KnownWaitCondition aggHttpLastCond = KnownWaitCondition.None;
+                bool anyHttpWaiter = false;
+
+                long aggByteWaitCurrent = 0, aggByteWaitTotal = 0;
+                double aggByteWaitMs = 0.0;
+                KnownWaitCondition aggByteLastCond = KnownWaitCondition.None;
+                bool anyByteWaiter = false;
+
+                Dictionary<ResourceStageKind, (int Limit, bool HasLimit, int InUse, long WaitCur, long WaitTot, double WaitMs, KnownWaitCondition LastCond)> aggStages = new();
+
+                foreach (WorkerNodeRecord w in candidateWorkers)
+                {
+                    bool isStale = IsWorkerStale(w, now, staleThreshold);
+                    bool isTelemetryStale = IsWorkerTelemetryStale(w, now, staleThreshold);
+                    bool isUnavailable = isStale || isTelemetryStale;
+                    WorkerTelemetryReport? report = ParseTelemetryReport(w.ActivityJson, w.Incarnation);
+                    if (w.State is not WorkerState.Offline and not WorkerState.Expired)
+                    {
+                        nonOfflineCount++;
+                        if (isUnavailable || report is null)
+                        {
+                            anyStaleOrMissingTelemetry = true;
+                        }
+                    }
+
+                    int activeBrowsers = isUnavailable || report is null ? 0 : (report.BrowserActiveSessions ?? report.ActiveBrowserSessions);
+                    int activeDownloads = isUnavailable || report is null ? 0 : (report.DownloadsInUse ?? report.ActiveDownloads);
+                    long? wCgroup = report?.CgroupMemoryBytes ?? report?.ProcessSample?.CgroupMemoryBytes;
+                    long? wCgroupLimit = report?.CgroupMemoryLimitBytes ?? report?.ProcessSample?.CgroupMemoryLimitBytes;
+                    long? wChildRss = report?.ChildProcessTreeRssBytes ?? report?.ProcessSample?.ChildProcessTreeRssBytes;
+
+                    workerTelemetryDtos.Add(new WorkerResourceTelemetryDto(
+                        w.WorkerId.Value,
+                        w.Incarnation,
+                        w.State.ToString(),
+                        isStale,
+                        w.LastSeenUtc,
+                        w.TelemetryUpdatedAtUtc,
+                        isUnavailable ? 0 : report?.HttpInUse,
+                        isUnavailable ? 0 : report?.BrowserSlotsInUse,
+                        activeBrowsers,
+                        isUnavailable ? 0 : report?.BrowserProcessCount,
+                        report?.BrowserCrashRestartCount,
+                        activeDownloads,
+                        isUnavailable ? 0 : report?.CurrentWorkerBufferedBytes,
+                        report?.MaxBufferedBytesPerWorker,
+                        isUnavailable || report?.HttpWaiters is null ? null : ToWaiterDto(report.HttpWaiters),
+                        isUnavailable || report?.ByteWaiters is null ? null : ToWaiterDto(report.ByteWaiters),
+                        report?.PrimaryWaitCondition?.ToString(),
+                        isUnavailable ? null : wCgroup,
+                        isUnavailable ? null : wCgroupLimit,
+                        isUnavailable ? null : wChildRss,
+                        IsTelemetryStale: isTelemetryStale));
+
+                    if (isUnavailable || report is null)
+                    {
+                        continue;
+                    }
+
+                    freshWorkerCount++;
+                    aggHttpInUse += report.HttpInUse ?? report.Activities.Sum(static a => a.Executing);
+                    aggBufferedBytes += report.CurrentWorkerBufferedBytes ?? 0;
+                    if (report.MaxBufferedBytesPerWorker is long maxB)
+                    {
+                        aggMaxBufferedBytes += maxB;
+                        anyMaxBuffered = true;
+                    }
+
+                    aggBrowserActiveSessions += activeBrowsers;
+                    aggDownloads += activeDownloads;
+                    if (report.BrowserProcessCount is int bpc)
+                    {
+                        aggBrowserProcessCount += bpc;
+                        anyBrowserProc = true;
+                    }
+
+                    if (report.BrowserCrashRestartCount is long bcr)
+                    {
+                        aggBrowserCrashRestarts += bcr;
+                        anyBrowserCrash = true;
+                    }
+
+                    if (wCgroup is long cg)
+                    {
+                        aggCgroupBytes += cg;
+                        anyCgroupBytes = true;
+                    }
+
+                    if (wCgroupLimit is long cgl)
+                    {
+                        aggCgroupLimit += cgl;
+                        anyCgroupLimit = true;
+                    }
+
+                    if (wChildRss is long crss)
+                    {
+                        aggChildRss += crss;
+                        anyChildRss = true;
+                    }
+
+                    if (report.HttpWaiters is { } hw)
+                    {
+                        anyHttpWaiter = true;
+                        aggHttpWaitCurrent += hw.CurrentWaiting;
+                        aggHttpWaitTotal += hw.TotalWaitCount;
+                        aggHttpWaitMs += hw.CumulativeWaitMs;
+                        if (aggHttpLastCond == KnownWaitCondition.None && hw.LastWaitCondition != KnownWaitCondition.None)
+                        {
+                            aggHttpLastCond = hw.LastWaitCondition;
+                        }
+                    }
+
+                    if (report.ByteWaiters is { } bw)
+                    {
+                        anyByteWaiter = true;
+                        aggByteWaitCurrent += bw.CurrentWaiting;
+                        aggByteWaitTotal += bw.TotalWaitCount;
+                        aggByteWaitMs += bw.CumulativeWaitMs;
+                        if (aggByteLastCond == KnownWaitCondition.None && bw.LastWaitCondition != KnownWaitCondition.None)
+                        {
+                            aggByteLastCond = bw.LastWaitCondition;
+                        }
+                    }
+
+                    if (report.StageSnapshots is { Count: > 0 })
+                    {
+                        foreach (StageResourceSnapshot st in report.StageSnapshots)
+                        {
+                            if (!aggStages.TryGetValue(st.Stage, out var cur))
+                            {
+                                cur = (0, false, 0, 0, 0, 0.0, KnownWaitCondition.None);
+                            }
+
+                            int nextLim = st.Limit.HasValue ? cur.Limit + st.Limit.Value : cur.Limit;
+                            bool hasLim = cur.HasLimit || st.Limit.HasValue;
+                            KnownWaitCondition cond = cur.LastCond != KnownWaitCondition.None ? cur.LastCond : st.Waiters.LastWaitCondition;
+                            aggStages[st.Stage] = (
+                                nextLim,
+                                hasLim,
+                                cur.InUse + st.InUse,
+                                cur.WaitCur + st.Waiters.CurrentWaiting,
+                                cur.WaitTot + st.Waiters.TotalWaitCount,
+                                cur.WaitMs + st.Waiters.CumulativeWaitMs,
+                                cond);
+                        }
+                    }
+                    else if (report.BrowserSlotsInUse is int browserSlots)
+                    {
+                        if (!aggStages.TryGetValue(ResourceStageKind.Browser, out var cur))
+                        {
+                            cur = (0, false, 0, 0, 0, 0.0, KnownWaitCondition.None);
+                        }
+
+                        aggStages[ResourceStageKind.Browser] = (
+                            cur.Limit,
+                            cur.HasLimit,
+                            cur.InUse + browserSlots,
+                            cur.WaitCur,
+                            cur.WaitTot,
+                            cur.WaitMs,
+                            cur.LastCond);
+                    }
+                }
+
+                if (freshWorkerCount > 0)
+                {
+                    totalDownloadsInUse = aggDownloads;
+                    if (anyBrowserProc)
+                    {
+                        totalBrowserProcessCount = aggBrowserProcessCount;
+                    }
+
+                    if (anyBrowserCrash)
+                    {
+                        totalBrowserCrashRestartCount = aggBrowserCrashRestarts;
+                    }
+
+                    if (anyCgroupBytes)
+                    {
+                        totalCgroupMemoryBytes = aggCgroupBytes;
+                    }
+
+                    if (anyCgroupLimit)
+                    {
+                        totalCgroupMemoryLimitBytes = aggCgroupLimit;
+                    }
+
+                    if (anyChildRss)
+                    {
+                        totalChildProcessTreeRssBytes = aggChildRss;
+                    }
+                }
+
+                if (isSplitApiNode || hasRemoteWorkers)
+                {
+                    if (anyStaleOrMissingTelemetry || (isSplitApiNode && (nonOfflineCount == 0 || freshWorkerCount == 0)))
+                    {
+                        coverage = "partial";
+                    }
+
+                    if (freshWorkerCount > 0)
+                    {
+                        totalHttpInUse = aggHttpInUse;
+                        currentBufferedBytes = aggBufferedBytes;
+                        if (anyMaxBuffered)
+                        {
+                            maxBufferedBytes = aggMaxBufferedBytes;
+                        }
+
+                        if (anyHttpWaiter)
+                        {
+                            totalHttpWaiters = aggHttpWaitCurrent;
+                            httpWaitersDto = new WaiterMetricsDto(aggHttpWaitCurrent, aggHttpWaitTotal, aggHttpWaitMs, aggHttpLastCond.ToString());
+                        }
+
+                        if (anyByteWaiter)
+                        {
+                            byteWaitersDto = new WaiterMetricsDto(aggByteWaitCurrent, aggByteWaitTotal, aggByteWaitMs, aggByteLastCond.ToString());
+                        }
+
+                        if (aggStages.Count > 0)
+                        {
+                            stageDtos = aggStages
+                                .Where(kv => !stageFilter.HasValue || kv.Key == stageFilter.Value)
+                                .OrderBy(static kv => (int)kv.Key)
+                                .Select(static kv =>
+                                {
+                                    int? lim = kv.Value.HasLimit ? kv.Value.Limit : null;
+                                    int? avail = lim.HasValue ? Math.Max(0, lim.Value - kv.Value.InUse) : null;
+                                    return new StageResourceSnapshotDto(
+                                        kv.Key.ToString(),
+                                        lim,
+                                        kv.Value.InUse,
+                                        avail,
+                                        new WaiterMetricsDto(kv.Value.WaitCur, kv.Value.WaitTot, kv.Value.WaitMs, kv.Value.LastCond.ToString()));
+                                })
+                                .ToArray();
+                        }
+
+                        if (isSplitApiNode || (sessionDto is null || aggBrowserActiveSessions > sessionDto.ActiveSessionCount))
+                        {
+                            sessionDto = new BrowserSessionSnapshotDto(
+                                aggBrowserActiveSessions,
+                                sessionDto?.Sessions ?? [],
+                                sessionDto?.TotalCreatedCount ?? 0,
+                                sessionDto?.TotalCreateFailures ?? 0,
+                                sessionDto?.TotalCloseFailures ?? 0,
+                                sessionDto?.LastSanitizedCloseError,
+                                sessionDto?.LastCloseErrorAtUtc);
+                        }
+                    }
+                }
+            }
+            else if (isSplitApiNode)
+            {
+                coverage = "partial";
+            }
+        }
+
         return Results.Ok(new ResourcesSnapshotDto(
             govSnap?.AsOfUtc ?? DateTimeOffset.UtcNow,
             coverage,
             isAdmin ? govSnap?.WorkerId?.Value : null,
             isAdmin ? govSnap?.WorkerIncarnation : null,
-            isAdmin ? govSnap?.MaxBufferedBytesPerWorker : null,
-            isAdmin ? govSnap?.CurrentWorkerBufferedBytes : null,
+            isAdmin ? maxBufferedBytes : null,
+            isAdmin ? currentBufferedBytes : null,
             isAdmin ? govSnap?.CachedUnusedCredits : null,
-            isAdmin ? govSnap?.TotalHttpInUse : null,
-            isAdmin ? govSnap?.TotalHttpWaiters : null,
+            isAdmin ? totalHttpInUse : null,
+            isAdmin ? totalHttpWaiters : null,
             scopeDtos,
             stageDtos,
             sessionDto,
-            isAdmin && govSnap?.HttpWaiters is not null ? ToWaiterDto(govSnap.HttpWaiters) : null,
-            isAdmin && govSnap?.ByteWaiters is not null ? ToWaiterDto(govSnap.ByteWaiters) : null));
+            isAdmin ? httpWaitersDto : null,
+            isAdmin ? byteWaitersDto : null,
+            isAdmin ? workerTelemetryDtos : null,
+            isAdmin ? totalBrowserProcessCount : null,
+            isAdmin ? totalBrowserCrashRestartCount : null,
+            isAdmin ? totalDownloadsInUse : null,
+            isAdmin ? totalCgroupMemoryBytes : null,
+            isAdmin ? totalCgroupMemoryLimitBytes : null,
+            isAdmin ? totalChildProcessTreeRssBytes : null));
     }
 
     private static async Task<IResult> GetWorkerActivityAsync(
@@ -653,8 +1029,10 @@ internal static class MaguireOpenControlCatalogEndpoints
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         bool isStale = IsWorkerStale(worker, now, serverOptions.WorkerStaleThreshold);
+        bool isTelemetryStale = IsWorkerTelemetryStale(worker, now, serverOptions.WorkerStaleThreshold);
+        bool isUnavailable = isStale || isTelemetryStale;
         WorkerTelemetryReport? report = ParseTelemetryReport(worker.ActivityJson, worker.Incarnation);
-        string coverage = isStale || report is null ? "partial" : "complete";
+        string coverage = isUnavailable || report is null ? "partial" : "complete";
 
         WorkerActivityRowDto[] rows = FilterActivityRows(report, caller, runIdFilter: null, stage, spiderId);
         WorkerPluginStatusDto[] plugins = report is null
@@ -668,14 +1046,14 @@ internal static class MaguireOpenControlCatalogEndpoints
                 p.SanitizedError,
                 p.ConfirmedAtUtc)).ToArray();
 
-        int totalLeased = isStale ? 0 : rows.Sum(static r => r.LeasedPending);
-        int totalExecuting = isStale ? 0 : rows.Sum(static r => r.Executing);
-        int activeBrowsers = isStale || report is null
+        int totalLeased = isUnavailable ? 0 : rows.Sum(static r => r.LeasedPending);
+        int totalExecuting = isUnavailable ? 0 : rows.Sum(static r => r.Executing);
+        int activeBrowsers = isUnavailable || report is null
             ? 0
             : (caller.IsOperatorAdmin && string.IsNullOrWhiteSpace(stage) && string.IsNullOrWhiteSpace(spiderId)
                 ? report.ActiveBrowserSessions
                 : rows.Sum(static r => r.ActiveBrowserSessions));
-        int activeDownloads = isStale || report is null
+        int activeDownloads = isUnavailable || report is null
             ? 0
             : (caller.IsOperatorAdmin && string.IsNullOrWhiteSpace(stage) && string.IsNullOrWhiteSpace(spiderId)
                 ? report.ActiveDownloads
@@ -698,7 +1076,20 @@ internal static class MaguireOpenControlCatalogEndpoints
             plugins,
             report?.ProcessSample,
             report?.VolumeSample,
-            report?.HardwareSample));
+            report?.HardwareSample,
+            HttpInUse: isUnavailable ? 0 : report?.HttpInUse,
+            BrowserSlotsInUse: isUnavailable ? 0 : report?.BrowserSlotsInUse,
+            BrowserProcessCount: isUnavailable ? 0 : report?.BrowserProcessCount,
+            BrowserCrashRestartCount: report?.BrowserCrashRestartCount,
+            CurrentWorkerBufferedBytes: isUnavailable ? 0 : report?.CurrentWorkerBufferedBytes,
+            MaxBufferedBytesPerWorker: report?.MaxBufferedBytesPerWorker,
+            HttpWaiters: isUnavailable || report?.HttpWaiters is null ? null : ToWaiterDto(report.HttpWaiters),
+            ByteWaiters: isUnavailable || report?.ByteWaiters is null ? null : ToWaiterDto(report.ByteWaiters),
+            PrimaryWaitCondition: report?.PrimaryWaitCondition?.ToString(),
+            CgroupMemoryBytes: isUnavailable ? null : (report?.CgroupMemoryBytes ?? report?.ProcessSample?.CgroupMemoryBytes),
+            CgroupMemoryLimitBytes: isUnavailable ? null : (report?.CgroupMemoryLimitBytes ?? report?.ProcessSample?.CgroupMemoryLimitBytes),
+            ChildProcessTreeRssBytes: isUnavailable ? null : (report?.ChildProcessTreeRssBytes ?? report?.ProcessSample?.ChildProcessTreeRssBytes),
+            IsTelemetryStale: isTelemetryStale));
     }
 
     private static async Task<IResult> GetRunWorkersAsync(
@@ -711,6 +1102,12 @@ internal static class MaguireOpenControlCatalogEndpoints
         MaguireServerOptions serverOptions,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -722,7 +1119,6 @@ internal static class MaguireOpenControlCatalogEndpoints
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run worker activity is forbidden.");
@@ -798,6 +1194,12 @@ internal static class MaguireOpenControlCatalogEndpoints
         IAssetCatalogStore assetCatalogStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("assets:read") && !caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks assets:read or runs:read permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -809,7 +1211,6 @@ internal static class MaguireOpenControlCatalogEndpoints
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run assets is forbidden.");
@@ -860,6 +1261,12 @@ internal static class MaguireOpenControlCatalogEndpoints
         IObjectStore objectStore,
         CancellationToken ct)
     {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("assets:read") && !caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks assets:read or runs:read permission.");
+        }
+
         if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
@@ -871,7 +1278,6 @@ internal static class MaguireOpenControlCatalogEndpoints
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
         }
 
-        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
         if (!caller.CanAccessTenant(run.TenantId))
         {
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's asset is forbidden.");
@@ -1297,6 +1703,10 @@ internal static class MaguireOpenControlCatalogEndpoints
         worker.State is WorkerState.Expired or WorkerState.Offline ||
         (utcNow - worker.LastSeenUtc.ToUniversalTime()) > staleThreshold;
 
+    private static bool IsWorkerTelemetryStale(WorkerNodeRecord worker, DateTimeOffset utcNow, TimeSpan staleThreshold) =>
+        worker.TelemetryUpdatedAtUtc is null ||
+        (utcNow - worker.TelemetryUpdatedAtUtc.Value.ToUniversalTime()) > staleThreshold;
+
     private static WorkerTelemetryReport? ParseTelemetryReport(string? activityJson, long expectedIncarnation)
     {
         if (string.IsNullOrWhiteSpace(activityJson))
@@ -1376,5 +1786,399 @@ internal static class MaguireOpenControlCatalogEndpoints
         }
 
         return len == 0 ? "asset" : new string(buf[..len]);
+    }
+
+    private static async Task<IResult> GetRunWaitAgeHistogramAsync(
+        HttpContext ctx,
+        string id,
+        IRunStore runStore,
+        IOpenControlStore openControlStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write") &&
+            !caller.HasScope("cluster:read") &&
+            !caller.HasScope("cluster:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read or cluster:read permission.");
+        }
+
+        if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
+        }
+
+        RunRecord? run = await runStore.GetRunAsync(runId, ct).ConfigureAwait(false);
+        if (run is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
+        }
+
+        if (!caller.CanAccessTenant(run.TenantId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run wait-age histogram is forbidden.");
+        }
+
+        WaitAgeHistogramSnapshot snap = await openControlStore.QueryWaitAgeHistogramAsync(
+            new WaitAgeHistogramQuery(
+                AllowedTenantIds: caller.IsOperatorAdmin ? null : [caller.TenantId.Value],
+                TenantId: run.TenantId,
+                RunId: runId),
+            ct).ConfigureAwait(false);
+
+        return Results.Ok(ToWaitAgeHistogramDto(snap));
+    }
+
+    private static async Task<IResult> GetClusterWaitAgeHistogramAsync(
+        HttpContext ctx,
+        string? tenantId,
+        IOpenControlStore openControlStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.IsOperatorAdmin &&
+            !caller.HasScope("cluster:read") &&
+            !caller.HasScope("cluster:write") &&
+            !caller.HasScope("runs:read") &&
+            !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks cluster:read or runs:read permission.");
+        }
+
+        (IReadOnlyList<string>? allowedTenants, TenantId? tenantFilter, IResult? tenantErr) =
+            ResolveTenantScope(caller, tenantId);
+        if (tenantErr is not null)
+        {
+            return tenantErr;
+        }
+
+        WaitAgeHistogramSnapshot snap = await openControlStore.QueryWaitAgeHistogramAsync(
+            new WaitAgeHistogramQuery(allowedTenants, tenantFilter, RunId: null),
+            ct).ConfigureAwait(false);
+
+        return Results.Ok(ToWaitAgeHistogramDto(snap));
+    }
+
+    private static async Task<IResult> GetClusterPluginsMatrixAsync(
+        HttpContext ctx,
+        IPluginRegistryStore pluginStore,
+        IOpenControlStore openControlStore,
+        MaguireServerOptions serverOptions,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.IsOperatorAdmin &&
+            !caller.HasScope("spiders:read") &&
+            !caller.HasScope("spiders:write") &&
+            !caller.HasScope("cluster:read") &&
+            !caller.HasScope("cluster:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks spiders:read or cluster:read permission.");
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        IReadOnlyList<PluginVersionRecord> registered = await pluginStore
+            .ListVersionsAsync(packageId: null, includeDevSessions: false, ct)
+            .ConfigureAwait(false);
+        IReadOnlyList<WorkerNodeRecord> workers = await openControlStore
+            .ListWorkersAsync(ct)
+            .ConfigureAwait(false);
+
+        bool anyPartial = false;
+        List<ClusterPluginMatrixWorkerDto> workerDtos = new(workers.Count);
+        Dictionary<string, Dictionary<string, WorkerPluginStatusDto>> pluginsByWorker = new(StringComparer.Ordinal);
+
+        foreach (WorkerNodeRecord worker in workers)
+        {
+            bool isStale = IsWorkerStale(worker, now, serverOptions.WorkerStaleThreshold);
+            bool isTelemetryStale = IsWorkerTelemetryStale(worker, now, serverOptions.WorkerStaleThreshold);
+            bool isUnavailable = isStale || isTelemetryStale;
+            WorkerTelemetryReport? report = ParseTelemetryReport(worker.ActivityJson, worker.Incarnation);
+            if (worker.State is not WorkerState.Offline and not WorkerState.Expired && (isUnavailable || report is null))
+            {
+                anyPartial = true;
+            }
+
+            List<WorkerPluginStatusDto> workerPlugins = [];
+            Dictionary<string, WorkerPluginStatusDto> byKey = new(StringComparer.Ordinal);
+
+            if (report is not null && report.Plugins.Count > 0)
+            {
+                foreach (WorkerPluginStatusRecord p in report.Plugins)
+                {
+                    WorkerPluginStatusDto dto = new(
+                        p.PackageId,
+                        p.Version,
+                        p.ContentHash,
+                        p.SpiderIds,
+                        p.State.ToString(),
+                        p.SanitizedError,
+                        p.ConfirmedAtUtc);
+                    workerPlugins.Add(dto);
+                    byKey[$"{p.PackageId}@{p.Version}#{p.ContentHash}"] = dto;
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(worker.PluginVersionsJson))
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(worker.PluginVersionsJson);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement el in doc.RootElement.EnumerateArray())
+                        {
+                            if (el.ValueKind == JsonValueKind.String &&
+                                TryParsePluginVersionKey(el.GetString(), out string pkg, out string ver, out string hash))
+                            {
+                                WorkerPluginStatusDto dto = new(
+                                    pkg,
+                                    ver,
+                                    hash,
+                                    [],
+                                    PluginLifecycleState.Loaded.ToString(),
+                                    null,
+                                    worker.LastSeenUtc);
+                                workerPlugins.Add(dto);
+                                byKey[$"{pkg}@{ver}#{hash}"] = dto;
+                            }
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                }
+            }
+
+            pluginsByWorker[worker.WorkerId.Value] = byKey;
+            workerDtos.Add(new ClusterPluginMatrixWorkerDto(
+                worker.WorkerId.Value,
+                worker.Incarnation,
+                worker.Zone,
+                worker.State.ToString(),
+                isStale,
+                worker.LastSeenUtc,
+                worker.TelemetryUpdatedAtUtc,
+                workerPlugins,
+                IsTelemetryStale: isTelemetryStale));
+        }
+
+        List<ClusterPluginMatrixRowDto> versionRows = new(registered.Count);
+        foreach (PluginVersionRecord v in registered)
+        {
+            string key = $"{v.VersionId.PackageId}@{v.VersionId.Version}#{v.VersionId.ContentHash}";
+            int loadedCount = 0;
+            int activeCount = 0;
+            int failedCount = 0;
+            int missingCount = 0;
+            List<ClusterPluginWorkerCellDto> cells = new(workerDtos.Count);
+
+            foreach (ClusterPluginMatrixWorkerDto w in workerDtos)
+            {
+                bool workerFresh = !w.IsStale && !w.IsTelemetryStale;
+                if (pluginsByWorker.TryGetValue(w.WorkerId, out Dictionary<string, WorkerPluginStatusDto>? map) &&
+                    map.TryGetValue(key, out WorkerPluginStatusDto? status))
+                {
+                    if (workerFresh)
+                    {
+                        if (string.Equals(status.State, nameof(PluginLifecycleState.Active), StringComparison.OrdinalIgnoreCase))
+                        {
+                            activeCount++;
+                            loadedCount++;
+                        }
+                        else if (string.Equals(status.State, nameof(PluginLifecycleState.Loaded), StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(status.State, nameof(PluginLifecycleState.Draining), StringComparison.OrdinalIgnoreCase))
+                        {
+                            loadedCount++;
+                        }
+                        else if (string.Equals(status.State, nameof(PluginLifecycleState.UnloadFailed), StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(status.State, nameof(PluginLifecycleState.LoadFailed), StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(status.State, nameof(PluginLifecycleState.ValidationFailed), StringComparison.OrdinalIgnoreCase))
+                        {
+                            failedCount++;
+                        }
+                    }
+
+                    cells.Add(new ClusterPluginWorkerCellDto(
+                        w.WorkerId,
+                        w.Incarnation,
+                        w.State,
+                        w.IsStale,
+                        status.State,
+                        status.SanitizedError,
+                        status.ConfirmedAtUtc,
+                        IsTelemetryStale: w.IsTelemetryStale));
+                }
+                else
+                {
+                    if (workerFresh)
+                    {
+                        missingCount++;
+                    }
+
+                    cells.Add(new ClusterPluginWorkerCellDto(
+                        w.WorkerId,
+                        w.Incarnation,
+                        w.State,
+                        w.IsStale,
+                        "NotLoaded",
+                        null,
+                        null,
+                        IsTelemetryStale: w.IsTelemetryStale));
+                }
+            }
+
+            versionRows.Add(new ClusterPluginMatrixRowDto(
+                v.VersionId.PackageId,
+                v.VersionId.Version,
+                v.VersionId.ContentHash,
+                v.SpiderIds.Select(static s => s.Value).ToArray(),
+                v.State.ToString(),
+                v.IsDefaultActive,
+                v.Revision,
+                loadedCount,
+                activeCount,
+                failedCount,
+                missingCount,
+                cells));
+        }
+
+        return Results.Ok(new ClusterPluginsMatrixDto(
+            now,
+            anyPartial ? "partial" : "complete",
+            workerDtos,
+            versionRows));
+    }
+
+    private static async Task<IResult> GetRunOutputsSummaryAsync(
+        HttpContext ctx,
+        string id,
+        IRunStore runStore,
+        IOpenControlStore openControlStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
+        if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
+        }
+
+        RunRecord? run = await runStore.GetRunAsync(runId, ct).ConfigureAwait(false);
+        if (run is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
+        }
+
+        if (!caller.CanAccessTenant(run.TenantId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Access to another tenant's Run output summary is forbidden.");
+        }
+
+        OutputsSummarySnapshot snap = await openControlStore.QueryOutputsSummaryAsync(
+            new OutputsSummaryQuery(
+                AllowedTenantIds: caller.IsOperatorAdmin ? null : [caller.TenantId.Value],
+                TenantId: run.TenantId,
+                RunId: runId),
+            ct).ConfigureAwait(false);
+
+        return Results.Ok(ToOutputsSummaryDto(snap));
+    }
+
+    private static async Task<IResult> GetOutputsSummaryAsync(
+        HttpContext ctx,
+        string? tenantId,
+        string? spiderId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        IOpenControlStore openControlStore,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:read") && !caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:read permission.");
+        }
+
+        (IReadOnlyList<string>? allowedTenants, TenantId? tenantFilter, IResult? tenantErr) =
+            ResolveTenantScope(caller, tenantId);
+        if (tenantErr is not null)
+        {
+            return tenantErr;
+        }
+
+        OutputsSummarySnapshot snap = await openControlStore.QueryOutputsSummaryAsync(
+            new OutputsSummaryQuery(
+                AllowedTenantIds: allowedTenants,
+                TenantId: tenantFilter,
+                RunId: null,
+                SpiderId: string.IsNullOrWhiteSpace(spiderId) ? null : new SpiderId(spiderId.Trim()),
+                FromUtc: fromUtc?.ToUniversalTime(),
+                ToUtc: toUtc?.ToUniversalTime()),
+            ct).ConfigureAwait(false);
+
+        return Results.Ok(ToOutputsSummaryDto(snap));
+    }
+
+    private static WaitAgeHistogramDto ToWaitAgeHistogramDto(WaitAgeHistogramSnapshot snap) =>
+        new(
+            snap.RunId?.ToString(),
+            snap.AsOfUtc,
+            snap.TotalWaiting,
+            snap.ReadyCount,
+            snap.RetryWaitCount,
+            snap.OldestWaitingMs,
+            snap.Buckets.Select(static b => new WaitAgeBucketDto(
+                b.Label,
+                b.LowerBoundMs,
+                b.UpperBoundMs,
+                b.Count,
+                b.ReadyCount,
+                b.RetryWaitCount)).ToArray());
+
+    private static OutputsSummaryDto ToOutputsSummaryDto(OutputsSummarySnapshot snap) =>
+        new(
+            snap.RunId?.ToString(),
+            snap.AsOfUtc,
+            snap.ValidRecordCount,
+            snap.TotalJsonBytes,
+            snap.BySchemaId.Select(static s => new OutputSchemaSummaryDto(s.SchemaId, s.RecordCount, s.TotalJsonBytes)).ToArray(),
+            snap.FileReferenceCount,
+            snap.DistinctObjectCount,
+            snap.TotalLogicalBytes,
+            snap.DeduplicatedPhysicalBytes,
+            snap.DedupSavingsBytes,
+            snap.ByContentType.Select(static c => new OutputContentTypeSummaryDto(
+                c.ContentType,
+                c.FileReferenceCount,
+                c.DistinctObjectCount,
+                c.TotalLogicalBytes,
+                c.DeduplicatedPhysicalBytes)).ToArray());
+
+    private static bool TryParsePluginVersionKey(string? raw, out string packageId, out string version, out string contentHash)
+    {
+        packageId = string.Empty;
+        version = string.Empty;
+        contentHash = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        int at = raw.IndexOf('@', StringComparison.Ordinal);
+        int hash = raw.IndexOf('#', at + 1);
+        if (at <= 0 || hash <= at + 1 || hash >= raw.Length - 1)
+        {
+            return false;
+        }
+
+        packageId = raw[..at];
+        version = raw[(at + 1)..hash];
+        contentHash = raw[(hash + 1)..];
+        return true;
     }
 }

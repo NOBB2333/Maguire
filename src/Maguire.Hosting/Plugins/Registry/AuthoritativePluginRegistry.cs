@@ -152,8 +152,21 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
 
         if (!_loader.IsLoaded(versionId))
         {
-            InstalledSpiderPackage staged = _installer.VerifyStagedDirectory(existing.ArtifactPath);
-            await _loader.LoadPackageAsync(staged, ct).ConfigureAwait(false);
+            try
+            {
+                InstalledSpiderPackage staged = _installer.VerifyStagedDirectory(existing.ArtifactPath);
+                await _loader.LoadPackageAsync(staged, ct).ConfigureAwait(false);
+                RecordLocalStatus(versionId, existing.SpiderIds, PluginLifecycleState.Loaded, sanitizedError: null);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordLocalStatus(versionId, existing.SpiderIds, PluginLifecycleState.LoadFailed, LogRedactor.SanitizeException(ex, 256));
+                throw;
+            }
         }
 
         await EnsureOperationsMetadataPersistedAsync(existing, ct).ConfigureAwait(false);

@@ -1443,6 +1443,25 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
     }
 
     /// <inheritdoc />
+    public async ValueTask<TenantId?> GetSubscriptionOwnerTenantAsync(
+        string subscriptionId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new(
+            "SELECT tenant_id FROM events.subscription_ownership WHERE subscription_id = @id;",
+            conn);
+        cmd.Parameters.AddWithValue("@id", subscriptionId.Trim());
+
+        object? ownerObj = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return ownerObj is string owner && !string.IsNullOrWhiteSpace(owner)
+            ? new TenantId(owner)
+            : null;
+    }
+
+    /// <inheritdoc />
     public async ValueTask<DeliverySubscription?> GetSubscriptionAsync(
         string subscriptionId,
         CancellationToken ct = default)
@@ -2694,6 +2713,277 @@ public sealed class PostgresOpenControlStore : IOpenControlStore, ITenantSecretS
             reader.GetFieldValue<byte[]>(4),
             reader.GetFieldValue<byte[]>(5),
             reader.GetFieldValue<DateTimeOffset>(6));
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<WaitAgeHistogramSnapshot> QueryWaitAgeHistogramAsync(
+        WaitAgeHistogramQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new WaitAgeHistogramSnapshot(query.RunId, asOfUtc, 0, 0, 0, null, BuildWaitAgeBuckets(null));
+        }
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            WITH waiting AS (
+                SELECT t.state,
+                       CASE
+                           WHEN t.state = @ready THEN GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - t.available_at)) * 1000.0)
+                           ELSE GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - LEAST(t.available_at, t.updated_at))) * 1000.0)
+                       END AS age_ms
+                FROM runtime.task t
+                INNER JOIN runtime.run r ON r.run_id = t.run_id
+                WHERE t.state IN (@ready, @retry_wait)
+                  AND r.state <> @cancelled_run
+                  AND (@wildcard OR r.tenant_id = ANY(@allowed_tenants))
+                  AND (@tenant_id IS NULL OR r.tenant_id = @tenant_id)
+                  AND (@run_id IS NULL OR t.run_id = @run_id)
+            ),
+            bucketed AS (
+                SELECT state,
+                       age_ms,
+                       CASE
+                           WHEN age_ms < 1000.0 THEN 0
+                           WHEN age_ms < 5000.0 THEN 1
+                           WHEN age_ms < 30000.0 THEN 2
+                           WHEN age_ms < 120000.0 THEN 3
+                           WHEN age_ms < 600000.0 THEN 4
+                           ELSE 5
+                       END AS bucket_idx
+                FROM waiting
+            )
+            SELECT bucket_idx,
+                   COUNT(*) AS total_cnt,
+                   COUNT(*) FILTER (WHERE state = @ready) AS ready_cnt,
+                   COUNT(*) FILTER (WHERE state = @retry_wait) AS retry_cnt,
+                   MAX(age_ms) AS max_age_ms
+            FROM bucketed
+            GROUP BY bucket_idx
+            ORDER BY bucket_idx ASC;
+            """, conn);
+
+        cmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+        cmd.Parameters.AddWithValue("@retry_wait", (int)TaskState.RetryWait);
+        cmd.Parameters.AddWithValue("@cancelled_run", (int)RunState.Cancelled);
+        cmd.Parameters.AddWithValue("@wildcard", wildcard);
+        cmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+        cmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = query.TenantId.HasValue ? query.TenantId.Value.Value : DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@run_id", NpgsqlDbType.Bigint) { Value = query.RunId.HasValue ? query.RunId.Value.Value : DBNull.Value });
+
+        Dictionary<int, (long Total, long Ready, long Retry)> countsByBucket = new();
+        long totalWaiting = 0;
+        long totalReady = 0;
+        long totalRetry = 0;
+        double? oldestMs = null;
+
+        await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            int idx = reader.GetInt32(0);
+            long total = reader.GetInt64(1);
+            long ready = reader.GetInt64(2);
+            long retry = reader.GetInt64(3);
+            double maxAge = reader.IsDBNull(4) ? 0.0 : reader.GetDouble(4);
+
+            countsByBucket[idx] = (total, ready, retry);
+            totalWaiting += total;
+            totalReady += ready;
+            totalRetry += retry;
+            if (!oldestMs.HasValue || maxAge > oldestMs.Value)
+            {
+                oldestMs = maxAge;
+            }
+        }
+
+        return new WaitAgeHistogramSnapshot(
+            query.RunId,
+            asOfUtc,
+            totalWaiting,
+            totalReady,
+            totalRetry,
+            totalWaiting > 0 ? oldestMs : null,
+            BuildWaitAgeBuckets(countsByBucket));
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<OutputsSummarySnapshot> QueryOutputsSummaryAsync(
+        OutputsSummaryQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        (bool wildcard, string[] allowedTenants) = ResolveTenantScope(query.AllowedTenantIds, query.TenantId);
+        DateTimeOffset asOfUtc = DateTimeOffset.UtcNow;
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return new OutputsSummarySnapshot(query.RunId, asOfUtc, 0, 0, [], 0, 0, 0, 0, 0, []);
+        }
+
+        DateTimeOffset? fromUtc = query.FromUtc?.ToUniversalTime();
+        DateTimeOffset? toUtc = query.ToUtc?.ToUniversalTime();
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        List<OutputSchemaSummary> bySchema = [];
+        long validRecordCount = 0;
+        long totalJsonBytes = 0;
+
+        await using (NpgsqlCommand resCmd = new("""
+            SELECT res.schema_id,
+                   COUNT(*) AS record_count,
+                   COALESCE(SUM(octet_length(res.payload_json)), 0)::BIGINT AS total_json_bytes
+            FROM runtime.result res
+            INNER JOIN runtime.run r ON r.run_id = res.run_id
+            WHERE (@wildcard OR r.tenant_id = ANY(@allowed_tenants))
+              AND (@tenant_id IS NULL OR r.tenant_id = @tenant_id)
+              AND (@run_id IS NULL OR res.run_id = @run_id)
+              AND (@spider_id IS NULL OR r.spider_id = @spider_id)
+              AND (@from_utc IS NULL OR res.created_at >= @from_utc)
+              AND (@to_utc IS NULL OR res.created_at <= @to_utc)
+            GROUP BY res.schema_id
+            ORDER BY record_count DESC, res.schema_id ASC;
+            """, conn))
+        {
+            resCmd.Parameters.AddWithValue("@wildcard", wildcard);
+            resCmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+            resCmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = query.TenantId.HasValue ? query.TenantId.Value.Value : DBNull.Value });
+            resCmd.Parameters.Add(new NpgsqlParameter("@run_id", NpgsqlDbType.Bigint) { Value = query.RunId.HasValue ? query.RunId.Value.Value : DBNull.Value });
+            resCmd.Parameters.Add(new NpgsqlParameter("@spider_id", NpgsqlDbType.Text) { Value = query.SpiderId.HasValue ? query.SpiderId.Value.Value : DBNull.Value });
+            resCmd.Parameters.Add(new NpgsqlParameter("@from_utc", NpgsqlDbType.TimestampTz) { Value = fromUtc.HasValue ? fromUtc.Value : DBNull.Value });
+            resCmd.Parameters.Add(new NpgsqlParameter("@to_utc", NpgsqlDbType.TimestampTz) { Value = toUtc.HasValue ? toUtc.Value : DBNull.Value });
+
+            await using NpgsqlDataReader reader = await resCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string schemaId = reader.GetString(0);
+                long count = reader.GetInt64(1);
+                long bytes = reader.GetInt64(2);
+                validRecordCount += count;
+                totalJsonBytes += bytes;
+                bySchema.Add(new OutputSchemaSummary(schemaId, count, bytes));
+            }
+        }
+
+        List<OutputContentTypeSummary> byContentType = [];
+        long fileRefCount = 0;
+        long distinctObjectCount = 0;
+        long totalLogicalBytes = 0;
+        long deduplicatedPhysicalBytes = 0;
+
+        await using (NpgsqlCommand assetCmd = new("""
+            WITH matched_refs AS (
+                SELECT ar.reference_id,
+                       ar.tenant_id,
+                       ar.sha256_digest,
+                       ao.length_bytes,
+                       COALESCE(NULLIF(ao.content_type, ''), 'application/octet-stream') AS content_type
+                FROM assets.reference ar
+                INNER JOIN assets.object ao
+                  ON ao.tenant_id = ar.tenant_id
+                 AND ao.sha256_digest = ar.sha256_digest
+                LEFT JOIN runtime.run r ON r.run_id = ar.run_id
+                WHERE (@wildcard OR ar.tenant_id = ANY(@allowed_tenants))
+                  AND (@tenant_id IS NULL OR ar.tenant_id = @tenant_id)
+                  AND (@run_id IS NULL OR ar.run_id = @run_id)
+                  AND (@spider_id IS NULL OR r.spider_id = @spider_id)
+                  AND (@from_utc IS NULL OR ar.created_at >= @from_utc)
+                  AND (@to_utc IS NULL OR ar.created_at <= @to_utc)
+            ),
+            distinct_objs AS (
+                SELECT DISTINCT tenant_id, sha256_digest, length_bytes, content_type
+                FROM matched_refs
+            ),
+            ref_by_ct AS (
+                SELECT content_type,
+                       COUNT(*)::BIGINT AS ref_count,
+                       COALESCE(SUM(length_bytes), 0)::BIGINT AS logical_bytes
+                FROM matched_refs
+                GROUP BY content_type
+            ),
+            obj_by_ct AS (
+                SELECT content_type,
+                       COUNT(*)::BIGINT AS obj_count,
+                       COALESCE(SUM(length_bytes), 0)::BIGINT AS physical_bytes
+                FROM distinct_objs
+                GROUP BY content_type
+            )
+            SELECT r.content_type,
+                   r.ref_count,
+                   o.obj_count,
+                   r.logical_bytes,
+                   o.physical_bytes
+            FROM ref_by_ct r
+            INNER JOIN obj_by_ct o ON o.content_type = r.content_type
+            ORDER BY r.logical_bytes DESC, r.content_type ASC;
+            """, conn))
+        {
+            assetCmd.Parameters.AddWithValue("@wildcard", wildcard);
+            assetCmd.Parameters.Add(new NpgsqlParameter("@allowed_tenants", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = allowedTenants });
+            assetCmd.Parameters.Add(new NpgsqlParameter("@tenant_id", NpgsqlDbType.Text) { Value = query.TenantId.HasValue ? query.TenantId.Value.Value : DBNull.Value });
+            assetCmd.Parameters.Add(new NpgsqlParameter("@run_id", NpgsqlDbType.Bigint) { Value = query.RunId.HasValue ? query.RunId.Value.Value : DBNull.Value });
+            assetCmd.Parameters.Add(new NpgsqlParameter("@spider_id", NpgsqlDbType.Text) { Value = query.SpiderId.HasValue ? query.SpiderId.Value.Value : DBNull.Value });
+            assetCmd.Parameters.Add(new NpgsqlParameter("@from_utc", NpgsqlDbType.TimestampTz) { Value = fromUtc.HasValue ? fromUtc.Value : DBNull.Value });
+            assetCmd.Parameters.Add(new NpgsqlParameter("@to_utc", NpgsqlDbType.TimestampTz) { Value = toUtc.HasValue ? toUtc.Value : DBNull.Value });
+
+            await using NpgsqlDataReader reader = await assetCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string ctName = reader.GetString(0);
+                long refs = reader.GetInt64(1);
+                long objs = reader.GetInt64(2);
+                long logical = reader.GetInt64(3);
+                long physical = reader.GetInt64(4);
+                fileRefCount += refs;
+                distinctObjectCount += objs;
+                totalLogicalBytes += logical;
+                deduplicatedPhysicalBytes += physical;
+                byContentType.Add(new OutputContentTypeSummary(ctName, refs, objs, logical, physical));
+            }
+        }
+
+        long dedupSavings = Math.Max(0L, totalLogicalBytes - deduplicatedPhysicalBytes);
+        return new OutputsSummarySnapshot(
+            query.RunId,
+            asOfUtc,
+            validRecordCount,
+            totalJsonBytes,
+            bySchema,
+            fileRefCount,
+            distinctObjectCount,
+            totalLogicalBytes,
+            deduplicatedPhysicalBytes,
+            dedupSavings,
+            byContentType);
+    }
+
+    private static WaitAgeBucket[] BuildWaitAgeBuckets(Dictionary<int, (long Total, long Ready, long Retry)>? counts)
+    {
+        (string Label, long Lower, long? Upper)[] defs =
+        [
+            ("<1s", 0L, 1_000L),
+            ("1-5s", 1_000L, 5_000L),
+            ("5-30s", 5_000L, 30_000L),
+            ("30s-2m", 30_000L, 120_000L),
+            ("2-10m", 120_000L, 600_000L),
+            (">10m", 600_000L, null),
+        ];
+
+        WaitAgeBucket[] buckets = new WaitAgeBucket[defs.Length];
+        for (int i = 0; i < defs.Length; i++)
+        {
+            (long Total, long Ready, long Retry) c = counts is not null && counts.TryGetValue(i, out var found)
+                ? found
+                : (0L, 0L, 0L);
+            buckets[i] = new WaitAgeBucket(defs[i].Label, defs[i].Lower, defs[i].Upper, c.Total, c.Ready, c.Retry);
+        }
+
+        return buckets;
     }
 
 }

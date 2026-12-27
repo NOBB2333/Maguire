@@ -192,6 +192,21 @@ public readonly record struct DeliveryResult(
     string? ErrorMessage = null);
 
 /// <summary>
+/// Filter specification for querying durable transactional outbox events (<c>GET /v1/outbox</c>).
+/// </summary>
+/// <param name="AllowedTenantIds">Authorized tenant identifiers (<see langword="null"/> for operator admins).</param>
+/// <param name="TenantId">Optional explicit tenant filter.</param>
+/// <param name="State">Optional delivery state filter (e.g., <see cref="OutboxDeliveryState.DeadLetter"/>).</param>
+/// <param name="SubscriptionId">Optional target subscription identifier filter.</param>
+/// <param name="Limit">Maximum rows to return (clamped to [1, 200]).</param>
+public sealed record OutboxEventsQuery(
+    IReadOnlyList<string>? AllowedTenantIds = null,
+    TenantId? TenantId = null,
+    OutboxDeliveryState? State = null,
+    string? SubscriptionId = null,
+    int Limit = 100);
+
+/// <summary>
 /// Authoritative transactional outbox store port (<c>TECHNICAL-SPEC.md</c> §11.3, <c>R08</c>).
 /// </summary>
 public interface IOutboxStore
@@ -449,6 +464,14 @@ public interface IOutboxStore
                 errorMessage ?? "Delivery failed.",
                 utcNow,
                 ct);
+
+    /// <summary>
+    /// Queries durable outbox events filtered by tenant scope, delivery state, and optional subscription identifier.
+    /// </summary>
+    ValueTask<IReadOnlyList<OutboxEventRecord>> QueryEventsAsync(
+        OutboxEventsQuery query,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("QueryEventsAsync is not implemented by this IOutboxStore.");
 }
 
 /// <summary>
@@ -591,6 +614,28 @@ public interface ISubscriptionStore
         TenantId? tenantId = null,
         string? eventType = null,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists delivery subscriptions (active and inactive) filtered by authorized tenants, active status, and transport kind.
+    /// </summary>
+    ValueTask<IReadOnlyList<DeliverySubscription>> ListSubscriptionsAsync(
+        IReadOnlyList<string>? allowedTenantIds = null,
+        TenantId? tenantId = null,
+        bool? isActive = null,
+        SubscriptionKind? kind = null,
+        int limit = 100,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("ListSubscriptionsAsync is not implemented by this ISubscriptionStore.");
+
+    /// <summary>
+    /// Deletes a tenant-owned delivery subscription by identifier.
+    /// </summary>
+    /// <returns><see langword="true"/> if deleted; <see langword="false"/> if no matching tenant-owned row existed.</returns>
+    ValueTask<bool> DeleteSubscriptionAsync(
+        string subscriptionId,
+        TenantId tenantId,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("DeleteSubscriptionAsync is not implemented by this ISubscriptionStore.");
 }
 
 /// <summary>

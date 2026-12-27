@@ -274,6 +274,7 @@ message StagedAssetCommitGrpc {
   string source_uri = 12;
   string authorization_scope = 13;
   string etag = 14;
+  bool reused_from_not_modified = 15;
 }
 
 message CommitBatchItemGrpc {
@@ -291,6 +292,15 @@ message CommitBatchItemGrpc {
   string error_category = 12;
   string error_message = 13;
   string completed_at_utc = 14;
+  optional double queue_wait_ms = 15;
+  optional double quota_wait_ms = 16;
+  optional double http_ms = 17;
+  optional double playwright_ms = 18;
+  optional double download_ms = 19;
+  optional double parse_ms = 20;
+  optional double commit_ms = 21;
+  optional int32 http_status_code = 22;
+  optional int64 response_bytes = 23;
 }
 
 message ShardTransferGrpc {

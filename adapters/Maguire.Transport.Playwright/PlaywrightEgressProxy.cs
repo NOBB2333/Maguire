@@ -94,9 +94,13 @@ public sealed class PlaywrightProxySessionLease : IDisposable
 /// </summary>
 public sealed class PlaywrightEgressProxy : IAsyncDisposable
 {
+    /// <summary>Default global buffered-byte ceiling across all concurrent proxy connections (64 MiB).</summary>
+    public const long DefaultMaxTotalBufferedBytes = 64L * 1024 * 1024;
+
     private const int MaxRequestHeaderBytes = 64 * 1024;
     private const long MaxRequestBodyBytes = 8L * 1024 * 1024;
     private const int CopyBufferBytes = 32 * 1024;
+    internal const int DefaultMaxConcurrentConnections = 256;
 
     private static readonly HashSet<string> HopByHopRequestHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -139,6 +143,8 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
 
     private readonly IResourceGovernor _resourceGovernor;
     private readonly Func<string, CancellationToken, ValueTask<IPAddress[]>>? _dnsResolver;
+    private readonly SemaphoreSlim _connectionGate;
+    private readonly long _maxTotalBufferedBytes;
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<string, ProxySessionEntry> _sessions = new(StringComparer.Ordinal);
@@ -146,6 +152,7 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
     private readonly Task _acceptLoopTask;
 
     private long _nextClientId;
+    private long _currentBufferedBytes;
     private long _blockedRequestCount;
     private long _forwardedRequestCount;
     private int _disposed;
@@ -156,10 +163,39 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
     public PlaywrightEgressProxy(
         IResourceGovernor resourceGovernor,
         Func<string, CancellationToken, ValueTask<IPAddress[]>>? dnsResolver = null)
+        : this(resourceGovernor, dnsResolver, DefaultMaxConcurrentConnections, DefaultMaxTotalBufferedBytes)
+    {
+    }
+
+    /// <summary>
+    /// Starts a loopback validating HTTP/CONNECT egress proxy bound to <c>127.0.0.1:0</c> with a bounded
+    /// concurrent TCP connection ceiling.
+    /// </summary>
+    public PlaywrightEgressProxy(
+        IResourceGovernor resourceGovernor,
+        Func<string, CancellationToken, ValueTask<IPAddress[]>>? dnsResolver,
+        int maxConcurrentConnections)
+        : this(resourceGovernor, dnsResolver, maxConcurrentConnections, DefaultMaxTotalBufferedBytes)
+    {
+    }
+
+    /// <summary>
+    /// Starts a loopback validating HTTP/CONNECT egress proxy bound to <c>127.0.0.1:0</c> with bounded
+    /// concurrent TCP connections and a global buffered-byte budget across all connections.
+    /// </summary>
+    public PlaywrightEgressProxy(
+        IResourceGovernor resourceGovernor,
+        Func<string, CancellationToken, ValueTask<IPAddress[]>>? dnsResolver,
+        int maxConcurrentConnections,
+        long maxTotalBufferedBytes)
     {
         ArgumentNullException.ThrowIfNull(resourceGovernor);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxConcurrentConnections);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTotalBufferedBytes);
         _resourceGovernor = resourceGovernor;
         _dnsResolver = dnsResolver;
+        _connectionGate = new SemaphoreSlim(maxConcurrentConnections, maxConcurrentConnections);
+        _maxTotalBufferedBytes = maxTotalBufferedBytes;
 
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
@@ -170,6 +206,12 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
 
     /// <summary>Gets the bound loopback proxy URI (<c>http://127.0.0.1:&lt;port&gt;</c>).</summary>
     public Uri ProxyUri { get; }
+
+    /// <summary>Gets the configured global buffered-byte budget across all concurrent proxy connections.</summary>
+    public long MaxTotalBufferedBytes => _maxTotalBufferedBytes;
+
+    /// <summary>Gets the current number of buffered bytes reserved across all active proxy connections.</summary>
+    public long CurrentBufferedBytes => Volatile.Read(ref _currentBufferedBytes);
 
     /// <summary>Gets the cumulative count of requests, redirects, WebSockets, or CONNECT tunnels blocked by policy.</summary>
     public long BlockedRequestCount => Volatile.Read(ref _blockedRequestCount);
@@ -251,7 +293,7 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
         {
         }
 
-        // Drain ALL active client handlers BEFORE disposing _shutdownCts!
+        // Drain ALL active client handlers BEFORE disposing _shutdownCts and _connectionGate!
         Task[] remainingClients = _activeClientTasks.Values.ToArray();
         if (remainingClients.Length > 0)
         {
@@ -264,6 +306,7 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
             }
         }
 
+        _connectionGate.Dispose();
         _shutdownCts.Dispose();
     }
 
@@ -271,16 +314,11 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
     {
         while (!ct.IsCancellationRequested)
         {
-            TcpClient client;
             try
             {
-                client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                await _connectionGate.WaitAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (SocketException)
             {
                 break;
             }
@@ -289,15 +327,59 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
                 break;
             }
 
+            TcpClient client;
+            try
+            {
+                client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                ReleaseConnectionSlot();
+                break;
+            }
+            catch (SocketException)
+            {
+                ReleaseConnectionSlot();
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                ReleaseConnectionSlot();
+                break;
+            }
+            catch
+            {
+                ReleaseConnectionSlot();
+                throw;
+            }
+
             long clientId = Interlocked.Increment(ref _nextClientId);
             TaskCompletionSource registered = new(TaskCreationOptions.RunContinuationsAsynchronously);
             Task handlerTask = Task.Run(async () =>
             {
-                await registered.Task.ConfigureAwait(false);
-                await HandleClientTrackedAsync(client, clientId, ct).ConfigureAwait(false);
+                try
+                {
+                    await registered.Task.ConfigureAwait(false);
+                    await HandleClientTrackedAsync(client, clientId, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReleaseConnectionSlot();
+                }
             }, CancellationToken.None);
             _activeClientTasks[clientId] = handlerTask;
             registered.TrySetResult();
+        }
+    }
+
+    private void ReleaseConnectionSlot()
+    {
+        try
+        {
+            _connectionGate.Release();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -456,43 +538,63 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
                 return;
             }
 
-            Interlocked.Increment(ref _forwardedRequestCount);
-            using (upstreamSocket)
-            using (NetworkStream upstreamStream = new(upstreamSocket, ownsSocket: false))
+            long tunnelBufferBytes = CopyBufferBytes * 2L;
+            if (!TryReserveBufferedBytes(tunnelBufferBytes))
             {
-                byte[] established = "HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray();
-                await clientStream.WriteAsync(established, ct).ConfigureAwait(false);
-                await clientStream.FlushAsync(ct).ConfigureAwait(false);
+                RecordBlocked(session, request.Target);
+                await WriteSimpleResponseAsync(
+                    clientStream,
+                    503,
+                    "Service Unavailable",
+                    [("X-Maguire-BufferBudget-Exceeded", "1")],
+                    ct).ConfigureAwait(false);
+                return;
+            }
 
-                if (request.BufferedBodyPrefix.Length > 0)
+            try
+            {
+                Interlocked.Increment(ref _forwardedRequestCount);
+                using (upstreamSocket)
+                using (NetworkStream upstreamStream = new(upstreamSocket, ownsSocket: false))
                 {
-                    await upstreamStream.WriteAsync(request.BufferedBodyPrefix, ct).ConfigureAwait(false);
-                }
+                    byte[] established = "HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray();
+                    await clientStream.WriteAsync(established, ct).ConfigureAwait(false);
+                    await clientStream.FlushAsync(ct).ConfigureAwait(false);
 
-                using CancellationTokenSource tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                using CancellationTokenRegistration abortSocketReg = tunnelCts.Token.Register(() =>
-                {
-                    // Force immediate unblock of pending socket I/O when session lease disposes or deadline expires!
+                    if (request.BufferedBodyPrefix.Length > 0)
+                    {
+                        await upstreamStream.WriteAsync(request.BufferedBodyPrefix, ct).ConfigureAwait(false);
+                    }
+
+                    using CancellationTokenSource tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    using CancellationTokenRegistration abortSocketReg = tunnelCts.Token.Register(() =>
+                    {
+                        // Force immediate unblock of pending socket I/O when session lease disposes or deadline expires!
+                        try
+                        {
+                            upstreamSocket.Dispose();
+                        }
+                        catch
+                        {
+                        }
+                    });
+
+                    Task c2u = CopyUntilEofAsync(clientStream, upstreamStream, tunnelCts.Token);
+                    Task u2c = CopyUntilEofAsync(upstreamStream, clientStream, tunnelCts.Token);
+                    await Task.WhenAny(c2u, u2c).ConfigureAwait(false);
+                    await tunnelCts.CancelAsync().ConfigureAwait(false);
                     try
                     {
-                        upstreamSocket.Dispose();
+                        await Task.WhenAll(c2u, u2c).ConfigureAwait(false);
                     }
                     catch
                     {
                     }
-                });
-
-                Task c2u = CopyUntilEofAsync(clientStream, upstreamStream, tunnelCts.Token);
-                Task u2c = CopyUntilEofAsync(upstreamStream, clientStream, tunnelCts.Token);
-                await Task.WhenAny(c2u, u2c).ConfigureAwait(false);
-                await tunnelCts.CancelAsync().ConfigureAwait(false);
-                try
-                {
-                    await Task.WhenAll(c2u, u2c).ConfigureAwait(false);
                 }
-                catch
-                {
-                }
+            }
+            finally
+            {
+                ReleaseBufferedBytes(tunnelBufferBytes);
             }
         }
     }
@@ -550,98 +652,138 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
         }
 
         byte[]? requestBody = null;
+        long reservedRequestBytes = 0;
         if (contentLength > 0)
         {
-            if (contentLength > MaxRequestBodyBytes)
+            if (contentLength > MaxRequestBodyBytes || contentLength > _maxTotalBufferedBytes)
             {
-                await WriteSimpleResponseAsync(clientStream, 413, "Payload Too Large", extraHeaders: null, ct)
+                RecordBlocked(session, targetUri.AbsoluteUri);
+                await WriteSimpleResponseAsync(
+                    clientStream,
+                    413,
+                    "Payload Too Large",
+                    [("X-Maguire-BufferBudget-Exceeded", "1")],
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (!TryReserveBufferedBytes(contentLength))
+            {
+                RecordBlocked(session, targetUri.AbsoluteUri);
+                await WriteSimpleResponseAsync(
+                    clientStream,
+                    503,
+                    "Service Unavailable",
+                    [("X-Maguire-BufferBudget-Exceeded", "1")],
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            reservedRequestBytes = contentLength;
+        }
+
+        IResourcePermit ownedPermit;
+        HttpResponseMessage upstreamResponse;
+        try
+        {
+            if (contentLength > 0)
+            {
+                requestBody = new byte[contentLength];
+                int copied = Math.Min(request.BufferedBodyPrefix.Length, (int)contentLength);
+                if (copied > 0)
+                {
+                    Buffer.BlockCopy(request.BufferedBodyPrefix, 0, requestBody, 0, copied);
+                }
+
+                while (copied < requestBody.Length)
+                {
+                    int read = await clientStream.ReadAsync(requestBody.AsMemory(copied, requestBody.Length - copied), ct)
+                        .ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        return;
+                    }
+
+                    copied += read;
+                }
+            }
+
+            // Meter EVERY physical HTTP request / subresource via IResourceGovernor (single-authoritative egress metering)!
+            try
+            {
+                ownedPermit = await AcquireProxyPermitAsync(session.Policy, ct).ConfigureAwait(false);
+            }
+            catch (QuotaAdmissionException)
+            {
+                RecordBlocked(session, targetUri.AbsoluteUri);
+                await WriteSimpleResponseAsync(clientStream, 429, "Too Many Requests", extraHeaders: null, ct)
                     .ConfigureAwait(false);
                 return;
             }
 
-            requestBody = new byte[contentLength];
-            int copied = Math.Min(request.BufferedBodyPrefix.Length, (int)contentLength);
-            if (copied > 0)
+            try
             {
-                Buffer.BlockCopy(request.BufferedBodyPrefix, 0, requestBody, 0, copied);
-            }
+                using HttpRequestMessage outbound = new(new HttpMethod(request.Method), targetUri);
+                if (requestBody is not null)
+                {
+                    outbound.Content = new ByteArrayContent(requestBody);
+                }
 
-            while (copied < requestBody.Length)
-            {
-                int read = await clientStream.ReadAsync(requestBody.AsMemory(copied, requestBody.Length - copied), ct)
-                    .ConfigureAwait(false);
-                if (read == 0)
+                for (int i = 0; i < request.Headers.Count; i++)
+                {
+                    (string name, string value) = request.Headers[i];
+                    if (HopByHopRequestHeaders.Contains(name) ||
+                        string.Equals(name, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (ContentHeaderNames.Contains(name))
+                    {
+                        outbound.Content?.Headers.TryAddWithoutValidation(name, value);
+                    }
+                    else
+                    {
+                        outbound.Headers.TryAddWithoutValidation(name, value);
+                    }
+                }
+
+                try
+                {
+                    Interlocked.Increment(ref _forwardedRequestCount);
+                    upstreamResponse = await session.OutboundInvoker.SendAsync(outbound, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (HasSsrfBlockedException(ex))
+                {
+                    RecordBlocked(session, targetUri.AbsoluteUri);
+                    await WriteSimpleResponseAsync(clientStream, 403, "Forbidden", [("X-Maguire-Ssrf-Blocked", "dns")], ct)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     return;
                 }
-
-                copied += read;
+                catch
+                {
+                    await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway", extraHeaders: null, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    return;
+                }
             }
-        }
-
-        // Meter EVERY physical HTTP request / subresource via IResourceGovernor (single-authoritative egress metering)!
-        IResourcePermit permit;
-        try
-        {
-            permit = await AcquireProxyPermitAsync(session.Policy, ct).ConfigureAwait(false);
-        }
-        catch (QuotaAdmissionException)
-        {
-            RecordBlocked(session, targetUri.AbsoluteUri);
-            await WriteSimpleResponseAsync(clientStream, 429, "Too Many Requests", extraHeaders: null, ct)
-                .ConfigureAwait(false);
-            return;
-        }
-
-        await using IResourcePermit ownedPermit = permit;
-
-        using HttpRequestMessage outbound = new(new HttpMethod(request.Method), targetUri);
-        if (requestBody is not null)
-        {
-            outbound.Content = new ByteArrayContent(requestBody);
-        }
-
-        for (int i = 0; i < request.Headers.Count; i++)
-        {
-            (string name, string value) = request.Headers[i];
-            if (HopByHopRequestHeaders.Contains(name))
+            catch
             {
-                continue;
+                await ownedPermit.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
-
-            if (ContentHeaderNames.Contains(name))
-            {
-                outbound.Content?.Headers.TryAddWithoutValidation(name, value);
-            }
-            else
-            {
-                outbound.Headers.TryAddWithoutValidation(name, value);
-            }
+        }
+        finally
+        {
+            requestBody = null;
+            ReleaseBufferedBytes(reservedRequestBytes);
         }
 
-        HttpResponseMessage upstreamResponse;
-        try
-        {
-            Interlocked.Increment(ref _forwardedRequestCount);
-            upstreamResponse = await session.OutboundInvoker.SendAsync(outbound, ct).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (HasSsrfBlockedException(ex))
-        {
-            RecordBlocked(session, targetUri.AbsoluteUri);
-            await WriteSimpleResponseAsync(clientStream, 403, "Forbidden", [("X-Maguire-Ssrf-Blocked", "dns")], ct)
-                .ConfigureAwait(false);
-            return;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            return;
-        }
-        catch
-        {
-            await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway", extraHeaders: null, CancellationToken.None)
-                .ConfigureAwait(false);
-            return;
-        }
+        await using IResourcePermit permitScope = ownedPermit;
 
         using (upstreamResponse)
         {
@@ -724,42 +866,81 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
 
             sb.Append("Connection: close\r\n\r\n");
             byte[] headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
-            await clientStream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
 
-            if (!string.Equals(request.Method, "HEAD", StringComparison.OrdinalIgnoreCase) &&
-                statusCode is not (204 or 304))
+            bool hasResponseBody =
+                !string.Equals(request.Method, "HEAD", StringComparison.OrdinalIgnoreCase) &&
+                statusCode is not (204 or 304);
+            long responseBufferBytes = 0;
+            if (hasResponseBody)
             {
-                await using Stream bodyStream = await upstreamResponse.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                byte[] buf = ArrayPool<byte>.Shared.Rent(CopyBufferBytes);
-                long forwardedBytes = 0;
-                try
+                long? declaredLen = upstreamResponse.Content.Headers.ContentLength;
+                if (declaredLen == 0)
                 {
-                    while (true)
-                    {
-                        int read = await bodyStream.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
-                        if (read == 0)
-                        {
-                            break;
-                        }
-
-                        forwardedBytes += read;
-                        if (forwardedBytes > maxForwardBytes)
-                        {
-                            RecordBlocked(session, targetUri.AbsoluteUri);
-                            client.Close();
-                            return;
-                        }
-
-                        await clientStream.WriteAsync(buf.AsMemory(0, read), ct).ConfigureAwait(false);
-                    }
+                    hasResponseBody = false;
                 }
-                finally
+                else
                 {
-                    ArrayPool<byte>.Shared.Return(buf);
+                    long desired = declaredLen is > 0
+                        ? Math.Min(CopyBufferBytes, declaredLen.Value)
+                        : CopyBufferBytes;
+                    responseBufferBytes = Math.Min(desired, maxForwardBytes);
+                    if (responseBufferBytes > 0 && !TryReserveBufferedBytes(responseBufferBytes))
+                    {
+                        RecordBlocked(session, targetUri.AbsoluteUri);
+                        await WriteSimpleResponseAsync(
+                            clientStream,
+                            503,
+                            "Service Unavailable",
+                            [("X-Maguire-BufferBudget-Exceeded", "1")],
+                            ct).ConfigureAwait(false);
+                        return;
+                    }
                 }
             }
 
-            await clientStream.FlushAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await clientStream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+
+                if (hasResponseBody)
+                {
+                    await using Stream bodyStream = await upstreamResponse.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    int chunkLimit = (int)Math.Max(1, responseBufferBytes);
+                    byte[] buf = ArrayPool<byte>.Shared.Rent(chunkLimit);
+                    long forwardedBytes = 0;
+                    try
+                    {
+                        while (true)
+                        {
+                            int read = await bodyStream.ReadAsync(buf.AsMemory(0, chunkLimit), ct).ConfigureAwait(false);
+                            if (read == 0)
+                            {
+                                break;
+                            }
+
+                            forwardedBytes += read;
+                            if (forwardedBytes > maxForwardBytes)
+                            {
+                                RecordBlocked(session, targetUri.AbsoluteUri);
+                                client.Close();
+                                return;
+                            }
+
+                            await clientStream.WriteAsync(buf.AsMemory(0, read), ct).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buf);
+                    }
+                }
+
+                await clientStream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                ReleaseBufferedBytes(responseBufferBytes);
+            }
         }
     }
 
@@ -801,6 +982,38 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
         public long ReservedBytes => 0;
         public void Dispose() { }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private bool TryReserveBufferedBytes(long bytes)
+    {
+        if (bytes <= 0)
+        {
+            return true;
+        }
+
+        while (true)
+        {
+            long current = Volatile.Read(ref _currentBufferedBytes);
+            if (bytes > _maxTotalBufferedBytes - current)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _currentBufferedBytes, current + bytes, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    private void ReleaseBufferedBytes(long bytes)
+    {
+        if (bytes <= 0)
+        {
+            return;
+        }
+
+        Interlocked.Add(ref _currentBufferedBytes, -bytes);
     }
 
     private void RecordBlocked(ProxySessionEntry session, string target)
@@ -940,9 +1153,8 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
     {
         string formattedHost = host.Contains(':', StringComparison.Ordinal) ? $"[{host}]" : host;
         Uri httpsCandidate = new(string.Create(CultureInfo.InvariantCulture, $"https://{formattedHost}:{port}"), UriKind.Absolute);
-        Uri httpCandidate = new(string.Create(CultureInfo.InvariantCulture, $"http://{formattedHost}:{port}"), UriKind.Absolute);
 
-        if (!policy.Target.MatchesOrigin(httpsCandidate) && !policy.Target.MatchesOrigin(httpCandidate))
+        if (!policy.Target.MatchesOrigin(httpsCandidate))
         {
             return false;
         }
@@ -954,16 +1166,12 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
 
         string originWithPort = string.Create(CultureInfo.InvariantCulture, $"https://{formattedHost}:{port}");
         string originDefault = port == 443 ? $"https://{formattedHost}" : originWithPort;
-        string httpWithPort = string.Create(CultureInfo.InvariantCulture, $"http://{formattedHost}:{port}");
-        string httpDefault = port == 80 ? $"http://{formattedHost}" : httpWithPort;
 
         for (int i = 0; i < policy.AllowedOrigins.Count; i++)
         {
             string allowed = policy.AllowedOrigins[i].TrimEnd('/');
             if (string.Equals(allowed, originWithPort, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(allowed, originDefault, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(allowed, httpWithPort, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(allowed, httpDefault, StringComparison.OrdinalIgnoreCase))
+                string.Equals(allowed, originDefault, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -1006,66 +1214,73 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
 
     private static async Task<ParsedProxyRequest?> ReadHttpRequestHeadAsync(Stream stream, CancellationToken ct)
     {
-        byte[] buffer = new byte[MaxRequestHeaderBytes];
-        int total = 0;
-        int headerEnd = -1;
-
-        while (total < buffer.Length)
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(MaxRequestHeaderBytes);
+        try
         {
-            int read = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), ct).ConfigureAwait(false);
-            if (read == 0)
+            int total = 0;
+            int headerEnd = -1;
+
+            while (total < MaxRequestHeaderBytes)
+            {
+                int read = await stream.ReadAsync(buffer.AsMemory(total, MaxRequestHeaderBytes - total), ct).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    return null;
+                }
+
+                total += read;
+                headerEnd = FindHeaderTerminator(buffer.AsSpan(0, total));
+                if (headerEnd >= 0)
+                {
+                    break;
+                }
+            }
+
+            if (headerEnd < 0)
             {
                 return null;
             }
 
-            total += read;
-            headerEnd = FindHeaderTerminator(buffer.AsSpan(0, total));
-            if (headerEnd >= 0)
+            string headText = Encoding.ASCII.GetString(buffer, 0, headerEnd);
+            string[] lines = headText.Split("\r\n", StringSplitOptions.None);
+            if (lines.Length == 0 || string.IsNullOrWhiteSpace(lines[0]))
             {
-                break;
-            }
-        }
-
-        if (headerEnd < 0)
-        {
-            return null;
-        }
-
-        string headText = Encoding.ASCII.GetString(buffer, 0, headerEnd);
-        string[] lines = headText.Split("\r\n", StringSplitOptions.None);
-        if (lines.Length == 0 || string.IsNullOrWhiteSpace(lines[0]))
-        {
-            return null;
-        }
-
-        string[] requestParts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (requestParts.Length < 3)
-        {
-            return null;
-        }
-
-        List<(string Name, string Value)> headers = new(lines.Length);
-        for (int i = 1; i < lines.Length; i++)
-        {
-            string line = lines[i];
-            if (line.Length == 0)
-            {
-                continue;
+                return null;
             }
 
-            int colon = line.IndexOf(':');
-            if (colon <= 0)
+            string[] requestParts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (requestParts.Length < 3)
             {
-                continue;
+                return null;
             }
 
-            headers.Add((line[..colon].Trim(), line[(colon + 1)..].Trim()));
-        }
+            List<(string Name, string Value)> headers = new(lines.Length);
+            for (int i = 1; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (line.Length == 0)
+                {
+                    continue;
+                }
 
-        int bodyStart = headerEnd + 4;
-        int prefixLen = total - bodyStart;
-        byte[] prefix = prefixLen > 0 ? buffer.AsSpan(bodyStart, prefixLen).ToArray() : [];
-        return new ParsedProxyRequest(requestParts[0], requestParts[1], headers, prefix);
+                int colon = line.IndexOf(':');
+                if (colon <= 0)
+                {
+                    continue;
+                }
+
+                headers.Add((line[..colon].Trim(), line[(colon + 1)..].Trim()));
+            }
+
+            int bodyStart = headerEnd + 4;
+            int prefixLen = total - bodyStart;
+            byte[] prefix = prefixLen > 0 ? buffer.AsSpan(bodyStart, prefixLen).ToArray() : [];
+            return new ParsedProxyRequest(requestParts[0], requestParts[1], headers, prefix);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static int FindHeaderTerminator(ReadOnlySpan<byte> span)
@@ -1263,7 +1478,7 @@ public sealed class PlaywrightEgressProxy : IAsyncDisposable
             return false;
         }
 
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absolute))
+        if (!trimmed.StartsWith('/') && Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absolute))
         {
             nextUri = absolute;
             return true;

@@ -341,6 +341,29 @@ public enum AttemptOutcomeKind
 }
 
 /// <summary>
+/// Optional per-phase timing and HTTP response metadata captured for a single Task attempt (Schema V12).
+/// </summary>
+/// <param name="QueueWaitMs">Elapsed milliseconds between task availability and worker lease claim.</param>
+/// <param name="QuotaWaitMs">Cumulative milliseconds spent waiting for resource admission/stage permits.</param>
+/// <param name="HttpMs">Cumulative milliseconds spent executing HTTP transport calls (excluding admission wait).</param>
+/// <param name="PlaywrightMs">Cumulative milliseconds spent executing Playwright browser transport calls (excluding admission wait).</param>
+/// <param name="DownloadMs">Cumulative milliseconds spent executing file/asset downloader transport calls (excluding admission wait).</param>
+/// <param name="ParseMs">Cumulative milliseconds spent executing spider handler/operation parsing logic.</param>
+/// <param name="CommitMs">Elapsed milliseconds spent committing attempt outcomes and effects.</param>
+/// <param name="HttpStatusCode">Last observed HTTP response status code for this attempt, if any.</param>
+/// <param name="ResponseBytes">Cumulative response payload byte count observed during this attempt, if any.</param>
+public sealed record AttemptPhaseTimings(
+    double? QueueWaitMs = null,
+    double? QuotaWaitMs = null,
+    double? HttpMs = null,
+    double? PlaywrightMs = null,
+    double? DownloadMs = null,
+    double? ParseMs = null,
+    double? CommitMs = null,
+    int? HttpStatusCode = null,
+    long? ResponseBytes = null);
+
+/// <summary>
 /// Final outcome and accumulated <see cref="TaskEffects"/> produced by a Task attempt.
 /// </summary>
 /// <param name="Kind">Outcome classification.</param>
@@ -349,10 +372,12 @@ public enum AttemptOutcomeKind
 /// <param name="ErrorMessage">Optional sanitized error summary.</param>
 /// <param name="RetryAfter">Optional server-requested retry delay.</param>
 /// <param name="CompletedAtUtc">UTC timestamp when the attempt completed.</param>
+/// <param name="PhaseTimings">Optional per-phase timing and HTTP response telemetry (Schema V12).</param>
 public sealed record AttemptOutcome(
     AttemptOutcomeKind Kind,
     TaskEffects Effects,
     string? ErrorCategory = null,
     string? ErrorMessage = null,
     TimeSpan? RetryAfter = null,
-    DateTimeOffset CompletedAtUtc = default);
+    DateTimeOffset CompletedAtUtc = default,
+    AttemptPhaseTimings? PhaseTimings = null);

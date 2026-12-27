@@ -123,6 +123,15 @@ public sealed record CommittedResultRecord(
 /// <param name="ErrorMessage">Optional sanitized error message.</param>
 /// <param name="ClaimedAtUtc">UTC claim timestamp.</param>
 /// <param name="CompletedAtUtc">UTC completion timestamp when completed.</param>
+/// <param name="QueueWaitMs">Elapsed milliseconds between task availability and lease claim (Schema V12).</param>
+/// <param name="QuotaWaitMs">Cumulative milliseconds waiting for resource admission/stage permits (Schema V12).</param>
+/// <param name="HttpMs">Cumulative milliseconds executing HTTP transport requests (Schema V12).</param>
+/// <param name="PlaywrightMs">Cumulative milliseconds executing Playwright browser requests (Schema V12).</param>
+/// <param name="DownloadMs">Cumulative milliseconds executing file/asset downloads (Schema V12).</param>
+/// <param name="ParseMs">Cumulative milliseconds executing spider parsing/handler logic (Schema V12).</param>
+/// <param name="CommitMs">Elapsed milliseconds committing attempt outcomes to authoritative storage (Schema V12).</param>
+/// <param name="HttpStatusCode">Last observed HTTP response status code for this attempt (Schema V12).</param>
+/// <param name="ResponseBytes">Cumulative response payload bytes observed for this attempt (Schema V12).</param>
 public sealed record TaskAttemptRecord(
     GlobalTaskId TaskId,
     AttemptEpoch AttemptEpoch,
@@ -133,7 +142,16 @@ public sealed record TaskAttemptRecord(
     string? ErrorCategory,
     string? ErrorMessage,
     DateTimeOffset ClaimedAtUtc,
-    DateTimeOffset? CompletedAtUtc);
+    DateTimeOffset? CompletedAtUtc,
+    double? QueueWaitMs = null,
+    double? QuotaWaitMs = null,
+    double? HttpMs = null,
+    double? PlaywrightMs = null,
+    double? DownloadMs = null,
+    double? ParseMs = null,
+    double? CommitMs = null,
+    int? HttpStatusCode = null,
+    long? ResponseBytes = null);
 
 /// <summary>
 /// Authoritative Run lifecycle control and durable result/attempt query port (<c>TECHNICAL-SPEC.md</c> §4.4, §5.1, §13.1).

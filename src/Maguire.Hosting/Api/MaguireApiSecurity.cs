@@ -46,7 +46,7 @@ public sealed record CallerPrincipal(
             return true;
         }
 
-        return BoundWorkerId is null ||
+        return !string.IsNullOrWhiteSpace(BoundWorkerId) &&
                string.Equals(BoundWorkerId, workerId.Trim(), StringComparison.Ordinal);
     }
 }

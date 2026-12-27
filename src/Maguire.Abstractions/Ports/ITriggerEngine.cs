@@ -126,7 +126,8 @@ public sealed record TriggerPlanStateRecord(
 /// <param name="MarkPlanCompleted">Whether to disable the plan after this firing (e.g., one-shot).</param>
 /// <param name="SkipStatus">Optional explicit status string when <paramref name="RunRequest"/> is <see langword="null"/>.</param>
 /// <param name="Reason">Optional sanitized decision reason (e.g., <c>"OverlapActiveRun"</c>, <c>"MisfireSkipped"</c>, <c>"MisfireCoalesced"</c>).</param>
-/// <param name="AdvancePlanCursor">Whether committing this occurrence advances <c>last_fire_at</c>/<c>next_fire_at</c>/<c>active_run_id</c> (false for supplemental coalesced/skipped history rows).</param>
+/// <param name="AdvancePlanCursor">Whether committing this occurrence advances <c>last_fire_at</c>/<c>next_fire_at</c>/<c>active_run_id</c> (false for supplemental coalesced/skipped history rows or manual triggers).</param>
+/// <param name="AllowDisabledPlan">Whether to permit firing even when <c>enabled</c> is <see langword="false"/> (used by manual <c>POST /v1/plans/{id}/trigger</c>).</param>
 public sealed record TriggerFireRequest(
     string PlanId,
     long ExpectedScheduleRevision,
@@ -138,7 +139,8 @@ public sealed record TriggerFireRequest(
     bool MarkPlanCompleted = false,
     string? SkipStatus = null,
     string? Reason = null,
-    bool AdvancePlanCursor = true);
+    bool AdvancePlanCursor = true,
+    bool AllowDisabledPlan = false);
 
 /// <summary>
 /// Durably committed occurrence record returned when <see cref="ITriggerStore.TryFireOccurrenceAsync"/> succeeds.
@@ -232,6 +234,14 @@ public interface ITriggerStore
         CancellationToken ct = default);
 
     /// <summary>
+    /// Returns the permanently registered owning tenant for <paramref name="planId"/>, or <see langword="null"/> if never owned.
+    /// </summary>
+    async ValueTask<TenantId?> GetPlanOwnerTenantAsync(
+        string planId,
+        CancellationToken ct = default) =>
+        (await GetPlanAsync(planId, ct).ConfigureAwait(false))?.Plan.TenantId;
+
+    /// <summary>
     /// Returns enabled plans whose <c>next_fire_at_utc &lt;= utcNow</c>, ordered by due timestamp.
     /// </summary>
     ValueTask<IReadOnlyList<TriggerPlanStateRecord>> GetDuePlansAsync(
@@ -273,6 +283,16 @@ public interface ITriggerStore
         string? cursor = null,
         int limit = 50,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Deletes a durable schedule plan owned by <paramref name="tenantId"/> while preserving historical occurrence audit rows.
+    /// </summary>
+    /// <returns><see langword="true"/> if deleted; <see langword="false"/> if not found for <paramref name="tenantId"/>.</returns>
+    ValueTask<bool> DeletePlanAsync(
+        string planId,
+        TenantId tenantId,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("DeletePlanAsync is not implemented by this ITriggerStore.");
 }
 
 /// <summary>

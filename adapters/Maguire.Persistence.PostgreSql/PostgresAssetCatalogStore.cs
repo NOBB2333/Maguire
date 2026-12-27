@@ -402,6 +402,29 @@ public sealed class PostgresAssetCatalogStore : IAssetCatalogStore, IAsyncDispos
     }
 
     /// <inheritdoc />
+    public async ValueTask<bool> DeleteCheckpointAsync(
+        TenantId tenantId,
+        string assetKey,
+        long expectedVersion,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(assetKey);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            DELETE FROM assets.download_checkpoint
+            WHERE tenant_id = @tenant_id AND asset_key = @asset_key AND version = @expected_version;
+            """, conn);
+        cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value);
+        cmd.Parameters.AddWithValue("@asset_key", assetKey.Trim());
+        cmd.Parameters.AddWithValue("@expected_version", expectedVersion);
+
+        int deleted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return deleted > 0;
+    }
+
+    /// <inheritdoc />
     public async ValueTask<RunAssetsPage> QueryRunAssetsPagedAsync(
         TenantId tenantId,
         RunId runId,

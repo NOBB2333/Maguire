@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ports;
 using Microsoft.Playwright;
 
@@ -115,24 +116,43 @@ public interface IPlaywrightBrowserProvider : IAsyncDisposable
 /// Default <see cref="IPlaywrightBrowserProvider"/> launching headless Chromium via <c>Microsoft.Playwright</c>
 /// and throwing <see cref="BrowserUnavailableException"/> when browser binaries are absent.
 /// </summary>
-public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvider
+public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvider, IBrowserRuntimeMetricsSource
 {
     private readonly PlaywrightTransportOptions _options;
+    private readonly Func<CancellationToken, ValueTask<IBrowser>>? _browserLauncher;
     private readonly SemaphoreSlim _initGate = new(1, 1);
     private IPlaywright? _playwright;
     private IBrowser? _browser;
+    private long _crashRestartCount;
     private bool _disposed;
 
     /// <summary>
     /// Initializes a new <see cref="ChromiumPlaywrightBrowserProvider"/>.
     /// </summary>
     public ChromiumPlaywrightBrowserProvider(PlaywrightTransportOptions? options = null)
+        : this(options, browserLauncher: null)
+    {
+    }
+
+    internal ChromiumPlaywrightBrowserProvider(
+        PlaywrightTransportOptions? options,
+        Func<CancellationToken, ValueTask<IBrowser>>? browserLauncher)
     {
         _options = options ?? new PlaywrightTransportOptions();
+        _browserLauncher = browserLauncher;
     }
+
+    internal static IPlaywrightBrowserSession CreateSessionForTest(string isolationKey, IBrowserContext context) =>
+        new ChromiumPlaywrightSession(isolationKey, context);
 
     /// <inheritdoc />
     public bool UsesEgressProxy => true;
+
+    /// <inheritdoc />
+    public int BrowserProcessCount => Volatile.Read(ref _browser) is { IsConnected: true } ? 1 : 0;
+
+    /// <inheritdoc />
+    public long BrowserCrashRestartCount => Interlocked.Read(ref _crashRestartCount);
 
     /// <summary>
     /// Builds <see cref="BrowserTypeLaunchOptions"/> for Chromium with the required <c>"per-context"</c> proxy sentinel
@@ -288,26 +308,52 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
     private async ValueTask<IBrowser> EnsureBrowserAsync(CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-        if (_browser is not null)
+        IBrowser? existing = Volatile.Read(ref _browser);
+        if (existing is not null && existing.IsConnected)
         {
-            return _browser;
+            return existing;
         }
 
         await _initGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_browser is not null)
+            if (_browser is not null && _browser.IsConnected)
             {
                 return _browser;
             }
 
+            if (_browser is not null)
+            {
+                Interlocked.Increment(ref _crashRestartCount);
+                IBrowser deadBrowser = _browser;
+                Volatile.Write(ref _browser, null);
+                try
+                {
+                    await deadBrowser.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Disposing a crashed/disconnected browser instance may throw; suppress so Chromium can relaunch.
+                }
+            }
+
             try
             {
-                _playwright ??= await Microsoft.Playwright.Playwright.CreateAsync().ConfigureAwait(false);
-                BrowserTypeLaunchOptions launchOptions = BuildChromiumLaunchOptions(_options);
-                _browser = await _playwright.Chromium.LaunchAsync(launchOptions).ConfigureAwait(false);
-                return _browser;
+                IBrowser launched;
+                if (_browserLauncher is not null)
+                {
+                    launched = await _browserLauncher(ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    _playwright ??= await Microsoft.Playwright.Playwright.CreateAsync().ConfigureAwait(false);
+                    BrowserTypeLaunchOptions launchOptions = BuildChromiumLaunchOptions(_options);
+                    launched = await _playwright.Chromium.LaunchAsync(launchOptions).ConfigureAwait(false);
+                }
+
+                Volatile.Write(ref _browser, launched);
+                return launched;
             }
             catch (PlaywrightException ex)
             {
@@ -566,16 +612,28 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
             }
             finally
             {
-                await page.CloseAsync().ConfigureAwait(false);
-                ReleaseAllPermits();
+                try
+                {
+                    await page.CloseAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReleaseAllPermits();
+                }
             }
         }
 
         public async ValueTask DisposeAsync()
         {
             ReleaseAllPermits();
-            await context.CloseAsync().ConfigureAwait(false);
-            await context.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await context.CloseAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await context.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
         private static bool TryGetHeaderCaseInsensitive(

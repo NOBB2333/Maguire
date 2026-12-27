@@ -289,6 +289,7 @@ public sealed partial class DeploymentAndManifestGovernanceTests
             AssertContainsToken(relPath, content, "limits:", violations);
             AssertContainsToken(relPath, content, "podAntiAffinity:", violations);
             AssertContainsToken(relPath, content, "secretKeyRef:", violations);
+            AssertContainsToken(relPath, content, "--partitions", violations);
         }
 
         string workerRel = "deploy/kubernetes/base/worker-deployment.yaml";
@@ -304,6 +305,8 @@ public sealed partial class DeploymentAndManifestGovernanceTests
 
         string servicesRel = "deploy/kubernetes/base/services.yaml";
         string servicesContent = File.ReadAllText(Path.Combine(repoRoot, servicesRel.Replace('/', Path.DirectorySeparatorChar)), StrictUtf8);
+        AssertContainsToken(servicesRel, servicesContent, "name: maguire-api", violations);
+        AssertContainsToken(servicesRel, servicesContent, "name: maguire-coordinator", violations);
         AssertContainsToken(servicesRel, servicesContent, "port: 5080", violations);
         AssertContainsToken(servicesRel, servicesContent, "port: 5081", violations);
 
@@ -326,6 +329,7 @@ public sealed partial class DeploymentAndManifestGovernanceTests
         AssertContainsToken(clusterComposeRel, clusterCompose, "--requirepass", violations);
         AssertContainsToken(clusterComposeRel, clusterCompose, "rabbitmq:4.0-alpine", violations);
         AssertContainsToken(clusterComposeRel, clusterCompose, "apache/kafka:3.9.0", violations);
+        AssertContainsToken(clusterComposeRel, clusterCompose, "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", violations);
         AssertContainsToken(clusterComposeRel, clusterCompose, "chrislusf/seaweedfs:3.85", violations);
 
         string dockerfileRel = "deploy/compose/Dockerfile";

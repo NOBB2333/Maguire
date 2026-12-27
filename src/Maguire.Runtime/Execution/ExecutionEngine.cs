@@ -157,6 +157,7 @@ public sealed class ExecutionEngine
             (spec.Kind != TaskKind.Operation ||
              _packageExecutor.IsOperationRetryable(spec.SpiderVersion, spec.SpiderId, spec.TargetName));
 
+        using AttemptTelemetryScope telemetryScope = AttemptTelemetryScope.Begin();
         try
         {
             try
@@ -217,21 +218,28 @@ public sealed class ExecutionEngine
                         .ExecuteAsync(reqContext, declarative, ct)
                         .ConfigureAwait(false);
 
+                    long cpuPermitTs = Stopwatch.GetTimestamp();
                     ResourceScopeKey cpuScope = new(ResourceScopeKind.Spider, spec.SpiderId.Value);
                     await using IResourcePermit cpuPermit = await _resourceGovernor.AcquireStagePermitAsync(
                         ResourceStageKind.CpuParse,
                         cpuScope,
                         estimatedBytes: 0,
                         ct).ConfigureAwait(false);
+                    telemetryScope.RecordQuotaWait(Stopwatch.GetElapsedTime(cpuPermitTs).TotalMilliseconds);
 
+                    long parseTs = Stopwatch.GetTimestamp();
                     effects = await _packageExecutor.ExecuteHandlerAsync(execRequest, transportResponse, ct)
                         .ConfigureAwait(false);
+                    telemetryScope.RecordParse(Stopwatch.GetElapsedTime(parseTs).TotalMilliseconds);
                 }
                 else if (spec.Kind == TaskKind.Operation)
                 {
+                    long opTs = Stopwatch.GetTimestamp();
                     SpiderExecutionResult result = await _packageExecutor
                         .ExecuteOperationAsync(execRequest, ct)
                         .ConfigureAwait(false);
+                    double opElapsedMs = Stopwatch.GetElapsedTime(opTs).TotalMilliseconds;
+                    telemetryScope.RecordParse(Math.Max(0.0, opElapsedMs - telemetryScope.TotalRecordedTransportMs));
                     effects = result.Effects;
                 }
                 else if (spec.Kind == TaskKind.AssetDownload)
@@ -248,6 +256,7 @@ public sealed class ExecutionEngine
                     string assetKey = $"task:{leasedTask.TaskId.Value.ToString(CultureInfo.InvariantCulture)}";
                     string idemKey = $"task:{leasedTask.TaskId.Value.ToString(CultureInfo.InvariantCulture)}:remote:0";
 
+                    long dlTs = Stopwatch.GetTimestamp();
                     StagedAssetCommitRecord staged = await _assetStager.DownloadAndStageRemoteAssetAsync(
                         new RemoteAssetStageRequest(
                             spec.TenantId,
@@ -265,6 +274,7 @@ public sealed class ExecutionEngine
                             spec.BusinessKey,
                             idemKey),
                         ct).ConfigureAwait(false);
+                    telemetryScope.RecordDownload(Stopwatch.GetElapsedTime(dlTs).TotalMilliseconds, staged.SizeBytes);
 
                     effects = new TaskEffects(
                         Array.Empty<ResultEffect>(),
@@ -324,7 +334,8 @@ public sealed class ExecutionEngine
                 outcome = new AttemptOutcome(
                     AttemptOutcomeKind.Succeeded,
                     effects,
-                    CompletedAtUtc: DateTimeOffset.UtcNow);
+                    CompletedAtUtc: DateTimeOffset.UtcNow,
+                    PhaseTimings: telemetryScope.Snapshot());
             }
             catch (OperationCanceledException ex)
             {
@@ -335,7 +346,8 @@ public sealed class ExecutionEngine
                     TaskEffects.Empty,
                     ErrorCategory: errorCategory,
                     ErrorMessage: LogRedactor.SanitizeException(ex, 512),
-                    CompletedAtUtc: DateTimeOffset.UtcNow);
+                    CompletedAtUtc: DateTimeOffset.UtcNow,
+                    PhaseTimings: telemetryScope.Snapshot());
             }
             catch (Exception ex) when (ex is HttpRequestException or TimeoutException or IOException && allowAutoRetry)
             {
@@ -346,7 +358,8 @@ public sealed class ExecutionEngine
                     TaskEffects.Empty,
                     ErrorCategory: errorCategory,
                     ErrorMessage: LogRedactor.SanitizeException(ex, 512),
-                    CompletedAtUtc: DateTimeOffset.UtcNow);
+                    CompletedAtUtc: DateTimeOffset.UtcNow,
+                    PhaseTimings: telemetryScope.Snapshot());
             }
             catch (Exception ex)
             {
@@ -359,7 +372,8 @@ public sealed class ExecutionEngine
                     TaskEffects.Empty,
                     ErrorCategory: errorCategory,
                     ErrorMessage: LogRedactor.SanitizeException(ex, 512),
-                    CompletedAtUtc: DateTimeOffset.UtcNow);
+                    CompletedAtUtc: DateTimeOffset.UtcNow,
+                    PhaseTimings: telemetryScope.Snapshot());
             }
 
             if (commitAsync is not null)
@@ -370,13 +384,19 @@ public sealed class ExecutionEngine
                     long commitBytes = EstimateCommitBytes(outcome.Effects);
                     ResourceScopeKey storageScope = new(ResourceScopeKind.Worker, $"stage:{ResourceStageKind.Storage}");
 
+                    long storagePermitTs = Stopwatch.GetTimestamp();
                     await using IResourcePermit storagePermit = await _resourceGovernor
                         .AcquireStagePermitAsync(ResourceStageKind.Storage, storageScope, commitBytes, commitCt)
                         .ConfigureAwait(false);
+                    telemetryScope.RecordQuotaWait(Stopwatch.GetElapsedTime(storagePermitTs).TotalMilliseconds);
+                    outcome = outcome with { PhaseTimings = telemetryScope.Snapshot() };
 
+                    long commitTs = Stopwatch.GetTimestamp();
                     CommitItemResult commitResult = await commitAsync(
                         new CommitBatchItem(leasedTask.TaskId, leasedTask.AttemptEpoch, runGeneration, outcome),
                         commitCt).ConfigureAwait(false);
+                    telemetryScope.RecordCommit(Stopwatch.GetElapsedTime(commitTs).TotalMilliseconds);
+                    outcome = outcome with { PhaseTimings = telemetryScope.Snapshot() };
 
                     if (!commitResult.Committed)
                     {

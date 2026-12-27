@@ -258,6 +258,29 @@ public sealed class InMemoryAssetCatalogStore : IAssetCatalogStore
     }
 
     /// <inheritdoc />
+    public ValueTask<bool> DeleteCheckpointAsync(
+        TenantId tenantId,
+        string assetKey,
+        long expectedVersion,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(assetKey);
+        ct.ThrowIfCancellationRequested();
+
+        (string TenantId, string AssetKey) key = (tenantId.Value, assetKey.Trim());
+        using (_gate.EnterScope())
+        {
+            if (!_checkpoints.TryGetValue(key, out AssetDownloadCheckpoint? existing) ||
+                existing.Version != expectedVersion)
+            {
+                return ValueTask.FromResult(false);
+            }
+
+            return ValueTask.FromResult(_checkpoints.TryRemove(key, out _));
+        }
+    }
+
+    /// <inheritdoc />
     public ValueTask<RunAssetsPage> QueryRunAssetsPagedAsync(
         TenantId tenantId,
         RunId runId,

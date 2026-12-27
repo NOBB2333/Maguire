@@ -14,7 +14,7 @@ namespace Maguire.Transport.Playwright;
 /// Enforces bounded <see cref="ResourceStageKind.Browser"/> slots, per-session/tenant isolated browser contexts,
 /// route-level SSRF/origin validation, and mandatory per-physical-subrequest <see cref="IResourceGovernor.AcquireHttpPermitAsync"/> metering.
 /// </summary>
-public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDisposable
+public sealed partial class PlaywrightBrowserTransport : ITransport, IBrowserRuntimeMetricsSource, IAsyncDisposable
 {
     private readonly IResourceGovernor _resourceGovernor;
     private readonly IPlaywrightBrowserProvider _browserProvider;
@@ -48,6 +48,14 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
     /// Gets the active isolated browser session tracker (<c>F03</c>).
     /// </summary>
     public IBrowserSessionTracker SessionTracker => _sessionTracker;
+
+    /// <inheritdoc />
+    public int BrowserProcessCount =>
+        (_browserProvider as IBrowserRuntimeMetricsSource)?.BrowserProcessCount ?? 0;
+
+    /// <inheritdoc />
+    public long BrowserCrashRestartCount =>
+        (_browserProvider as IBrowserRuntimeMetricsSource)?.BrowserCrashRestartCount ?? 0;
 
     /// <summary>
     /// Gets the total number of physical page and subresource HTTP requests metered through <see cref="IResourceGovernor"/>.
@@ -88,7 +96,11 @@ public sealed partial class PlaywrightBrowserTransport : ITransport, IAsyncDispo
                 return started;
             }
 
-            PlaywrightEgressProxy proxy = new(_resourceGovernor, _options.DnsResolver);
+            PlaywrightEgressProxy proxy = new(
+                _resourceGovernor,
+                _options.DnsResolver,
+                PlaywrightEgressProxy.DefaultMaxConcurrentConnections,
+                _options.MaxTotalBufferedBytes);
             Volatile.Write(ref _egressProxy, proxy);
             return proxy;
         }

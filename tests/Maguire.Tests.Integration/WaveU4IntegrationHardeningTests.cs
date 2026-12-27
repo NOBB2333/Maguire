@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Grpc.Core;
+using Grpc.Net.Client;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
 using Maguire.Abstractions.Models;
@@ -579,6 +580,257 @@ public sealed class WaveU4IntegrationHardeningTests
             if (Directory.Exists(tempRoot))
             {
                 Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SecurityAndStabilityRegressions_Scopes_MetricsFailClosed_WatchRunAndSseTerminalExit_And_PluginActivateLocalStatus()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string tempDir = Path.Combine(Path.GetTempPath(), $"maguire_reg_int_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "reg.db");
+        string connStr = $"Data Source={dbPath};Mode=ReadWriteCreate;Cache=Shared";
+        string packagesRoot = Path.Combine(tempDir, "packages");
+        Directory.CreateDirectory(packagesRoot);
+
+        try
+        {
+            await SqliteDatabaseMigrator.MigrateAsync(connStr, ct);
+            await using SqliteFrontierStore frontier = new(connStr);
+            await using SqlitePluginRegistryStore pluginStore = new(connStr);
+            SqliteOpenControlStore openControl = new(connStr);
+            await using SqliteClusterCoordinator coordinator = new(connStr);
+            SqliteAssetCatalogStore assetCatalog = new(connStr);
+            SqliteDeliveryStore deliveryStore = new(connStr);
+            SqliteTriggerStore triggerStore = new(connStr);
+            using CollectibleAlcPluginLoader loader = new();
+            AuthoritativePluginRegistry registry = new(pluginStore, loader);
+
+            // 1. /metrics fails closed (401) when ApiKeys is empty!
+            {
+                using LocalResourceGovernor emptyGov = new();
+                WebApplicationBuilder emptyBuilder = WebApplication.CreateBuilder();
+                emptyBuilder.Services.AddMaguireOpenControlApi(new MaguireApiSecurityOptions(), new MaguireServerOptions { PackagesRoot = packagesRoot });
+                emptyBuilder.Services.AddSingleton<IFrontierStore>(frontier);
+                emptyBuilder.Services.AddSingleton<IRunStore>(frontier);
+                emptyBuilder.Services.AddSingleton<IOpenControlStore>(openControl);
+                emptyBuilder.Services.AddSingleton<IClusterCoordinator>(coordinator);
+                emptyBuilder.Services.AddSingleton<IPluginRegistryStore>(pluginStore);
+                emptyBuilder.Services.AddSingleton<IQuotaGrantAuthority>(new InMemoryQuotaGrantAuthority());
+                emptyBuilder.Services.AddSingleton<IResourceGovernor>(emptyGov);
+                emptyBuilder.Services.AddSingleton<IAssetCatalogStore>(assetCatalog);
+                emptyBuilder.Services.AddSingleton<ISubscriptionStore>(deliveryStore);
+                emptyBuilder.Services.AddSingleton<IOutboxStore>(deliveryStore);
+                emptyBuilder.Services.AddSingleton<ITriggerStore>(triggerStore);
+                emptyBuilder.Services.AddSingleton<ITriggerEngine>(new CronTriggerEngine(triggerStore));
+                emptyBuilder.Services.AddSingleton<IObjectStore>(new LocalObjectStore(new LocalObjectStoreOptions { RootDirectory = Path.Combine(tempDir, "empty-obj") }));
+                emptyBuilder.Services.AddSingleton(loader);
+                emptyBuilder.Services.AddSingleton(registry);
+                emptyBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0, o => o.Protocols = HttpProtocols.Http1));
+
+                await using WebApplication emptyApp = emptyBuilder.Build();
+                emptyApp.UseMaguireOpenControlAuth();
+                emptyApp.MapMaguireOpenControlEndpoints();
+                await emptyApp.StartAsync(ct);
+
+                string emptyUrl = emptyApp.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+                using HttpClient anon = new() { BaseAddress = new Uri(emptyUrl) };
+                Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/metrics", ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/metrics/", ct)).StatusCode);
+                await emptyApp.StopAsync(ct);
+            }
+
+            // 2. Scope enforcement across REST + gRPC WatchRun + unbound non-admin worker + SSE/WatchRun terminal exit!
+            const string adminToken = "reg-admin";
+            const string readOnlyToken = "reg-ro";
+            const string emptyScopeToken = "reg-empty";
+            const string spidersReadToken = "reg-spiders-ro";
+            const string unboundWorkerToken = "reg-unbound-worker";
+
+            MaguireApiSecurityOptions secOpts = new();
+            secOpts.AddApiKey(adminToken, "tenant-a", isOperatorAdmin: true, "spiders:write", "cluster:write", "runs:write", "policies:write");
+            secOpts.AddApiKey(readOnlyToken, "tenant-a", isOperatorAdmin: false, "runs:read");
+            secOpts.AddApiKey(emptyScopeToken, "tenant-a", isOperatorAdmin: false);
+            secOpts.AddApiKey(spidersReadToken, "tenant-a", isOperatorAdmin: false, "spiders:read");
+            secOpts.AddApiKey(unboundWorkerToken, "tenant-a", isOperatorAdmin: false, "cluster:write");
+
+            RunCompletionNotifier notifier = new();
+            using LocalResourceGovernor localGov = new();
+
+            WebApplicationBuilder builder = WebApplication.CreateBuilder();
+            builder.Services.AddSingleton(notifier);
+            builder.Services.AddMaguireOpenControlApi(secOpts, new MaguireServerOptions { PackagesRoot = packagesRoot });
+            builder.Services.AddSingleton<IFrontierStore>(frontier);
+            builder.Services.AddSingleton<IRunStore>(frontier);
+            builder.Services.AddSingleton<IPluginRegistryStore>(pluginStore);
+            builder.Services.AddSingleton<IOpenControlStore>(openControl);
+            builder.Services.AddSingleton<IClusterCoordinator>(coordinator);
+            builder.Services.AddSingleton<IQuotaGrantAuthority>(new InMemoryQuotaGrantAuthority());
+            builder.Services.AddSingleton<IResourceGovernor>(localGov);
+            builder.Services.AddSingleton<IAssetCatalogStore>(assetCatalog);
+            builder.Services.AddSingleton<ISubscriptionStore>(deliveryStore);
+            builder.Services.AddSingleton<IOutboxStore>(deliveryStore);
+            builder.Services.AddSingleton<ITriggerStore>(triggerStore);
+            builder.Services.AddSingleton<ITriggerEngine>(new CronTriggerEngine(triggerStore));
+            builder.Services.AddSingleton<IObjectStore>(new LocalObjectStore(new LocalObjectStoreOptions { RootDirectory = Path.Combine(tempDir, "obj") }));
+            builder.Services.AddSingleton(loader);
+            builder.Services.AddSingleton(registry);
+            builder.WebHost.ConfigureKestrel(k =>
+            {
+                k.Listen(IPAddress.Loopback, 0, o => o.Protocols = HttpProtocols.Http1);
+                k.Listen(IPAddress.Loopback, 0, o => o.Protocols = HttpProtocols.Http2);
+            });
+
+            await using WebApplication app = builder.Build();
+            app.UseMaguireOpenControlAuth();
+            app.MapMaguireOpenControlEndpoints();
+            await app.StartAsync(ct);
+
+            string[] addrs = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.ToArray();
+            string httpUrl = addrs[0];
+            string grpcUrl = addrs[1];
+
+            SpiderVersionId ver = new("reg.pkg", "1.0.0", "sha256:0000000000000000000000000000000000000000000000000000000000000001");
+            RunRecord run = await frontier.CreateRunAsync(
+                new CreateRunRequest(new TenantId("tenant-a"), new SolutionId("sol-a"), new SpiderId("sp-reg"), ver, IsInputSealed: true, InitialState: RunState.Running),
+                ct);
+            await openControl.AppendRunEventAsync(run.RunId, run.TenantId, "run.progress", "{\"step\":1}"u8.ToArray(), ct);
+
+            HttpClient MakeHttp(string tok)
+            {
+                HttpClient c = new() { BaseAddress = new Uri(httpUrl) };
+                c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tok);
+                return c;
+            }
+
+            using HttpClient roHttp = MakeHttp(readOnlyToken);
+            using HttpClient emptyHttp = MakeHttp(emptyScopeToken);
+            using HttpClient spidersRoHttp = MakeHttp(spidersReadToken);
+
+            // A. Read-only (`runs:read`) MUST be denied (403) on ALL mutating endpoints!
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync("/v1/spiders/sp-reg/operations/op1/invoke", new { input = new { } }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync("/v1/runs", new { spiderId = "sp-reg" }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync($"/v1/runs/{run.RunId}/tasks", new { tasks = Array.Empty<object>() }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync($"/v1/runs/{run.RunId}/pause", new { }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync($"/v1/runs/{run.RunId}/resume", new { }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync($"/v1/runs/{run.RunId}/cancel", new { }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync("/v1/tasks/1/replay", new { }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync("/v1/plans", new { planId = "p1", spiderId = "sp-reg" }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PatchAsJsonAsync("/v1/plans/p1", new { enabled = false }, ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await roHttp.PostAsJsonAsync("/v1/subscriptions", new { subscriptionId = "s1", kind = "Webhook", destination = "https://example.com/hook" }, ct)).StatusCode);
+
+            // B. Empty-scope and unrelated-scope (`spiders:read`) keys MUST be denied (403) on catalog/read endpoints!
+            foreach (HttpClient denied in new[] { emptyHttp, spidersRoHttp })
+            {
+                Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync("/v1/runs", ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync("/v1/runs/summary", ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync("/v1/failures", ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync("/v1/plans", ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync("/v1/resources/snapshot", ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync($"/v1/runs/{run.RunId}/workers", ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync($"/v1/runs/{run.RunId}/assets", ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync($"/v1/runs/{run.RunId}/events?once=true", ct)).StatusCode);
+            }
+
+            // C. Read-only (`runs:read`) succeeds (200) on read & catalog endpoints!
+            Assert.Equal(HttpStatusCode.OK, (await roHttp.GetAsync("/v1/runs", ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await roHttp.GetAsync("/v1/runs/summary", ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await roHttp.GetAsync("/v1/failures", ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await roHttp.GetAsync("/v1/plans", ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await roHttp.GetAsync("/v1/resources/snapshot", ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await roHttp.GetAsync($"/v1/runs/{run.RunId}/assets", ct)).StatusCode);
+
+            // D. gRPC: unbound non-admin worker gets PermissionDenied on RegisterWorker;
+            //    empty-scope non-admin gets PermissionDenied on WatchRun (no Scopes.Count > 0 escape hatch!)
+            using GrpcChannel channel = GrpcChannel.ForAddress(grpcUrl);
+            MaguireClusterControl.MaguireClusterControlClient grpc = new(channel);
+
+            Metadata unboundHeaders = new() { { "Authorization", $"Bearer {unboundWorkerToken}" } };
+            RpcException unboundEx = await Assert.ThrowsAsync<RpcException>(() =>
+                grpc.RegisterWorkerAsync(new RegisterWorkerRequest { WorkerId = "spoof-worker", Incarnation = 1 }, unboundHeaders, cancellationToken: ct).ResponseAsync);
+            Assert.Equal(StatusCode.PermissionDenied, unboundEx.StatusCode);
+
+            Metadata emptyHeaders = new() { { "Authorization", $"Bearer {emptyScopeToken}" } };
+            using AsyncServerStreamingCall<WatchRunEvent> deniedWatch = grpc.WatchRun(
+                new WatchRunRequest { RunId = run.RunId.ToString(), AfterEventSeq = 0 },
+                emptyHeaders,
+                cancellationToken: ct);
+            RpcException watchDeniedEx = await Assert.ThrowsAsync<RpcException>(() => deniedWatch.ResponseStream.MoveNext(ct));
+            Assert.Equal(StatusCode.PermissionDenied, watchDeniedEx.StatusCode);
+
+            // E. SSE (WITHOUT once=true) AND gRPC WatchRun BOTH flush final events and terminate cleanly on terminal Run!
+            Task<string> sseStreamTask = roHttp.GetStringAsync($"/v1/runs/{run.RunId}/events", ct);
+
+            Metadata roHeaders = new() { { "Authorization", $"Bearer {readOnlyToken}" } };
+            Task<List<string>> grpcWatchTask = Task.Run(async () =>
+            {
+                List<string> types = [];
+                using AsyncServerStreamingCall<WatchRunEvent> call = grpc.WatchRun(
+                    new WatchRunRequest { RunId = run.RunId.ToString(), AfterEventSeq = 0 },
+                    roHeaders,
+                    cancellationToken: ct);
+                while (await call.ResponseStream.MoveNext(ct))
+                {
+                    types.Add(call.ResponseStream.Current.EventType);
+                }
+
+                return types;
+            }, ct);
+
+            await Task.Delay(150, ct);
+            await openControl.AppendRunEventAsync(run.RunId, run.TenantId, "run.cancelled", "{\"done\":true}"u8.ToArray(), ct);
+            await frontier.CancelRunAsync(run.RunId, ct: ct);
+            notifier.NotifyRunUpdated(run.RunId);
+
+            string sseOutput = await sseStreamTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Contains("event: snapshot\n", sseOutput, StringComparison.Ordinal);
+            Assert.Contains("event: run.progress\n", sseOutput, StringComparison.Ordinal);
+            Assert.Contains("event: run.cancelled\n", sseOutput, StringComparison.Ordinal);
+
+            List<string> grpcEvents = await grpcWatchTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Contains("run.progress", grpcEvents);
+            Assert.Contains("run.cancelled", grpcEvents);
+
+            // F. AuthoritativePluginRegistry.ActivateVersionAsync records local status (Loaded) after reloading an unloaded version!
+            string pluginSrc = """
+                using Maguire.Sdk;
+                namespace RegActivatePkg;
+                public sealed record ActIn(string V);
+                public sealed record ActOut(string V);
+                [Spider("reg-act-spider")]
+                public sealed class RegActSpider : Spider
+                {
+                    [SpiderOperation("echo", IsOpenApi = true)]
+                    public ValueTask<ActOut> EchoAsync(ActIn input, SpiderContext ctx, CancellationToken ct) =>
+                        ValueTask.FromResult(new ActOut(input.V));
+                }
+                """;
+            string compiledDir = DynamicPluginBuildHelper.CompileSpiderPluginRoslyn(
+                Path.Combine(tempDir, "reg-act-src"), "RegActivateAsm", "reg.activate.pkg", "1.0.0", "reg-act-spider", "echo", pluginSrc);
+
+            PluginVersionRecord installed = await registry.InstallAndLoadAsync(compiledDir, packagesRoot, activate: false, ct: ct);
+            // Use a fresh loader + registry (package NOT yet loaded in this worker's ALC) -> ActivateVersionAsync MUST load & record Loaded status!
+            using CollectibleAlcPluginLoader freshLoader = new();
+            AuthoritativePluginRegistry freshRegistry = new(pluginStore, freshLoader);
+            Assert.Empty(freshRegistry.GetLocalPluginStatuses());
+
+            PluginVersionRecord activated = await freshRegistry.ActivateVersionAsync(installed.VersionId, PluginActivationMode.Coexist, ct);
+            Assert.Equal(PluginLifecycleState.Active, activated.State);
+            WorkerPluginStatusRecord localStatus = Assert.Single(freshRegistry.GetLocalPluginStatuses());
+            Assert.Equal("reg.activate.pkg", localStatus.PackageId);
+            Assert.Equal(PluginLifecycleState.Loaded, localStatus.State);
+            Assert.Null(localStatus.SanitizedError);
+
+            await app.StopAsync(ct);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
             }
         }
     }

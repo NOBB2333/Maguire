@@ -218,6 +218,32 @@ public sealed record BrowserSessionSnapshotDto(
     DateTimeOffset? LastCloseErrorAtUtc);
 
 /// <summary>
+/// Per-worker resource and container telemetry summary attached inside <see cref="ResourcesSnapshotDto"/>.
+/// </summary>
+public sealed record WorkerResourceTelemetryDto(
+    string WorkerId,
+    long Incarnation,
+    string State,
+    bool IsStale,
+    DateTimeOffset LastSeenUtc,
+    DateTimeOffset? TelemetryUpdatedAtUtc,
+    int? HttpInUse,
+    int? BrowserSlotsInUse,
+    int BrowserActiveSessions,
+    int? BrowserProcessCount,
+    long? BrowserCrashRestartCount,
+    int DownloadsInUse,
+    long? CurrentWorkerBufferedBytes,
+    long? MaxBufferedBytesPerWorker,
+    WaiterMetricsDto? HttpWaiters,
+    WaiterMetricsDto? ByteWaiters,
+    string? PrimaryWaitCondition,
+    long? CgroupMemoryBytes,
+    long? CgroupMemoryLimitBytes,
+    long? ChildProcessTreeRssBytes,
+    bool IsTelemetryStale = false);
+
+/// <summary>
 /// Response payload for <c>GET /v1/resources/snapshot</c> (<c>F03</c>).
 /// </summary>
 public sealed record ResourcesSnapshotDto(
@@ -234,7 +260,14 @@ public sealed record ResourcesSnapshotDto(
     IReadOnlyList<StageResourceSnapshotDto> Stages,
     BrowserSessionSnapshotDto? BrowserSessions,
     WaiterMetricsDto? HttpWaiters,
-    WaiterMetricsDto? ByteWaiters);
+    WaiterMetricsDto? ByteWaiters,
+    IReadOnlyList<WorkerResourceTelemetryDto>? Workers = null,
+    int? TotalBrowserProcessCount = null,
+    long? TotalBrowserCrashRestartCount = null,
+    int? TotalDownloadsInUse = null,
+    long? TotalCgroupMemoryBytes = null,
+    long? TotalCgroupMemoryLimitBytes = null,
+    long? TotalChildProcessTreeRssBytes = null);
 
 /// <summary>
 /// Worker plugin version load/unload diagnostic DTO (<c>F04</c>).
@@ -283,7 +316,20 @@ public sealed record WorkerActivityResponseDto(
     IReadOnlyList<WorkerPluginStatusDto> Plugins,
     ProcessResourceSample? ProcessSample,
     LocalVolumeSample? VolumeSample,
-    HostHardwareSample? HardwareSample);
+    HostHardwareSample? HardwareSample,
+    int? HttpInUse = null,
+    int? BrowserSlotsInUse = null,
+    int? BrowserProcessCount = null,
+    long? BrowserCrashRestartCount = null,
+    long? CurrentWorkerBufferedBytes = null,
+    long? MaxBufferedBytesPerWorker = null,
+    WaiterMetricsDto? HttpWaiters = null,
+    WaiterMetricsDto? ByteWaiters = null,
+    string? PrimaryWaitCondition = null,
+    long? CgroupMemoryBytes = null,
+    long? CgroupMemoryLimitBytes = null,
+    long? ChildProcessTreeRssBytes = null,
+    bool IsTelemetryStale = false);
 
 /// <summary>
 /// Per-worker contribution row inside <c>GET /v1/runs/{id}/workers</c> (<c>F04</c>).
@@ -340,3 +386,113 @@ public sealed record RunAssetsPageDto(
     bool HasMore,
     long TotalReferenceCount,
     long DistinctObjectCount);
+
+/// <summary>
+/// Single wait-age histogram bucket DTO for <c>GET /v1/runs/{id}/wait-age-histogram</c> and <c>GET /v1/cluster/wait-age-histogram</c>.
+/// </summary>
+public sealed record WaitAgeBucketDto(
+    string Label,
+    long LowerBoundMs,
+    long? UpperBoundMs,
+    long Count,
+    long ReadyCount,
+    long RetryWaitCount);
+
+/// <summary>
+/// Response payload for <c>GET /v1/runs/{id}/wait-age-histogram</c> and <c>GET /v1/cluster/wait-age-histogram</c>.
+/// </summary>
+public sealed record WaitAgeHistogramDto(
+    string? RunId,
+    DateTimeOffset AsOfUtc,
+    long TotalWaiting,
+    long ReadyCount,
+    long RetryWaitCount,
+    double? OldestWaitingMs,
+    IReadOnlyList<WaitAgeBucketDto> Buckets);
+
+/// <summary>
+/// Per-schema committed result breakdown DTO inside <see cref="OutputsSummaryDto"/>.
+/// </summary>
+public sealed record OutputSchemaSummaryDto(
+    string SchemaId,
+    long RecordCount,
+    long TotalJsonBytes);
+
+/// <summary>
+/// Per-content-type asset storage breakdown DTO inside <see cref="OutputsSummaryDto"/>.
+/// </summary>
+public sealed record OutputContentTypeSummaryDto(
+    string ContentType,
+    long FileReferenceCount,
+    long DistinctObjectCount,
+    long TotalLogicalBytes,
+    long DeduplicatedPhysicalBytes);
+
+/// <summary>
+/// Response payload for <c>GET /v1/runs/{id}/outputs/summary</c> and <c>GET /v1/outputs/summary</c>.
+/// </summary>
+public sealed record OutputsSummaryDto(
+    string? RunId,
+    DateTimeOffset AsOfUtc,
+    long ValidRecordCount,
+    long TotalJsonBytes,
+    IReadOnlyList<OutputSchemaSummaryDto> BySchemaId,
+    long FileReferenceCount,
+    long DistinctObjectCount,
+    long TotalLogicalBytes,
+    long DeduplicatedPhysicalBytes,
+    long DedupSavingsBytes,
+    IReadOnlyList<OutputContentTypeSummaryDto> ByContentType);
+
+/// <summary>
+/// Per-worker status cell for a package version inside <see cref="ClusterPluginsMatrixDto"/>.
+/// </summary>
+public sealed record ClusterPluginWorkerCellDto(
+    string WorkerId,
+    long Incarnation,
+    string WorkerState,
+    bool IsStale,
+    string PluginState,
+    string? SanitizedError,
+    DateTimeOffset? ConfirmedAtUtc,
+    bool IsTelemetryStale = false);
+
+/// <summary>
+/// Cluster-wide package version row inside <see cref="ClusterPluginsMatrixDto"/>.
+/// </summary>
+public sealed record ClusterPluginMatrixRowDto(
+    string PackageId,
+    string Version,
+    string ContentHash,
+    IReadOnlyList<string> SpiderIds,
+    string AuthoritativeState,
+    bool IsDefaultActive,
+    long Revision,
+    int LoadedWorkerCount,
+    int ActiveWorkerCount,
+    int FailedWorkerCount,
+    int MissingWorkerCount,
+    IReadOnlyList<ClusterPluginWorkerCellDto> WorkerStates);
+
+/// <summary>
+/// Worker column summary inside <see cref="ClusterPluginsMatrixDto"/>.
+/// </summary>
+public sealed record ClusterPluginMatrixWorkerDto(
+    string WorkerId,
+    long Incarnation,
+    string? Zone,
+    string State,
+    bool IsStale,
+    DateTimeOffset LastSeenUtc,
+    DateTimeOffset? TelemetryUpdatedAtUtc,
+    IReadOnlyList<WorkerPluginStatusDto> Plugins,
+    bool IsTelemetryStale = false);
+
+/// <summary>
+/// Response payload for <c>GET /v1/cluster/plugins/matrix</c>.
+/// </summary>
+public sealed record ClusterPluginsMatrixDto(
+    DateTimeOffset AsOfUtc,
+    string Coverage,
+    IReadOnlyList<ClusterPluginMatrixWorkerDto> Workers,
+    IReadOnlyList<ClusterPluginMatrixRowDto> Versions);

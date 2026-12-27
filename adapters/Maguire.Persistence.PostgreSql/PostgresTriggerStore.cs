@@ -106,20 +106,38 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
         SpiderVersionId? version = plan.SpiderVersion;
         string excludedJson = SerializeExcludedDates(plan.ExcludedDates);
 
+        string planId = plan.PlanId.Trim();
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        await using (NpgsqlCommand checkTenant = new(
-            "SELECT tenant_id FROM runtime.plan WHERE plan_id = @plan_id FOR UPDATE;",
+        string? ownerTenant;
+        await using (NpgsqlCommand checkOwner = new(
+            "SELECT tenant_id FROM runtime.plan_ownership WHERE plan_id = @plan_id FOR UPDATE;",
             conn,
             tx))
         {
-            checkTenant.Parameters.AddWithValue("@plan_id", plan.PlanId.Trim());
-            object? existingTenantObj = await checkTenant.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            if (existingTenantObj is string existingTenant &&
-                !string.Equals(existingTenant, plan.TenantId.Value, StringComparison.Ordinal))
+            checkOwner.Parameters.AddWithValue("@plan_id", planId);
+            ownerTenant = await checkOwner.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+
+        if (ownerTenant is not null &&
+            !string.Equals(ownerTenant, plan.TenantId.Value, StringComparison.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+        }
+
+        if (ownerTenant is null)
+        {
+            await using NpgsqlCommand checkHistory = new("""
+                SELECT 1
+                WHERE NOT EXISTS (SELECT 1 FROM runtime.plan WHERE plan_id = @plan_id)
+                  AND EXISTS (SELECT 1 FROM runtime.plan_occurrence WHERE plan_id = @plan_id);
+                """, conn, tx);
+            checkHistory.Parameters.AddWithValue("@plan_id", planId);
+            if (await checkHistory.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null)
             {
-                throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+                throw new InvalidOperationException(
+                    $"Plan '{plan.PlanId}' has existing unowned execution history and cannot be claimed.");
             }
         }
 
@@ -164,7 +182,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             WHERE runtime.plan.tenant_id = EXCLUDED.tenant_id;
             """, conn, tx);
 
-        cmd.Parameters.AddWithValue("@plan_id", plan.PlanId.Trim());
+        cmd.Parameters.AddWithValue("@plan_id", planId);
         cmd.Parameters.AddWithValue("@tenant_id", plan.TenantId.Value);
         cmd.Parameters.AddWithValue("@solution_id", solutionId.Value);
         cmd.Parameters.AddWithValue("@spider_id", plan.SpiderId.Value);
@@ -190,8 +208,62 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
         cmd.Parameters.AddWithValue("@authorization_scope", string.IsNullOrWhiteSpace(plan.AuthorizationScope) ? "default" : plan.AuthorizationScope.Trim());
         cmd.Parameters.AddWithValue("@seal_input", plan.SealInput);
         cmd.Parameters.AddWithValue("@root_max_attempts", Math.Max(1, plan.RootMaxAttempts));
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        if (rows == 0)
+        {
+            throw new InvalidOperationException(
+                $"Plan '{plan.PlanId}' conflicts with an existing plan owned by another tenant.");
+        }
+
+        if (ownerTenant is null)
+        {
+            int claimed;
+            await using (NpgsqlCommand claimOwner = new("""
+                INSERT INTO runtime.plan_ownership (plan_id, tenant_id, created_at)
+                VALUES (@plan_id, @tenant_id, @now)
+                ON CONFLICT (plan_id) DO NOTHING;
+                """, conn, tx))
+            {
+                claimOwner.Parameters.AddWithValue("@plan_id", planId);
+                claimOwner.Parameters.AddWithValue("@tenant_id", plan.TenantId.Value);
+                claimOwner.Parameters.Add(new NpgsqlParameter("@now", NpgsqlDbType.TimestampTz) { Value = now });
+                claimed = await claimOwner.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            if (claimed == 0)
+            {
+                await using NpgsqlCommand recheckOwner = new(
+                    "SELECT tenant_id FROM runtime.plan_ownership WHERE plan_id = @plan_id FOR UPDATE;",
+                    conn,
+                    tx);
+                recheckOwner.Parameters.AddWithValue("@plan_id", planId);
+                string? racedOwner = await recheckOwner.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+                if (!string.Equals(racedOwner, plan.TenantId.Value, StringComparison.Ordinal))
+                {
+                    throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+                }
+            }
+        }
+
         await tx.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<TenantId?> GetPlanOwnerTenantAsync(string planId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new(
+            "SELECT tenant_id FROM runtime.plan_ownership WHERE plan_id = @plan_id;",
+            conn);
+        cmd.Parameters.AddWithValue("@plan_id", planId.Trim());
+
+        object? ownerObj = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return ownerObj is string owner && !string.IsNullOrWhiteSpace(owner)
+            ? new TenantId(owner)
+            : null;
     }
 
     /// <inheritdoc />
@@ -276,6 +348,27 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
     }
 
     /// <inheritdoc />
+    public async ValueTask<bool> DeletePlanAsync(
+        string planId,
+        TenantId tenantId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlCommand cmd = new("""
+            DELETE FROM runtime.plan
+            WHERE plan_id = @plan_id
+              AND tenant_id = @tenant_id;
+            """, conn);
+        cmd.Parameters.AddWithValue("@plan_id", planId.Trim());
+        cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value);
+        int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return rows > 0;
+    }
+
+    /// <inheritdoc />
     public async ValueTask<TriggeredOccurrenceRecord?> TryFireOccurrenceAsync(
         TriggerFireRequest request,
         CancellationToken ct = default)
@@ -341,7 +434,7 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             planRootMaxAttempts = Math.Max(1, reader.GetInt32(11));
         }
 
-        if (!enabled || scheduleRev != request.ExpectedScheduleRevision)
+        if ((!enabled && !request.AllowDisabledPlan) || scheduleRev != request.ExpectedScheduleRevision)
         {
             await tx.RollbackAsync(ct).ConfigureAwait(false);
             return null;
@@ -578,6 +671,10 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
                 else
                 {
                     status = "Fired";
+                    if (!string.IsNullOrWhiteSpace(request.Reason))
+                    {
+                        reason = request.Reason.Trim();
+                    }
                 }
 
                 RunId allocatedRunId = request.RunRequest.RunId ?? new RunId(preallocatedRunId!.Value);
@@ -689,6 +786,19 @@ public sealed class PostgresTriggerStore : ITriggerStore, IAsyncDisposable
             updatePlan.Parameters.AddWithValue("@mark_completed", request.MarkPlanCompleted);
             updatePlan.Parameters.Add(new NpgsqlParameter("@updated_at", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
             await updatePlan.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        else if (createdRunId.HasValue)
+        {
+            await using NpgsqlCommand updateActiveRun = new("""
+                UPDATE runtime.plan
+                SET active_run_id = @active_run_id,
+                    updated_at = @updated_at
+                WHERE plan_id = @plan_id;
+                """, conn, tx);
+            updateActiveRun.Parameters.AddWithValue("@plan_id", request.PlanId);
+            updateActiveRun.Parameters.AddWithValue("@active_run_id", createdRunId.Value.Value);
+            updateActiveRun.Parameters.Add(new NpgsqlParameter("@updated_at", NpgsqlDbType.TimestampTz) { Value = firedAtUtc });
+            await updateActiveRun.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);

@@ -56,6 +56,8 @@ spec:
             - 0.0.0.0
             - --port
             - "5080"
+            - --partitions
+            - "16"
             - --worker-id
             - $(POD_NAME)
             - --concurrency

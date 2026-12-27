@@ -313,6 +313,7 @@ public sealed class ResourceGovernanceUnitTests
             local zsets = {}
             local sets = {}
             local ttls = {}
+            local mockNowMs = 1000
 
             local function getHash(k)
                 if type(store[k]) ~= 'table' then store[k] = {} end
@@ -323,7 +324,11 @@ public sealed class ResourceGovernanceUnitTests
             function redis.call(cmd, ...)
                 local a = {...}
                 cmd = string.upper(cmd)
-                if cmd == 'GET' then
+                if cmd == 'TIME' then
+                    local sec = math.floor(mockNowMs / 1000)
+                    local usec = (mockNowMs % 1000) * 1000
+                    return { tostring(sec), tostring(usec) }
+                elseif cmd == 'GET' then
                     return store[a[1]]
                 elseif cmd == 'SET' then
                     store[a[1]] = a[2]
@@ -424,10 +429,14 @@ public sealed class ResourceGovernanceUnitTests
             assert(r6 == 0 and store['{t}:policy:0:global'].active == '0')
 
             -- Freeze-then-return scenario
+            mockNowMs = 2000
             local acq2 = evalScript(acquireFn,
                 { '{t}:sentinel', '{t}:freeze', '{t}:fenced:w1', '{t}:grant:g2', '{t}:grants_active', '{t}:worker_grants:w1', '{t}:policy:0:global', '{t}:rate:0:global' },
                 { '2000', '32000', 'w1', '1', '3', '0', 'g2', '1' })
             assert(acq2[1] == 1 and store['{t}:policy:0:global'].active == '3')
+            local swPremature = evalScript(settleFn, { '{t}:grant:g2', '{t}:grants_active', '{t}:worker_grants:w1', '{t}:policy:0:global' }, { 'g2', 'sweep', '0', '', '0', '0' })
+            assert(swPremature == 0 and store['{t}:policy:0:global'].active == '3' and store['{t}:policy:0:global'].frozen == '0')
+            mockNowMs = 35000
             local sw = evalScript(settleFn, { '{t}:grant:g2', '{t}:grants_active', '{t}:worker_grants:w1', '{t}:policy:0:global' }, { 'g2', 'sweep', '0', '', '0', '0' })
             assert(sw == 1 and store['{t}:policy:0:global'].active == '0' and store['{t}:policy:0:global'].frozen == '3')
             local fr1 = evalScript(settleFn, { '{t}:grant:g2', '{t}:grants_active', '{t}:worker_grants:w1', '{t}:policy:0:global' }, { 'g2', 'return', '1', 'w1', '0', '1' })

@@ -16,6 +16,7 @@ public sealed class InMemoryTriggerStore : ITriggerStore
     private readonly Lock _gate = new();
     private readonly TimeProvider _timeProvider;
     private readonly Dictionary<string, TriggerPlanStateRecord> _plans = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TenantId> _planOwners = new(StringComparer.Ordinal);
     private readonly HashSet<(string PlanId, DateTimeOffset ScheduledFireUtc)> _occurrences = [];
     private readonly Dictionary<RunId, RunState> _runStates = new();
     private readonly List<TriggeredOccurrenceRecord> _committedOccurrences = [];
@@ -72,13 +73,38 @@ public sealed class InMemoryTriggerStore : ITriggerStore
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(plan);
+        ArgumentException.ThrowIfNullOrWhiteSpace(plan.PlanId);
         ct.ThrowIfCancellationRequested();
 
+        string planId = plan.PlanId.Trim();
         DateTimeOffset now = _timeProvider.GetUtcNow().ToUniversalTime();
         using (_gate.EnterScope())
         {
-            TriggerPlanStateRecord? existing = _plans.GetValueOrDefault(plan.PlanId);
-            _plans[plan.PlanId] = new TriggerPlanStateRecord(
+            TriggerPlanStateRecord? existing = _plans.GetValueOrDefault(planId);
+            if (existing is not null && existing.Plan.TenantId != plan.TenantId)
+            {
+                throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+            }
+
+            if (_planOwners.TryGetValue(planId, out TenantId owner))
+            {
+                if (owner != plan.TenantId)
+                {
+                    throw new UnauthorizedAccessException($"Plan '{plan.PlanId}' belongs to another tenant.");
+                }
+            }
+            else
+            {
+                if (existing is null && _committedOccurrences.Any(o => string.Equals(o.PlanId, planId, StringComparison.Ordinal)))
+                {
+                    throw new InvalidOperationException(
+                        $"Plan '{plan.PlanId}' has existing unowned execution history and cannot be claimed.");
+                }
+
+                _planOwners[planId] = plan.TenantId;
+            }
+
+            _plans[planId] = new TriggerPlanStateRecord(
                 plan,
                 initialNextFireAtUtc?.ToUniversalTime(),
                 existing?.LastFireAtUtc,
@@ -87,6 +113,18 @@ public sealed class InMemoryTriggerStore : ITriggerStore
         }
 
         return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public ValueTask<TenantId?> GetPlanOwnerTenantAsync(string planId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ct.ThrowIfCancellationRequested();
+
+        using (_gate.EnterScope())
+        {
+            return ValueTask.FromResult(_planOwners.TryGetValue(planId.Trim(), out TenantId owner) ? owner : (TenantId?)null);
+        }
     }
 
     /// <inheritdoc />
@@ -147,6 +185,24 @@ public sealed class InMemoryTriggerStore : ITriggerStore
     }
 
     /// <inheritdoc />
+    public ValueTask<bool> DeletePlanAsync(string planId, TenantId tenantId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(planId);
+        ct.ThrowIfCancellationRequested();
+
+        using (_gate.EnterScope())
+        {
+            if (!_plans.TryGetValue(planId.Trim(), out TriggerPlanStateRecord? existing) ||
+                existing.Plan.TenantId != tenantId)
+            {
+                return ValueTask.FromResult(false);
+            }
+
+            return ValueTask.FromResult(_plans.Remove(planId.Trim()));
+        }
+    }
+
+    /// <inheritdoc />
     public ValueTask<TriggeredOccurrenceRecord?> TryFireOccurrenceAsync(
         TriggerFireRequest request,
         CancellationToken ct = default)
@@ -161,7 +217,7 @@ public sealed class InMemoryTriggerStore : ITriggerStore
         using (_gate.EnterScope())
         {
             if (!_plans.TryGetValue(request.PlanId, out TriggerPlanStateRecord? existing) ||
-                !existing.Plan.Enabled ||
+                (!existing.Plan.Enabled && !request.AllowDisabledPlan) ||
                 existing.Plan.ScheduleRevision != request.ExpectedScheduleRevision)
             {
                 return ValueTask.FromResult<TriggeredOccurrenceRecord?>(null);
@@ -211,6 +267,10 @@ public sealed class InMemoryTriggerStore : ITriggerStore
                 else
                 {
                     status = "Fired";
+                    if (!string.IsNullOrWhiteSpace(request.Reason))
+                    {
+                        reason = request.Reason.Trim();
+                    }
                 }
 
                 RunId runId = request.RunRequest.RunId ?? new RunId(_nextRunId++);
@@ -227,6 +287,14 @@ public sealed class InMemoryTriggerStore : ITriggerStore
                     LastFireAtUtc = scheduledUtc,
                     NextFireAtUtc = request.NextFireAtUtc?.ToUniversalTime(),
                     ActiveRunId = nextActiveRunId,
+                    UpdatedAtUtc = firedAtUtc,
+                };
+            }
+            else if (createdRunId.HasValue)
+            {
+                _plans[request.PlanId] = existing with
+                {
+                    ActiveRunId = createdRunId,
                     UpdatedAtUtc = firedAtUtc,
                 };
             }

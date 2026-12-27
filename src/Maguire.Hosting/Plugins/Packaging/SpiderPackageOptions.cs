@@ -6,9 +6,9 @@ namespace Maguire.Hosting.Plugins.Packaging;
 public sealed class SdkCompatibilityPolicy
 {
     /// <summary>
-    /// Gets the host SDK semantic version (defaults to <c>1.0.0</c>).
+    /// Gets the host SDK semantic version (defaults to <c>1.1.1</c>).
     /// </summary>
-    public Version HostSdkVersion { get; init; } = new(1, 0, 0);
+    public Version HostSdkVersion { get; init; } = new(1, 1, 1);
 
     /// <summary>
     /// Evaluates whether <paramref name="declaredSdkVersion"/> is compatible with <see cref="HostSdkVersion"/>.

@@ -36,7 +36,15 @@ public sealed record StagedAssetCommitRecord(
     string Bucket = "assets",
     string? SourceUri = null,
     string? AuthorizationScope = null,
-    string? ETag = null);
+    string? ETag = null)
+{
+    /// <summary>
+    /// Gets a value indicating whether this staged asset reused an already-cataloged CAS object via
+    /// HTTP <c>304 Not Modified</c> without re-uploading bytes, so authoritative commit MUST verify the
+    /// <c>assets.object</c> row still exists rather than resurrecting a GC-deleted object.
+    /// </summary>
+    public bool ReusedFromNotModified { get; init; }
+}
 
 /// <summary>
 /// Execution request for downloading, verifying, and staging a remote asset during a <see cref="TaskKind.AssetDownload"/> task.

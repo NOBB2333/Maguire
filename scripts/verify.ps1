@@ -237,7 +237,7 @@ try {
             throw "Gate 8 FAILED: isolated zero-.git pack-sdk.ps1 failed with exit code $LASTEXITCODE."
         }
 
-        foreach ($pkgFile in @('Maguire.Abstractions.1.0.0.nupkg', 'Maguire.Sdk.1.0.0.nupkg')) {
+        foreach ($pkgFile in @('Maguire.Abstractions.1.1.0.nupkg', 'Maguire.Sdk.1.1.0.nupkg')) {
             $pathA = Join-Path $outRepo $pkgFile
             $pathB = Join-Path $outNoGit $pkgFile
             if (-not (Test-Path -LiteralPath $pathA) -or -not (Test-Path -LiteralPath $pathB)) {

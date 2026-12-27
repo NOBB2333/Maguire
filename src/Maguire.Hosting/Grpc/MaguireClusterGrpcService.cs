@@ -11,6 +11,7 @@ using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ports;
 using Maguire.Cluster;
 using Maguire.Hosting.Api;
+using Maguire.Hosting.Server;
 
 namespace Maguire.Hosting.Grpc;
 
@@ -28,19 +29,22 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
     private readonly IRunStore _runStore;
     private readonly MaguireApiSecurityOptions _securityOptions;
     private readonly IFrontierStore? _frontierStore;
+    private readonly RunCompletionNotifier? _notifier;
 
     public MaguireClusterGrpcService(
         IClusterCoordinator coordinator,
         IOpenControlStore openControlStore,
         IRunStore runStore,
         MaguireApiSecurityOptions securityOptions,
-        IFrontierStore? frontierStore = null)
+        IFrontierStore? frontierStore = null,
+        RunCompletionNotifier? notifier = null)
     {
         _coordinator = coordinator;
         _openControlStore = openControlStore;
         _runStore = runStore;
         _securityOptions = securityOptions;
         _frontierStore = frontierStore;
+        _notifier = notifier;
     }
 
     public override async Task<RegisterWorkerReply> RegisterWorker(
@@ -261,7 +265,6 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         }
 
         if (!caller.IsOperatorAdmin &&
-            caller.Scopes.Count > 0 &&
             !caller.HasScope("runs:read") &&
             !caller.HasScope("runs:write"))
         {
@@ -269,26 +272,81 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         }
 
         long cursor = Math.Max(0L, request.AfterEventSeq);
+        int idleDelayMs = 100;
         while (!context.CancellationToken.IsCancellationRequested)
         {
             IReadOnlyList<RunEventRecord> events = await _openControlStore
                 .QueryRunEventsAsync(runId, cursor, 100, context.CancellationToken)
                 .ConfigureAwait(false);
 
-            foreach (RunEventRecord ev in events)
+            if (events.Count > 0)
             {
-                cursor = ev.EventSeq;
-                await responseStream.WriteAsync(new WatchRunEvent
+                foreach (RunEventRecord ev in events)
                 {
-                    EventSeq = ev.EventSeq,
-                    RunId = ev.RunId.ToString(),
-                    EventType = ev.EventType,
-                    PayloadJson = Encoding.UTF8.GetString(ev.PayloadUtf8Json.Span),
-                    OccurredAtUtc = ev.OccurredAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
-                }, context.CancellationToken).ConfigureAwait(false);
+                    cursor = ev.EventSeq;
+                    await responseStream.WriteAsync(new WatchRunEvent
+                    {
+                        EventSeq = ev.EventSeq,
+                        RunId = ev.RunId.ToString(),
+                        EventType = ev.EventType,
+                        PayloadJson = Encoding.UTF8.GetString(ev.PayloadUtf8Json.Span),
+                        OccurredAtUtc = ev.OccurredAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                    }, context.CancellationToken).ConfigureAwait(false);
+                }
+
+                idleDelayMs = 100;
+                continue;
             }
 
-            await Task.Delay(100, context.CancellationToken).ConfigureAwait(false);
+            RunRecord? latestRun = await _runStore.GetRunAsync(runId, context.CancellationToken).ConfigureAwait(false);
+            if (latestRun is null || RunStateMachine.IsTerminal(latestRun.State))
+            {
+                IReadOnlyList<RunEventRecord> trailing = await _openControlStore
+                    .QueryRunEventsAsync(runId, cursor, 100, context.CancellationToken)
+                    .ConfigureAwait(false);
+
+                if (trailing.Count > 0)
+                {
+                    foreach (RunEventRecord ev in trailing)
+                    {
+                        cursor = ev.EventSeq;
+                        await responseStream.WriteAsync(new WatchRunEvent
+                        {
+                            EventSeq = ev.EventSeq,
+                            RunId = ev.RunId.ToString(),
+                            EventType = ev.EventType,
+                            PayloadJson = Encoding.UTF8.GetString(ev.PayloadUtf8Json.Span),
+                            OccurredAtUtc = ev.OccurredAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                        }, context.CancellationToken).ConfigureAwait(false);
+                    }
+
+                    idleDelayMs = 100;
+                    continue;
+                }
+
+                break;
+            }
+
+            bool woken = false;
+            if (_notifier is not null)
+            {
+                woken = await _notifier
+                    .WaitForUpdateAsync(runId, TimeSpan.FromMilliseconds(idleDelayMs), context.CancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await Task.Delay(idleDelayMs, context.CancellationToken).ConfigureAwait(false);
+            }
+
+            idleDelayMs = woken
+                ? 100
+                : idleDelayMs switch
+                {
+                    < 250 => 250,
+                    < 500 => 500,
+                    _ => 1000,
+                };
         }
     }
 
@@ -755,7 +813,10 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
                 string.IsNullOrWhiteSpace(a.Bucket) ? "assets" : a.Bucket,
                 string.IsNullOrWhiteSpace(a.SourceUri) ? null : a.SourceUri,
                 string.IsNullOrWhiteSpace(a.AuthorizationScope) ? null : a.AuthorizationScope,
-                string.IsNullOrWhiteSpace(a.Etag) ? null : a.Etag);
+                string.IsNullOrWhiteSpace(a.Etag) ? null : a.Etag)
+            {
+                ReusedFromNotModified = a.ReusedFromNotModified,
+            };
         }
 
         DomainEventEffect[] domainEvents = new DomainEventEffect[item.OutboxEvents.Count];
@@ -792,13 +853,29 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             ? DateTimeOffset.UtcNow
             : DateTimeOffset.Parse(item.CompletedAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
 
+        AttemptPhaseTimings? phaseTimings =
+            item.HasQueueWaitMs || item.HasQuotaWaitMs || item.HasHttpMs || item.HasPlaywrightMs ||
+            item.HasDownloadMs || item.HasParseMs || item.HasCommitMs || item.HasHttpStatusCode || item.HasResponseBytes
+                ? new AttemptPhaseTimings(
+                    QueueWaitMs: item.HasQueueWaitMs ? item.QueueWaitMs : null,
+                    QuotaWaitMs: item.HasQuotaWaitMs ? item.QuotaWaitMs : null,
+                    HttpMs: item.HasHttpMs ? item.HttpMs : null,
+                    PlaywrightMs: item.HasPlaywrightMs ? item.PlaywrightMs : null,
+                    DownloadMs: item.HasDownloadMs ? item.DownloadMs : null,
+                    ParseMs: item.HasParseMs ? item.ParseMs : null,
+                    CommitMs: item.HasCommitMs ? item.CommitMs : null,
+                    HttpStatusCode: item.HasHttpStatusCode ? item.HttpStatusCode : null,
+                    ResponseBytes: item.HasResponseBytes ? item.ResponseBytes : null)
+                : null;
+
         AttemptOutcome outcome = new(
             outcomeKind,
             effects,
             string.IsNullOrWhiteSpace(item.ErrorCategory) ? null : item.ErrorCategory,
             string.IsNullOrWhiteSpace(item.ErrorMessage) ? null : item.ErrorMessage,
             item.RetryDelayMs >= 0 ? TimeSpan.FromMilliseconds(item.RetryDelayMs) : null,
-            completedAt);
+            completedAt,
+            phaseTimings);
 
         return new CommitBatchItem(
             new GlobalTaskId(item.TaskId),

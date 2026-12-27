@@ -12,7 +12,7 @@ public static class PostgresDatabaseMigrator
     /// <summary>
     /// Current schema migration version applied by this migrator.
     /// </summary>
-    public const int CurrentSchemaVersion = 11;
+    public const int CurrentSchemaVersion = 12;
 
     /// <summary>
     /// Applies idempotent multi-schema DDL migrations using <paramref name="connectionString"/>.
@@ -876,8 +876,52 @@ public static class PostgresDatabaseMigrator
             CREATE INDEX IF NOT EXISTS ix_cluster_placement_reservation_worker
                 ON cluster.placement_reservation (worker_id, worker_incarnation, is_bound, expires_at_utc);
 
+            -- Additive Schema V12: per-attempt phase timings and HTTP response telemetry.
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS queue_wait_ms DOUBLE PRECISION NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS quota_wait_ms DOUBLE PRECISION NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS http_ms DOUBLE PRECISION NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS playwright_ms DOUBLE PRECISION NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS download_ms DOUBLE PRECISION NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS parse_ms DOUBLE PRECISION NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS commit_ms DOUBLE PRECISION NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS http_status_code INT NULL;
+            ALTER TABLE runtime.attempt
+                ADD COLUMN IF NOT EXISTS response_bytes BIGINT NULL;
+
+            -- Additive Schema V12 ownership registry: permanently bind plan_id and subscription_id to the
+            -- creating tenant so deleting a plan or subscription never allows cross-tenant history reuse.
+            CREATE TABLE IF NOT EXISTS runtime.plan_ownership (
+                plan_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS events.subscription_ownership (
+                subscription_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL
+            );
+
+            INSERT INTO runtime.plan_ownership (plan_id, tenant_id, created_at)
+            SELECT plan_id, tenant_id, updated_at
+            FROM runtime.plan
+            ON CONFLICT (plan_id) DO NOTHING;
+
+            INSERT INTO events.subscription_ownership (subscription_id, tenant_id, created_at)
+            SELECT subscription_id, tenant_id, created_at
+            FROM events.subscription
+            ON CONFLICT (subscription_id) DO NOTHING;
+
             INSERT INTO runtime.schema_migrations (version)
-            VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11)
+            VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12)
             ON CONFLICT (version) DO NOTHING;
             """;
 
@@ -896,6 +940,8 @@ public static class PostgresDatabaseMigrator
                 to_regclass('runtime.schema_migrations') IS NOT NULL
                 AND to_regclass('cluster.placement_reservation') IS NOT NULL
                 AND to_regclass('runtime.run_partition_counters') IS NOT NULL
+                AND to_regclass('runtime.plan_ownership') IS NOT NULL
+                AND to_regclass('events.subscription_ownership') IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM pg_attribute
                     WHERE attrelid = to_regclass('assets.download_checkpoint')
@@ -915,6 +961,16 @@ public static class PostgresDatabaseMigrator
                     SELECT 1 FROM pg_attribute
                     WHERE attrelid = to_regclass('runtime.attempt')
                       AND attname = 'commit_idempotency_key' AND NOT attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('runtime.attempt')
+                      AND attname = 'queue_wait_ms' AND NOT attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('runtime.attempt')
+                      AND attname = 'response_bytes' AND NOT attisdropped
                 )
                 AND EXISTS (
                     SELECT 1 FROM pg_attribute

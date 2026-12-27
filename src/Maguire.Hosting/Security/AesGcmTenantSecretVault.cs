@@ -75,6 +75,12 @@ public sealed partial class AesGcmTenantSecretVault : ITenantSecretVault
         ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(store);
+        if (requirePersistentMasterKey && store is InMemoryTenantSecretStore)
+        {
+            throw new InvalidOperationException(
+                "A persistent ITenantSecretStore (PostgreSQL or SQLite) is required when RequirePersistentMasterKey is enabled; InMemoryTenantSecretStore cannot persist encrypted secrets across restarts.");
+        }
+
         _store = store;
 
         string? effectiveKey = string.IsNullOrWhiteSpace(masterKeyBase64)

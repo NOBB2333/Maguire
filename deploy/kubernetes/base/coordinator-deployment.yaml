@@ -58,6 +58,8 @@ spec:
             - "5080"
             - --grpc-port
             - "5081"
+            - --partitions
+            - "16"
           ports:
             - name: http
               containerPort: 5080

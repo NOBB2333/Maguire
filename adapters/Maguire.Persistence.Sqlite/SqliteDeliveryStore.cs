@@ -1243,11 +1243,93 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
     {
         ArgumentNullException.ThrowIfNull(subscription);
 
+        string subId = subscription.SubscriptionId.Trim();
+        string createdIso = FormatIso(subscription.CreatedAtUtc);
         await _writeGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
             await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+
+            string? existingSubTenant;
+            await using (SqliteCommand checkSub = conn.CreateCommand())
+            {
+                checkSub.Transaction = tx;
+                checkSub.CommandText = "SELECT tenant_id FROM events_subscription WHERE subscription_id = @sub_id;";
+                checkSub.Parameters.AddWithValue("@sub_id", subId);
+                existingSubTenant = await checkSub.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+                if (existingSubTenant is not null &&
+                    !string.Equals(existingSubTenant, subscription.TenantId.Value, StringComparison.Ordinal))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Subscription '{subscription.SubscriptionId}' belongs to another tenant and cannot be overwritten.");
+                }
+            }
+
+            string? ownerTenant;
+            await using (SqliteCommand checkOwner = conn.CreateCommand())
+            {
+                checkOwner.Transaction = tx;
+                checkOwner.CommandText = "SELECT tenant_id FROM events_subscription_ownership WHERE subscription_id = @sub_id;";
+                checkOwner.Parameters.AddWithValue("@sub_id", subId);
+                ownerTenant = await checkOwner.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+            }
+
+            if (ownerTenant is not null)
+            {
+                if (!string.Equals(ownerTenant, subscription.TenantId.Value, StringComparison.Ordinal))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Subscription '{subscription.SubscriptionId}' belongs to another tenant and cannot be overwritten.");
+                }
+            }
+            else
+            {
+                if (existingSubTenant is null)
+                {
+                    await using SqliteCommand checkHistory = conn.CreateCommand();
+                    checkHistory.Transaction = tx;
+                    checkHistory.CommandText = """
+                        SELECT 1
+                        WHERE EXISTS (SELECT 1 FROM events_delivery WHERE subscription_id = @sub_id)
+                           OR EXISTS (SELECT 1 FROM events_outbox_target WHERE subscription_id = @sub_id);
+                        """;
+                    checkHistory.Parameters.AddWithValue("@sub_id", subId);
+                    if (await checkHistory.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Subscription '{subscription.SubscriptionId}' has existing unowned delivery history and cannot be claimed.");
+                    }
+                }
+
+                int claimed;
+                await using (SqliteCommand claimOwner = conn.CreateCommand())
+                {
+                    claimOwner.Transaction = tx;
+                    claimOwner.CommandText = """
+                        INSERT OR IGNORE INTO events_subscription_ownership (subscription_id, tenant_id, created_at_utc)
+                        VALUES (@sub_id, @tenant_id, @created_at);
+                        """;
+                    claimOwner.Parameters.AddWithValue("@sub_id", subId);
+                    claimOwner.Parameters.AddWithValue("@tenant_id", existingSubTenant ?? subscription.TenantId.Value);
+                    claimOwner.Parameters.AddWithValue("@created_at", createdIso);
+                    claimed = await claimOwner.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+
+                if (claimed == 0)
+                {
+                    await using SqliteCommand recheckOwner = conn.CreateCommand();
+                    recheckOwner.Transaction = tx;
+                    recheckOwner.CommandText = "SELECT tenant_id FROM events_subscription_ownership WHERE subscription_id = @sub_id;";
+                    recheckOwner.Parameters.AddWithValue("@sub_id", subId);
+                    string? racedOwner = await recheckOwner.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+                    if (!string.Equals(racedOwner, subscription.TenantId.Value, StringComparison.Ordinal))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Subscription '{subscription.SubscriptionId}' belongs to another tenant and cannot be overwritten.");
+                    }
+                }
+            }
 
             int rows;
             await using (SqliteCommand cmd = conn.CreateCommand())
@@ -1266,14 +1348,14 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
                         is_active = excluded.is_active
                     WHERE events_subscription.tenant_id = excluded.tenant_id;
                     """;
-                cmd.Parameters.AddWithValue("@sub_id", subscription.SubscriptionId);
+                cmd.Parameters.AddWithValue("@sub_id", subId);
                 cmd.Parameters.AddWithValue("@tenant_id", subscription.TenantId.Value);
                 cmd.Parameters.AddWithValue("@kind", (int)subscription.Kind);
                 cmd.Parameters.AddWithValue("@dest", subscription.Destination);
                 cmd.Parameters.AddWithValue("@secret", (object?)subscription.SecretRef ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@filter", (object?)subscription.EventTypeFilter ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@active", subscription.IsActive ? 1 : 0);
-                cmd.Parameters.AddWithValue("@created_at", FormatIso(subscription.CreatedAtUtc));
+                cmd.Parameters.AddWithValue("@created_at", createdIso);
                 rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
@@ -1332,6 +1414,208 @@ public sealed class SqliteDeliveryStore : IOutboxStore, IInboxStore, ISubscripti
         }
 
         return list;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<OutboxEventRecord>> QueryEventsAsync(
+        OutboxEventsQuery query,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        int clampedLimit = Math.Clamp(query.Limit, 1, 200);
+        bool wildcard = query.AllowedTenantIds is null ||
+                        query.AllowedTenantIds.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal));
+        string[] allowedTenants = wildcard
+            ? []
+            : query.AllowedTenantIds!
+                .Where(static t => !string.IsNullOrWhiteSpace(t))
+                .Select(static t => t.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return Array.Empty<OutboxEventRecord>();
+        }
+
+        await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        List<string> where = ["1 = 1"];
+
+        if (!wildcard)
+        {
+            string[] tenantParams = new string[allowedTenants.Length];
+            for (int i = 0; i < allowedTenants.Length; i++)
+            {
+                string pName = $"@at_{i.ToString(CultureInfo.InvariantCulture)}";
+                tenantParams[i] = pName;
+                cmd.Parameters.AddWithValue(pName, allowedTenants[i]);
+            }
+
+            where.Add($"COALESCE(r.tenant_id, o.tenant_id) IN ({string.Join(", ", tenantParams)})");
+        }
+
+        if (query.TenantId.HasValue)
+        {
+            where.Add("COALESCE(r.tenant_id, o.tenant_id) = @tenant_id");
+            cmd.Parameters.AddWithValue("@tenant_id", query.TenantId.Value.Value);
+        }
+
+        if (query.State.HasValue)
+        {
+            where.Add("o.delivery_state = @state");
+            cmd.Parameters.AddWithValue("@state", (int)query.State.Value);
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.SubscriptionId))
+        {
+            where.Add("""
+                (EXISTS (SELECT 1 FROM events_outbox_target t WHERE t.event_id = o.event_id AND t.subscription_id = @sub_id)
+                 OR EXISTS (SELECT 1 FROM events_delivery d WHERE d.event_id = o.event_id AND d.subscription_id = @sub_id))
+                """);
+            cmd.Parameters.AddWithValue("@sub_id", query.SubscriptionId.Trim());
+        }
+
+        cmd.Parameters.AddWithValue("@limit", clampedLimit);
+        cmd.CommandText = $"""
+            SELECT o.event_id, o.run_id, o.task_id, o.event_type, o.payload_json, o.delivery_state, o.attempts,
+                   o.available_at_utc, o.created_at_utc, o.last_error,
+                   COALESCE(r.tenant_id, o.tenant_id) AS resolved_tenant_id,
+                   o.claim_epoch
+            FROM events_outbox o
+            LEFT JOIN runtime_run r ON r.run_id = o.run_id
+            WHERE {string.Join(" AND ", where)}
+            ORDER BY o.created_at_utc DESC, o.event_id DESC
+            LIMIT @limit;
+            """;
+
+        List<OutboxEventRecord> results = [];
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            results.Add(MapOutbox(reader));
+        }
+
+        return results;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<DeliverySubscription>> ListSubscriptionsAsync(
+        IReadOnlyList<string>? allowedTenantIds = null,
+        TenantId? tenantId = null,
+        bool? isActive = null,
+        SubscriptionKind? kind = null,
+        int limit = 100,
+        CancellationToken ct = default)
+    {
+        int clampedLimit = Math.Clamp(limit, 1, 200);
+        bool wildcard = allowedTenantIds is null ||
+                        allowedTenantIds.Any(static t => string.Equals(t?.Trim(), "*", StringComparison.Ordinal));
+        string[] allowedTenants = wildcard
+            ? []
+            : allowedTenantIds!
+                .Where(static t => !string.IsNullOrWhiteSpace(t))
+                .Select(static t => t.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+
+        if (!wildcard && allowedTenants.Length == 0)
+        {
+            return Array.Empty<DeliverySubscription>();
+        }
+
+        await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        List<string> where = ["1 = 1"];
+
+        if (!wildcard)
+        {
+            string[] tenantParams = new string[allowedTenants.Length];
+            for (int i = 0; i < allowedTenants.Length; i++)
+            {
+                string pName = $"@at_{i.ToString(CultureInfo.InvariantCulture)}";
+                tenantParams[i] = pName;
+                cmd.Parameters.AddWithValue(pName, allowedTenants[i]);
+            }
+
+            where.Add($"tenant_id IN ({string.Join(", ", tenantParams)})");
+        }
+
+        if (tenantId.HasValue)
+        {
+            where.Add("tenant_id = @tenant_id");
+            cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value.Value);
+        }
+
+        if (isActive.HasValue)
+        {
+            where.Add("is_active = @is_active");
+            cmd.Parameters.AddWithValue("@is_active", isActive.Value ? 1 : 0);
+        }
+
+        if (kind.HasValue)
+        {
+            where.Add("kind = @kind");
+            cmd.Parameters.AddWithValue("@kind", (int)kind.Value);
+        }
+
+        cmd.Parameters.AddWithValue("@limit", clampedLimit);
+        cmd.CommandText = $"""
+            SELECT subscription_id, tenant_id, kind, destination, secret_ref, event_type_filter, is_active, created_at_utc
+            FROM events_subscription
+            WHERE {string.Join(" AND ", where)}
+            ORDER BY subscription_id ASC
+            LIMIT @limit;
+            """;
+
+        List<DeliverySubscription> list = [];
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(new DeliverySubscription(
+                reader.GetString(0),
+                new TenantId(reader.GetString(1)),
+                (SubscriptionKind)reader.GetInt32(2),
+                reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.GetInt32(6) != 0,
+                ParseIso(reader.GetString(7))));
+        }
+
+        return list;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> DeleteSubscriptionAsync(
+        string subscriptionId,
+        TenantId tenantId,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subscriptionId);
+
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnection conn = await OpenConfiguredConnectionAsync(ct).ConfigureAwait(false);
+            await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                DELETE FROM events_subscription
+                WHERE subscription_id = @sub_id
+                  AND tenant_id = @tenant_id;
+                """;
+            cmd.Parameters.AddWithValue("@sub_id", subscriptionId.Trim());
+            cmd.Parameters.AddWithValue("@tenant_id", tenantId.Value);
+            int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return affected > 0;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
     }
 
     private async ValueTask<SqliteConnection> OpenConfiguredConnectionAsync(CancellationToken ct)

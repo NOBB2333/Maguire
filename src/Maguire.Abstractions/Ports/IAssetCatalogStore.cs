@@ -338,6 +338,26 @@ public interface IAssetCatalogStore
         CancellationToken ct = default);
 
     /// <summary>
+    /// Atomically deletes a download checkpoint only when its stored <see cref="AssetDownloadCheckpoint.Version"/>
+    /// matches <paramref name="expectedVersion"/>, preventing a lagging attempt from deleting a newer checkpoint
+    /// created by a concurrent attempt.
+    /// </summary>
+    async ValueTask<bool> DeleteCheckpointAsync(
+        TenantId tenantId,
+        string assetKey,
+        long expectedVersion,
+        CancellationToken ct = default)
+    {
+        AssetDownloadCheckpoint? current = await GetCheckpointAsync(tenantId, assetKey, ct).ConfigureAwait(false);
+        if (current is null || current.Version != expectedVersion)
+        {
+            return false;
+        }
+
+        return await DeleteCheckpointAsync(tenantId, assetKey, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Queries sanitized committed asset references for <paramref name="runId"/> within <paramref name="tenantId"/>
     /// using keyset pagination on <c>reference_id</c> (<c>F05</c>).
     /// </summary>
