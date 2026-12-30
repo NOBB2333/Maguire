@@ -704,34 +704,36 @@ public sealed class PostgresQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPo
         List<LockedRateBucket> lockedBuckets = [];
         if (request.ConsumeRateTokens && canonicalScopes.Count > 0)
         {
-            await using NpgsqlCommand rateCmd = new("""
+            await using (NpgsqlCommand rateCmd = new("""
                 SELECT b.scope_kind, b.scope_id, b.available_tokens, b.last_refill_at, b.capacity, b.refill_per_sec
                 FROM cluster.rate_bucket b
                 INNER JOIN UNNEST(@kinds, @ids) AS req(k, i)
                     ON b.scope_kind = req.k AND b.scope_id = req.i
                 ORDER BY b.scope_kind ASC, b.scope_id COLLATE "C" ASC
                 FOR UPDATE OF b;
-                """, conn, tx);
-            rateCmd.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
-            rateCmd.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
-
-            await using NpgsqlDataReader reader = await rateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                """, conn, tx))
             {
-                double stored = reader.GetDouble(2);
-                DateTimeOffset lastRefill = reader.GetFieldValue<DateTimeOffset>(3).ToUniversalTime();
-                double capacity = reader.GetDouble(4);
-                double refill = reader.GetDouble(5);
-                double elapsedSec = Math.Max(0.0, (now - lastRefill).TotalSeconds);
-                double refilled = Math.Min(capacity, stored + (elapsedSec * refill));
-                int wholeTokens = (int)Math.Floor(refilled + 1e-9);
+                rateCmd.Parameters.Add(new NpgsqlParameter("@kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = kinds });
+                rateCmd.Parameters.Add(new NpgsqlParameter("@ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = ids });
 
-                lockedBuckets.Add(new LockedRateBucket(
-                    (ResourceScopeKind)reader.GetInt32(0),
-                    reader.GetString(1),
-                    refilled,
-                    wholeTokens,
-                    refill));
+                await using NpgsqlDataReader reader = await rateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    double stored = reader.GetDouble(2);
+                    DateTimeOffset lastRefill = reader.GetFieldValue<DateTimeOffset>(3).ToUniversalTime();
+                    double capacity = reader.GetDouble(4);
+                    double refill = reader.GetDouble(5);
+                    double elapsedSec = Math.Max(0.0, (now - lastRefill).TotalSeconds);
+                    double refilled = Math.Min(capacity, stored + (elapsedSec * refill));
+                    int wholeTokens = (int)Math.Floor(refilled + 1e-9);
+
+                    lockedBuckets.Add(new LockedRateBucket(
+                        (ResourceScopeKind)reader.GetInt32(0),
+                        reader.GetString(1),
+                        refilled,
+                        wholeTokens,
+                        refill));
+                }
             }
 
             foreach (LockedRateBucket bucket in lockedBuckets)
