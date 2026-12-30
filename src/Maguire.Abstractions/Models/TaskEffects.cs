@@ -352,6 +352,7 @@ public enum AttemptOutcomeKind
 /// <param name="CommitMs">Elapsed milliseconds spent committing attempt outcomes and effects.</param>
 /// <param name="HttpStatusCode">Last observed HTTP response status code for this attempt, if any.</param>
 /// <param name="ResponseBytes">Cumulative response payload byte count observed during this attempt, if any.</param>
+/// <param name="PrimaryExchangeId">Identifier of the last captured <c>runtime.http_exchange</c> row for this attempt (Schema V13).</param>
 public sealed record AttemptPhaseTimings(
     double? QueueWaitMs = null,
     double? QuotaWaitMs = null,
@@ -361,7 +362,8 @@ public sealed record AttemptPhaseTimings(
     double? ParseMs = null,
     double? CommitMs = null,
     int? HttpStatusCode = null,
-    long? ResponseBytes = null);
+    long? ResponseBytes = null,
+    long? PrimaryExchangeId = null);
 
 /// <summary>
 /// Final outcome and accumulated <see cref="TaskEffects"/> produced by a Task attempt.

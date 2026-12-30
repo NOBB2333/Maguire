@@ -32,6 +32,7 @@ public static partial class LogRedactor
         "X-Sign-V2",
         "X-Sign-V3",
         "X-Download-Grant",
+        "User-Sign",
     };
 
     // Connection-string and key-value attribute names scrubbed in O(n) single pass.
@@ -105,6 +106,7 @@ public static partial class LogRedactor
                trimmed.Contains("privatekey", StringComparison.OrdinalIgnoreCase) ||
                trimmed.Contains("credential", StringComparison.OrdinalIgnoreCase) ||
                trimmed.Contains("x-sign", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Contains("user-sign", StringComparison.OrdinalIgnoreCase) ||
                trimmed.Contains("signature", StringComparison.OrdinalIgnoreCase);
     }
 

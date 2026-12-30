@@ -29,6 +29,7 @@ public sealed record TransportTimings(
 /// <param name="ContentLength">Declared content length when known.</param>
 /// <param name="ProtocolVersion">Negotiated transport protocol version (e.g., <c>HTTP/2</c>).</param>
 /// <param name="Timings">Captured physical request timings.</param>
+/// <param name="RemoteIp">Remote server IP address connected at the socket layer, when known (Schema V13).</param>
 public sealed record TransportMetadata(
     int StatusCode,
     Uri FinalUri,
@@ -36,7 +37,8 @@ public sealed record TransportMetadata(
     string? ContentType,
     long? ContentLength,
     string ProtocolVersion,
-    TransportTimings Timings);
+    TransportTimings Timings,
+    string? RemoteIp = null);
 
 /// <summary>
 /// Single-owner transport response pairing <see cref="TransportMetadata"/> with <see cref="ResponseBody"/>.

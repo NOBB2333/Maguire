@@ -342,6 +342,8 @@ public static class MaguireOpenControlExtensions
                 "cluster-plugins-matrix",
                 "outputs-summary",
                 "plan-manual-trigger",
+                "http-trace",
+                "datasets",
             ];
             if (opts.EnablePackageUploads)
             {
@@ -352,13 +354,14 @@ public static class MaguireOpenControlExtensions
                 MaguireFrameworkVersion.ProductName,
                 MaguireFrameworkVersion.TargetFramework,
                 opts.Storage.ToString().ToLowerInvariant(),
-                12,
+                13,
                 opts.Role.ToString().ToLowerInvariant(),
                 ["http/1.1", "sse", "grpc", "openapi"],
                 features));
         });
 
         MaguireOpenControlCatalogEndpoints.MapCatalogEndpoints(v1);
+        MaguireDatasetAndTraceEndpoints.MapDatasetAndTraceEndpoints(v1);
         MaguireDevSessionEndpoints.MapDevSessionEndpoints(v1);
 
         v1.MapPost("/spiders", InstallSpiderAsync);

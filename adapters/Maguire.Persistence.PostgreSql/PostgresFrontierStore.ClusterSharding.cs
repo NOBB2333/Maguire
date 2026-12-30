@@ -341,6 +341,7 @@ public sealed partial class PostgresFrontierStore
         }
 
         Dictionary<long, (RunId RunId, TenantId TenantId, AttemptOutcomeKind OutcomeKind)> committedParents = [];
+        List<PostgresDatasetStore.ExtractedRow> deferredDatasetRows = [];
         IReadOnlyList<CommitItemResult> commitResults = await CommitBatchCoreAsync(
             conn,
             tx,
@@ -350,7 +351,8 @@ public sealed partial class PostgresFrontierStore
             expectedPartitionId: partitionId,
             expectedLeaseOwner: expectedOwner,
             expectedLeaseOwnerIncarnation: ownerIncarnation > 0 ? ownerIncarnation : null,
-            committedParents: committedParents).ConfigureAwait(false);
+            committedParents: committedParents,
+            deferredDatasetRows: deferredDatasetRows).ConfigureAwait(false);
 
         if (commitResults.All(static r => !r.Committed))
         {
@@ -384,6 +386,12 @@ public sealed partial class PostgresFrontierStore
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        if (deferredDatasetRows.Count > 0)
+        {
+            await FlushDeferredDatasetRowsAsync(deferredDatasetRows, ct).ConfigureAwait(false);
+        }
+
         return commitResults;
     }
 

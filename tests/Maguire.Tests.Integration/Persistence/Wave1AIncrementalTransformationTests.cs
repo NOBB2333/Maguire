@@ -133,7 +133,7 @@ public sealed class Wave1AIncrementalTransformationTests
             }
 
             await SqliteDatabaseMigrator.MigrateAsync(bundle.Fixture.ConnectionString, ct);
-            Assert.Equal(12, SqliteDatabaseMigrator.CurrentSchemaVersion);
+            Assert.Equal(13, SqliteDatabaseMigrator.CurrentSchemaVersion);
 
             await using (SqliteConnection conn = new(bundle.Fixture.ConnectionString))
             {
@@ -161,7 +161,7 @@ public sealed class Wave1AIncrementalTransformationTests
             }
 
             await PostgresDatabaseMigrator.MigrateAsync(bundle.Fixture.ConnectionString, ct);
-            Assert.Equal(12, PostgresDatabaseMigrator.CurrentSchemaVersion);
+            Assert.Equal(13, PostgresDatabaseMigrator.CurrentSchemaVersion);
 
             await using (NpgsqlConnection conn = new(bundle.Fixture.ConnectionString))
             {

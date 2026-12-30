@@ -177,4 +177,11 @@ public sealed class MaguireServerOptions
     /// Gets or sets the staleness threshold after which workers without a recent heartbeat are flagged <c>isStale = true</c> (<c>F04</c>, defaults to 30 seconds).
     /// </summary>
     public TimeSpan WorkerStaleThreshold { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Gets or sets the unified HTTP/HTTPS exchange capture options (Schema V13).
+    /// Defaults to <see cref="Maguire.Abstractions.Ports.HttpTraceCaptureLevel.Full"/>, 2 MiB max body,
+    /// 180-day retention, and <c>AutoPurgeEnabled = false</c>.
+    /// </summary>
+    public Maguire.Abstractions.Ports.HttpTraceOptions HttpTrace { get; init; } = new();
 }

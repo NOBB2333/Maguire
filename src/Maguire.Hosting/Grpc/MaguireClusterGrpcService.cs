@@ -30,6 +30,7 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
     private readonly MaguireApiSecurityOptions _securityOptions;
     private readonly IFrontierStore? _frontierStore;
     private readonly RunCompletionNotifier? _notifier;
+    private readonly IHttpExchangeStore? _httpExchangeStore;
 
     public MaguireClusterGrpcService(
         IClusterCoordinator coordinator,
@@ -37,7 +38,8 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         IRunStore runStore,
         MaguireApiSecurityOptions securityOptions,
         IFrontierStore? frontierStore = null,
-        RunCompletionNotifier? notifier = null)
+        RunCompletionNotifier? notifier = null,
+        IHttpExchangeStore? httpExchangeStore = null)
     {
         _coordinator = coordinator;
         _openControlStore = openControlStore;
@@ -45,6 +47,7 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         _securityOptions = securityOptions;
         _frontierStore = frontierStore;
         _notifier = notifier;
+        _httpExchangeStore = httpExchangeStore;
     }
 
     public override async Task<RegisterWorkerReply> RegisterWorker(
@@ -238,6 +241,8 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         reply.Capabilities.Add("grpc-dataplane-v1");
         reply.Capabilities.Add("prometheus-metrics");
         reply.Capabilities.Add("collectible-alc-plugins");
+        reply.Capabilities.Add("http-trace");
+        reply.Capabilities.Add("datasets");
         return Task.FromResult(reply);
     }
 
@@ -749,6 +754,73 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
         return grpc;
     }
 
+    public override async Task<WriteHttpExchangesGrpcReply> WriteHttpExchanges(
+        WriteHttpExchangesGrpcRequest request,
+        ServerCallContext context)
+    {
+        if (string.IsNullOrWhiteSpace(request.WorkerId) || request.Incarnation <= 0)
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "worker_id and positive incarnation are required."));
+        }
+
+        AuthenticateCaller(context, requireClusterWrite: true, requiredWorkerId: request.WorkerId.Trim());
+
+        if (_httpExchangeStore is null || request.Exchanges.Count == 0)
+        {
+            return new WriteHttpExchangesGrpcReply { WrittenCount = 0 };
+        }
+
+        List<HttpExchangeRecord> rows = new(request.Exchanges.Count);
+        foreach (HttpExchangeGrpc g in request.Exchanges)
+        {
+            DateTimeOffset started = DateTimeOffset.Parse(g.StartedAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+            DateTimeOffset completed = DateTimeOffset.Parse(g.CompletedAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+            DateTimeOffset expires = DateTimeOffset.Parse(g.ExpiresAtUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+            rows.Add(new HttpExchangeRecord(
+                ExchangeId: g.ExchangeId,
+                TenantId: g.TenantId,
+                RunId: g.RunId,
+                TaskId: g.TaskId,
+                AttemptEpoch: g.AttemptEpoch,
+                HopIndex: (short)g.HopIndex,
+                WorkerId: g.WorkerId,
+                WorkerIncarnation: g.WorkerIncarnation,
+                WorkerHost: g.WorkerHost,
+                WorkerIp: string.IsNullOrEmpty(g.WorkerIp) ? null : g.WorkerIp,
+                PartitionId: g.PartitionId,
+                Scheme: g.Scheme,
+                Method: g.Method,
+                Url: g.Url,
+                OriginHost: g.OriginHost,
+                FinalUrl: string.IsNullOrEmpty(g.FinalUrl) ? null : g.FinalUrl,
+                RemoteIp: string.IsNullOrEmpty(g.RemoteIp) ? null : g.RemoteIp,
+                ProtocolVersion: string.IsNullOrEmpty(g.ProtocolVersion) ? null : g.ProtocolVersion,
+                RequestHeadersJson: g.RequestHeadersJson,
+                RequestContentType: string.IsNullOrEmpty(g.RequestContentType) ? null : g.RequestContentType,
+                RequestBytes: g.RequestBytes,
+                RequestBody: g.HasRequestBody ? g.RequestBody : null,
+                RequestBodyTruncated: g.RequestBodyTruncated,
+                StatusCode: g.HasStatusCode ? g.StatusCode : null,
+                ResponseHeadersJson: g.HasResponseHeaders ? g.ResponseHeadersJson : null,
+                ResponseContentType: string.IsNullOrEmpty(g.ResponseContentType) ? null : g.ResponseContentType,
+                ResponseBytes: g.ResponseBytes,
+                ResponseBody: g.HasResponseBody ? g.ResponseBody : null,
+                ResponseBodyTruncated: g.ResponseBodyTruncated,
+                StartedAtUtc: started,
+                CompletedAtUtc: completed,
+                AdmissionWaitMs: g.HasAdmissionWaitMs ? g.AdmissionWaitMs : null,
+                ConnectHeadersMs: g.HasConnectHeadersMs ? g.ConnectHeadersMs : null,
+                BodyReadMs: g.HasBodyReadMs ? g.BodyReadMs : null,
+                DurationMs: g.DurationMs,
+                ErrorCategory: string.IsNullOrEmpty(g.ErrorCategory) ? null : g.ErrorCategory,
+                ErrorMessage: string.IsNullOrEmpty(g.ErrorMessage) ? null : g.ErrorMessage,
+                ExpiresAtUtc: expires));
+        }
+
+        await _httpExchangeStore.WriteBatchAsync(rows, context.CancellationToken).ConfigureAwait(false);
+        return new WriteHttpExchangesGrpcReply { WrittenCount = rows.Count };
+    }
+
     private static CommitBatchItem FromGrpc(CommitBatchItemGrpc item)
     {
         if (item.TaskId <= 0 || item.AttemptEpoch <= 0 || item.RunGeneration <= 0)
@@ -855,7 +927,8 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
 
         AttemptPhaseTimings? phaseTimings =
             item.HasQueueWaitMs || item.HasQuotaWaitMs || item.HasHttpMs || item.HasPlaywrightMs ||
-            item.HasDownloadMs || item.HasParseMs || item.HasCommitMs || item.HasHttpStatusCode || item.HasResponseBytes
+            item.HasDownloadMs || item.HasParseMs || item.HasCommitMs || item.HasHttpStatusCode ||
+            item.HasResponseBytes || item.HasPrimaryExchangeId
                 ? new AttemptPhaseTimings(
                     QueueWaitMs: item.HasQueueWaitMs ? item.QueueWaitMs : null,
                     QuotaWaitMs: item.HasQuotaWaitMs ? item.QuotaWaitMs : null,
@@ -865,7 +938,8 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
                     ParseMs: item.HasParseMs ? item.ParseMs : null,
                     CommitMs: item.HasCommitMs ? item.CommitMs : null,
                     HttpStatusCode: item.HasHttpStatusCode ? item.HttpStatusCode : null,
-                    ResponseBytes: item.HasResponseBytes ? item.ResponseBytes : null)
+                    ResponseBytes: item.HasResponseBytes ? item.ResponseBytes : null,
+                    PrimaryExchangeId: item.HasPrimaryExchangeId ? item.PrimaryExchangeId : null)
                 : null;
 
         AttemptOutcome outcome = new(

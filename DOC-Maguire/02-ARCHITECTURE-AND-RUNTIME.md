@@ -1,6 +1,6 @@
 # 02 — 统一式 Runtime 架构详解
 
-本文档深入说明 `Maguire.Framework` 的核心运行时机制：**部署角色、HRW 分片与 Epoch 栅栏、Frontier 与精确去重、ALC 热插拔、九维非叠加配额与五阶段资源预算、CAS 安全资产、双阶段 Inbox 与 Outbox，以及 Schema V12 数据模型**。
+本文档深入说明 `Maguire.Framework` 的核心运行时机制：**部署角色、HRW 分片与 Epoch 栅栏、Frontier 与精确去重、ALC 热插拔、九维非叠加配额与五阶段资源预算、CAS 安全资产、双阶段 Inbox 与 Outbox，以及 Schema V13 数据模型（物理数据集表与统一全量 HTTP/HTTPS 抓包追踪）**。
 
 ---
 
@@ -18,7 +18,7 @@
 ```mermaid
 flowchart LR
     Platform["Maguire.Platform\n(控制面 UI / B2B API)"] -->|"REST /v1 + SSE"| API["Maguire.Host\nrole=api"]
-    API -->|"权威状态读写"| DB[("PostgreSQL 16\n或 SQLite WAL\nSchema V12")]
+    API -->|"权威状态读写"| DB[("PostgreSQL 16\n或 SQLite WAL\nSchema V13")]
     Coord["Maguire.Host\nrole=coordinator"] -->|"Advisory Lock\nCronos & Lease"| DB
     Worker1["Maguire.Host\nrole=worker #1"] -->|"gRPC MaguireClusterControl\nPullTasks / CommitBatch"| Coord
     Worker2["Maguire.Host\nrole=worker #2"] -->|"gRPC 或直连"| DB
@@ -154,16 +154,67 @@ flowchart LR
 
 ---
 
-## 八、Schema V12 表族速览
+## 八、Schema V13 按 Schema 物理数据集表（`datasets.tbl_*` / `dataset_*`）
 
-PostgreSQL 与 SQLite 均使用 `CurrentSchemaVersion = 12`（定义于 `PostgresDatabaseMigrator.cs` 与 `SqliteDatabaseMigrator.cs`），PostgreSQL 按 4 个 Schema 逻辑分层：
+在通用 `runtime.result` 之外，Schema V13 新增按业务 Schema 落地的物理数据集表与元数据登记表，兼顾原始无损备份、强溯源、动态演进与直接 SQL/API 分析导出：
+
+1. **登记表与物理表命名**：
+   - 元数据登记表：`runtime.dataset_registry`（PostgreSQL）/ `runtime_dataset_registry`（SQLite），按 `(tenant_id, schema_id)` 主键记录 `table_name`、`spider_id`、`display_name`、`columns_json`、`row_count`、`latest_run_id`、`latest_collected_at_utc`。
+   - 物理表命名：PostgreSQL 位于独立 `datasets` Schema 下，格式为 `datasets.tbl_<slug>`；SQLite 为 `dataset_<slug>`。若不同 `schema_id` 映射到同名 slug，会自动附加哈希后缀消歧。
+2. **固定 9 个溯源列**（所有物理表统一创建）：
+   - `result_id`（主键，唯一且单调递增）
+   - `tenant_id`（租户隔离标识）
+   - `run_id`（所属运行 ID）
+   - `task_id`（产出该结果的子任务 ID）
+   - `attempt_epoch`（任务尝试纪元号）
+   - `exchange_id`（关联的 `runtime.http_exchange` 抓包追踪 ID，可空）
+   - `business_key`（业务主键，用于 `latestOnly` 去重与检索，可空）
+   - `collected_at_utc`（UTC 采集时间）
+   - `raw_payload`（完整无损 JSON 载荷；PG 为 `JSONB`，SQLite 为 `TEXT`）
+3. **动态业务列自动演进与并发 DDL 安全**：
+   - 写入结果时自动识别新增 JSON 业务字段并执行 `ALTER TABLE` 增列（PG 映射为 `TEXT` 或 `JSONB`）。
+   - PostgreSQL 侧在建表与增列事务内先获取 **`pg_advisory_xact_lock(hashtext('maguire.dataset.' || @schema_id))`**，严格串行化跨 Worker/多进程的同 Schema DDL。
+4. **一次性幂等回填**：
+   - 宿主启动时（`HostWiring.cs`）以及首次访问数据集 REST 端点时（`EnsureBackfilledOnceAsync`），若检测到 `dataset_registry` 为空而 `runtime.result` 存在存量数据，会自动调用 `IDatasetStore.BackfillFromResultsAsync` 幂等回填至对应物理表。
+5. **数据库总览与物理存储指标**：
+   - `GET /v1/datasets` 返回 `{ database, items }`：
+     - `database` 包含 `engine`、`databaseName`、`schemaName`、`serverVersion`、`databaseSizeBytes`、`datasetsTotalSizeBytes`、`tableCount`、`totalRowCount`。
+     - 每项 `items` 附带 `packageId`、`columnCount` 及单表 `totalSizeBytes`、`tableSizeBytes`、`indexSizeBytes`（PG 实时采自 `pg_database_size`、`pg_total_relation_size`、`pg_relation_size`、`pg_indexes_size` 与 `information_schema.columns`）。
+   - 支持按 `spiderId` / `packageId` 过滤，并通过 `GET /v1/datasets/dictionary` 直接从 PG/SQLite 物理元数据实时导出 Markdown / CSV / JSON 数据字典。
+
+---
+
+## 九、Schema V13 统一全量 HTTP/HTTPS 抓包追踪（`runtime.http_exchange`）
+
+位置：`HttpExchangeCapture.cs`、`PostgresHttpExchangeStore` / `SqliteHttpExchangeStore`、`MaguireClusterGrpcService.WriteHttpExchanges`
+
+1. **单表统一存储（不拆分 Inline/CAS）**：
+   - PostgreSQL 使用 `runtime.http_exchange`，SQLite 使用 `runtime_http_exchange`；全部元数据、脱敏请求/响应头、分段耗时与有界报文体统一落于单表，便于按 `run_id`、`task_id`、`status_code`、`worker_id` 索引快速排查。
+2. **默认全量采集与运维可控保留**：
+   - `HttpTraceOptions` 默认 **`CaptureLevel = HttpTraceCaptureLevel.Full`**（可选 `Off` / `ErrorsOnly` / `MetadataOnly` / `Full`）。
+   - **`MaxCapturedBodyBytes = 2 MiB`**（`2 * 1024 * 1024` 字节），超出时置 `request_body_truncated` / `response_body_truncated = true`；二进制响应记录占位标记 `[binary <content-type> <bytes> bytes]`。
+   - 默认 **180 天保留期**（写入 `expires_at_utc`），且 **`AutoPurgeEnabled = false`**——由运维按需触发或显式开启清理，避免历史抓包被静默删除。
+3. **节点与网络溯源字段**：
+   - 每条记录自动采集真实 **`worker_host`**、**`worker_ip`**、目标 **`remote_ip`**、**`partition_id`**、**`hop_index`** 及分段耗时（`admission_wait_ms`、`connect_headers_ms`、`body_read_ms`、`duration_ms`）。
+4. **敏感头自动脱敏**：
+   - `HttpExchangeSanitizer.RedactHeadersToJson` 复用 `LogRedactor.IsSensitiveKey`，将 `Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key`、`X-Maguire-Api-Key`、`X-Auth-Token`、`X-Signature`、`X-Sign-V1/V2/V3`、`X-Download-Grant`、`User-Sign` 等敏感头值统一替换为 `[REDACTED]`。
+5. **`primary_exchange_id` 溯源绑定与 gRPC 对齐**：
+   - `AttemptHttpExchangeScope` 在单次 Attempt 内收集全部抓包，提交前统一刷盘（消除读后竞争），并将最后一条 `exchange_id` 绑定到 `runtime.result.primary_exchange_id` 与物理数据集表 `exchange_id`。
+   - 远端纯 Worker 节点通过 gRPC **`WriteHttpExchanges`** 批量上报抓包，并在 `CommitBatch` 携带 `primary_exchange_id`，与直连数据库模式完全一致。
+
+---
+
+## 十、Schema V13 表族速览
+
+PostgreSQL 与 SQLite 均使用 `CurrentSchemaVersion = 13`（定义于 `PostgresDatabaseMigrator.cs` 与 `SqliteDatabaseMigrator.cs`），PostgreSQL 按 5 个 Schema 逻辑分层：
 
 | Schema | 核心表 | 职责 |
 |---|---|---|
-| `runtime` | `schema_migrations`、`id_allocator`、`run`、`task`、`attempt`、`result`、`checkpoint`、`plan`、`plan_occurrence`、`http_validator_cache`、`entity_state`、`entity_history`、`plugin_version`、`invocation`、`control_operation`、`run_event`、`tenant_fairness`、`tenant_secret`、`task_failure_event`、`run_partition_counters`、**`plan_ownership`（V12 新增）** | 运行生命周期、任务状态、结果、Cronos 计划、插件版本、AES-GCM 租户密钥、失败历史、事件流、计划属主永久登记 |
+| `runtime` | `schema_migrations`、`id_allocator`、`run`、`task`、`attempt`、`result`（V13 增 `spider_id`/`attempt_epoch`/`primary_exchange_id`）、`checkpoint`、`plan`、`plan_occurrence`、`http_validator_cache`、`entity_state`、`entity_history`、`plugin_version`、`invocation`、`control_operation`、`run_event`、`tenant_fairness`、`tenant_secret`、`task_failure_event`、`run_partition_counters`、`plan_ownership`（V12）、**`dataset_registry`（V13）**、**`http_exchange`（V13）** | 运行生命周期、任务状态、结果、Cronos 计划、插件版本、AES-GCM 租户密钥、失败历史、事件流、计划属主永久登记、数据集注册表、统一全量 HTTP/HTTPS 抓包 |
+| `datasets` | **`tbl_<slug>`（V13 动态建表，SQLite 为 `dataset_<slug>`）** | 按业务 Schema 隔离的物理数据集表（9 个固定溯源列 + 动态业务列） |
 | `frontier` | `key_index`、`segment_manifest`、`segment_read_lease`、`segment_retirement`、`block`、`block_override`、`shard_transfer`、`shard_transfer_inbox` | XxHash128 精确去重索引、L3 冷段清单与租约、跨分片迁移箱 |
 | `cluster` | `worker`、`partition`、`quota_grant`、`resource_policy`、`rate_bucket`、`fenced_worker`、`rebalance`、`route_manifest`、`placement_reservation` | 节点心跳/遥测、分片租约、九维配额策略与速率桶、HRW 预留、再平衡 |
-| `events` | `outbox`、`outbox_target`、`inbox`、`subscription`、`delivery`、**`subscription_ownership`（V12 新增）** | 事务性 Outbox、订阅与投递记录、双阶段 Inbox、订阅属主永久登记 |
+| `events` | `outbox`、`outbox_target`、`inbox`、`subscription`、`delivery`、`subscription_ownership`（V12） | 事务性 Outbox、订阅与投递记录、双阶段 Inbox、订阅属主永久登记 |
 | `assets` | `object`、`reference`、`download_checkpoint` | CAS 物理对象、脱敏逻辑引用、下载断点 |
 
-> **Schema V12 核心安全增量**：新增 `runtime.plan_ownership` 与 `events.subscription_ownership` 两张永久属主绑定表（迁移时自动从 `runtime.plan` 与 `events.subscription` 回填），确保即使某租户删除了一个 `plan_id` 或 `subscription_id`，其他租户也无法抢注同名 ID 来窥探或复用历史执行/投递记录。
+> **Schema V12–V13 核心增量**：V12 新增 `runtime.plan_ownership` 与 `events.subscription_ownership` 永久属主绑定表（迁移时自动回填，防止删除后被其他租户抢注同名 ID）；V13 新增 `datasets` Schema（`datasets.tbl_*` / `dataset_*`）、`runtime.dataset_registry`、`runtime.http_exchange`（`runtime_http_exchange`）以及 `runtime.result` 的 `spider_id` / `attempt_epoch` / `primary_exchange_id` 溯源列。

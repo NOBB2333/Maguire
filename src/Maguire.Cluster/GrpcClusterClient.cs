@@ -608,6 +608,95 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
         return grpc;
     }
 
+    /// <summary>
+    /// Persists captured HTTP/HTTPS exchange records to the Coordinator/API authoritative store over gRPC (Schema V13).
+    /// </summary>
+    public async ValueTask WriteHttpExchangesAsync(
+        WorkerIdentity worker,
+        IReadOnlyList<HttpExchangeRecord> exchanges,
+        CancellationToken ct = default)
+    {
+        if (exchanges is null || exchanges.Count == 0)
+        {
+            return;
+        }
+
+        WriteHttpExchangesGrpcRequest req = new()
+        {
+            WorkerId = worker.WorkerId.Value,
+            Incarnation = worker.Incarnation,
+        };
+
+        foreach (HttpExchangeRecord ex in exchanges)
+        {
+            HttpExchangeGrpc g = new()
+            {
+                ExchangeId = ex.ExchangeId,
+                TenantId = ex.TenantId,
+                RunId = ex.RunId,
+                TaskId = ex.TaskId,
+                AttemptEpoch = ex.AttemptEpoch,
+                HopIndex = ex.HopIndex,
+                WorkerId = ex.WorkerId,
+                WorkerIncarnation = ex.WorkerIncarnation,
+                WorkerHost = ex.WorkerHost,
+                WorkerIp = ex.WorkerIp ?? string.Empty,
+                PartitionId = ex.PartitionId,
+                Scheme = ex.Scheme,
+                Method = ex.Method,
+                Url = ex.Url,
+                OriginHost = ex.OriginHost,
+                FinalUrl = ex.FinalUrl ?? string.Empty,
+                RemoteIp = ex.RemoteIp ?? string.Empty,
+                ProtocolVersion = ex.ProtocolVersion ?? string.Empty,
+                RequestHeadersJson = ex.RequestHeadersJson,
+                RequestContentType = ex.RequestContentType ?? string.Empty,
+                RequestBytes = ex.RequestBytes,
+                RequestBody = ex.RequestBody ?? string.Empty,
+                HasRequestBody = ex.RequestBody is not null,
+                RequestBodyTruncated = ex.RequestBodyTruncated,
+                ResponseHeadersJson = ex.ResponseHeadersJson ?? string.Empty,
+                HasResponseHeaders = ex.ResponseHeadersJson is not null,
+                ResponseContentType = ex.ResponseContentType ?? string.Empty,
+                ResponseBytes = ex.ResponseBytes,
+                ResponseBody = ex.ResponseBody ?? string.Empty,
+                HasResponseBody = ex.ResponseBody is not null,
+                ResponseBodyTruncated = ex.ResponseBodyTruncated,
+                StartedAtUtc = ex.StartedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                CompletedAtUtc = ex.CompletedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                DurationMs = ex.DurationMs,
+                ErrorCategory = ex.ErrorCategory ?? string.Empty,
+                ErrorMessage = ex.ErrorMessage ?? string.Empty,
+                ExpiresAtUtc = ex.ExpiresAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            };
+            if (ex.StatusCode.HasValue)
+            {
+                g.StatusCode = ex.StatusCode.Value;
+            }
+
+            if (ex.AdmissionWaitMs.HasValue)
+            {
+                g.AdmissionWaitMs = ex.AdmissionWaitMs.Value;
+            }
+
+            if (ex.ConnectHeadersMs.HasValue)
+            {
+                g.ConnectHeadersMs = ex.ConnectHeadersMs.Value;
+            }
+
+            if (ex.BodyReadMs.HasValue)
+            {
+                g.BodyReadMs = ex.BodyReadMs.Value;
+            }
+
+            req.Exchanges.Add(g);
+        }
+
+        await _client.WriteHttpExchangesAsync(req, CreateMetadata(), cancellationToken: ct)
+            .ResponseAsync
+            .ConfigureAwait(false);
+    }
+
     private static CommitBatchItemGrpc ToGrpc(CommitBatchItem item)
     {
         CommitBatchItemGrpc grpc = new()
@@ -670,6 +759,11 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
             if (pt.ResponseBytes.HasValue)
             {
                 grpc.ResponseBytes = pt.ResponseBytes.Value;
+            }
+
+            if (pt.PrimaryExchangeId.HasValue)
+            {
+                grpc.PrimaryExchangeId = pt.PrimaryExchangeId.Value;
             }
         }
 
@@ -908,4 +1002,44 @@ public sealed class GrpcRemoteFrontierDataPlane : IFrontierStore, IPartitionFenc
         RunId runId,
         CancellationToken ct = default) =>
         throw new NotSupportedException("Run progress inspection is a control-plane operation; use the Open Control API.");
+}
+
+/// <summary>
+/// Remote worker <see cref="IHttpExchangeStore"/> forwarding captured HTTP/HTTPS exchanges to the
+/// Coordinator/API authoritative store over gRPC before task commit (Schema V13).
+/// </summary>
+public sealed class GrpcRemoteHttpExchangeStore : IHttpExchangeStore
+{
+    private readonly GrpcClusterClient _client;
+    private readonly WorkerIdentity _workerIdentity;
+
+    /// <summary>
+    /// Initializes a new <see cref="GrpcRemoteHttpExchangeStore"/>.
+    /// </summary>
+    public GrpcRemoteHttpExchangeStore(GrpcClusterClient client, WorkerIdentity workerIdentity)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        _client = client;
+        _workerIdentity = workerIdentity;
+    }
+
+    /// <inheritdoc />
+    public ValueTask WriteBatchAsync(IReadOnlyList<HttpExchangeRecord> exchanges, CancellationToken ct = default) =>
+        _client.WriteHttpExchangesAsync(_workerIdentity, exchanges, ct);
+
+    /// <inheritdoc />
+    public ValueTask<HttpExchangePage> QueryRunExchangesAsync(HttpExchangeQuery query, CancellationToken ct = default) =>
+        throw new NotSupportedException("HTTP exchange queries run on the API/Coordinator.");
+
+    /// <inheritdoc />
+    public ValueTask<IReadOnlyList<HttpExchangeRecord>> QueryTaskExchangesAsync(long taskId, IReadOnlyList<string>? allowedTenantIds = null, CancellationToken ct = default) =>
+        throw new NotSupportedException("HTTP exchange queries run on the API/Coordinator.");
+
+    /// <inheritdoc />
+    public ValueTask<HttpExchangeRecord?> GetExchangeAsync(long exchangeId, IReadOnlyList<string>? allowedTenantIds = null, CancellationToken ct = default) =>
+        throw new NotSupportedException("HTTP exchange queries run on the API/Coordinator.");
+
+    /// <inheritdoc />
+    public ValueTask<long> PurgeExpiredAsync(DateTimeOffset? olderThanUtc = null, CancellationToken ct = default) =>
+        throw new NotSupportedException("HTTP exchange retention purge runs on the API/Coordinator.");
 }

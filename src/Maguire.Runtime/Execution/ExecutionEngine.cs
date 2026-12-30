@@ -28,6 +28,7 @@ public sealed class ExecutionEngine
     private readonly IExecutionObserver _observer;
     private readonly WorkerIdentity _workerIdentity;
     private readonly ITenantSecretVault? _secretVault;
+    private readonly IHttpExchangeStore? _httpExchangeStore;
 
     /// <summary>
     /// Initializes a new <see cref="ExecutionEngine"/>.
@@ -42,7 +43,8 @@ public sealed class ExecutionEngine
         IExecutionObserver? observer = null,
         WorkerIdentity? workerIdentity = null,
         IRuntimeAssetStager? assetStager = null,
-        ITenantSecretVault? secretVault = null)
+        ITenantSecretVault? secretVault = null,
+        IHttpExchangeStore? httpExchangeStore = null)
     {
         ArgumentNullException.ThrowIfNull(packageExecutor);
         ArgumentNullException.ThrowIfNull(requestExecutor);
@@ -59,6 +61,7 @@ public sealed class ExecutionEngine
         _observer = observer ?? new FaultIsolatedExecutionObserver();
         _workerIdentity = workerIdentity ?? new WorkerIdentity(new WorkerId("local-worker"), 1);
         _secretVault = secretVault;
+        _httpExchangeStore = httpExchangeStore;
     }
 
     /// <summary>
@@ -158,6 +161,7 @@ public sealed class ExecutionEngine
              _packageExecutor.IsOperationRetryable(spec.SpiderVersion, spec.SpiderId, spec.TargetName));
 
         using AttemptTelemetryScope telemetryScope = AttemptTelemetryScope.Begin();
+        using AttemptHttpExchangeScope exchangeScope = AttemptHttpExchangeScope.Begin(partitionId: 0);
         try
         {
             try
@@ -374,6 +378,19 @@ public sealed class ExecutionEngine
                     ErrorMessage: LogRedactor.SanitizeException(ex, 512),
                     CompletedAtUtc: DateTimeOffset.UtcNow,
                     PhaseTimings: telemetryScope.Snapshot());
+            }
+
+            IReadOnlyList<HttpExchangeRecord> capturedExchanges = exchangeScope.Drain();
+            if (exchangeScope.LastExchangeId.HasValue)
+            {
+                telemetryScope.SetPrimaryExchangeId(exchangeScope.LastExchangeId.Value);
+                outcome = outcome with { PhaseTimings = telemetryScope.Snapshot() };
+            }
+
+            if (capturedExchanges.Count > 0 && _httpExchangeStore is not null)
+            {
+                await _httpExchangeStore.WriteBatchAsync(capturedExchanges, CancellationToken.None)
+                    .ConfigureAwait(false);
             }
 
             if (commitAsync is not null)

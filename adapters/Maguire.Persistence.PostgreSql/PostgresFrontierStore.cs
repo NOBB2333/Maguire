@@ -21,6 +21,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
     private readonly NpgsqlDataSource _dataSource;
     private readonly bool _ownsDataSource;
     private readonly PostgresFrontierStoreOptions _options;
+    private readonly PostgresDatasetStore _datasetStore;
     private readonly ConcurrentDictionary<string, LocalIdBucket> _idBuckets = new(StringComparer.Ordinal);
     private bool _disposed;
 
@@ -33,18 +34,20 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         _dataSource = NpgsqlDataSource.Create(connectionString);
         _ownsDataSource = true;
         _options = options ?? new PostgresFrontierStoreOptions();
+        _datasetStore = new PostgresDatasetStore(_dataSource);
         ValidateOptions(_options);
     }
 
     /// <summary>
     /// Initializes a new <see cref="PostgresFrontierStore"/> wrapping an externally managed <see cref="NpgsqlDataSource"/>.
     /// </summary>
-    public PostgresFrontierStore(NpgsqlDataSource dataSource, PostgresFrontierStoreOptions? options = null)
+    public PostgresFrontierStore(NpgsqlDataSource dataSource, PostgresFrontierStoreOptions? options = null, PostgresDatasetStore? datasetStore = null)
     {
         ArgumentNullException.ThrowIfNull(dataSource);
         _dataSource = dataSource;
         _ownsDataSource = false;
         _options = options ?? new PostgresFrontierStoreOptions();
+        _datasetStore = datasetStore ?? new PostgresDatasetStore(_dataSource);
         ValidateOptions(_options);
     }
 
@@ -1669,7 +1672,14 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        IReadOnlyList<CommitItemResult> results = await CommitBatchCoreAsync(conn, tx, items, childIdPool, ct).ConfigureAwait(false);
+        List<PostgresDatasetStore.ExtractedRow> deferredDatasetRows = [];
+        IReadOnlyList<CommitItemResult> results = await CommitBatchCoreAsync(
+            conn,
+            tx,
+            items,
+            childIdPool,
+            ct,
+            deferredDatasetRows: deferredDatasetRows).ConfigureAwait(false);
 
         if (_options.BeforeCommitHook is not null)
         {
@@ -1677,7 +1687,24 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
+
+        if (deferredDatasetRows.Count > 0)
+        {
+            await FlushDeferredDatasetRowsAsync(deferredDatasetRows, ct).ConfigureAwait(false);
+        }
+
         return results;
+    }
+
+    private async ValueTask FlushDeferredDatasetRowsAsync(
+        List<PostgresDatasetStore.ExtractedRow> deferredRows,
+        CancellationToken ct)
+    {
+        await _datasetStore.EnsureSchemaAndColumnsAsync(deferredRows, ct).ConfigureAwait(false);
+        await using NpgsqlConnection dsConn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction dsTx = await dsConn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await _datasetStore.UpsertRowsInTransactionAsync(dsConn, dsTx, deferredRows, ct).ConfigureAwait(false);
+        await dsTx.CommitAsync(ct).ConfigureAwait(false);
     }
 
     private static int CountPotentialChildTasks(IReadOnlyList<CommitBatchItem> items)
@@ -1704,7 +1731,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         PartitionId? expectedPartitionId = null,
         WorkerId? expectedLeaseOwner = null,
         long? expectedLeaseOwnerIncarnation = null,
-        Dictionary<long, (RunId RunId, TenantId TenantId, AttemptOutcomeKind OutcomeKind)>? committedParents = null)
+        Dictionary<long, (RunId RunId, TenantId TenantId, AttemptOutcomeKind OutcomeKind)>? committedParents = null,
+        List<PostgresDatasetStore.ExtractedRow>? deferredDatasetRows = null)
     {
         long[] distinctTaskIds = items.Select(static i => i.TaskId.Value).Distinct().OrderBy(static id => id).ToArray();
 
@@ -1914,6 +1942,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         }
 
         List<CommitItemResult> results = new(items.Count);
+        List<PostgresDatasetStore.ExtractedRow> pendingDatasetRows = [];
         Dictionary<long, List<TaskSubmissionItem>> childBatchesByRun = new();
         DateTimeOffset now = authoritativeNowAfterLocks;
         await using NpgsqlBatch commitWriteBatch = new(conn, tx);
@@ -2126,18 +2155,47 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                         ? $"task:{item.TaskId.Value}:result:{i.ToString(CultureInfo.InvariantCulture)}"
                         : r.IdempotencyKey.Trim();
 
-                    NpgsqlBatchCommand resCmd = new("""
-                        INSERT INTO runtime.result (run_id, task_id, idempotency_key, business_key, schema_id, payload_json, created_at)
-                        VALUES (@run_id, @task_id, @idem, @bk, @schema_id, @payload, clock_timestamp())
-                        ON CONFLICT (run_id, idempotency_key) DO NOTHING;
-                        """);
+                    await using NpgsqlCommand resCmd = new("""
+                        INSERT INTO runtime.result (
+                            run_id, task_id, idempotency_key, business_key, schema_id, payload_json,
+                            spider_id, attempt_epoch, primary_exchange_id, created_at)
+                        VALUES (
+                            @run_id, @task_id, @idem, @bk, @schema_id, @payload,
+                            @spider_id, @attempt_epoch, @primary_exchange_id, clock_timestamp())
+                        ON CONFLICT (run_id, idempotency_key) DO NOTHING
+                        RETURNING result_id, created_at;
+                        """, conn, tx);
                     resCmd.Parameters.AddWithValue("@run_id", task.RunId.Value);
                     resCmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
                     resCmd.Parameters.AddWithValue("@idem", resultIdem);
                     resCmd.Parameters.Add(new NpgsqlParameter("@bk", NpgsqlDbType.Text) { Value = (object?)r.BusinessKey ?? DBNull.Value });
                     resCmd.Parameters.AddWithValue("@schema_id", r.SchemaId);
                     resCmd.Parameters.AddWithValue("@payload", r.PayloadUtf8Json.ToArray());
-                    commitWriteBatch.BatchCommands.Add(resCmd);
+                    resCmd.Parameters.AddWithValue("@spider_id", run.SpiderId.Value);
+                    resCmd.Parameters.AddWithValue("@attempt_epoch", item.AttemptEpoch.Value);
+                    long? primaryExchangeId = outcome.PhaseTimings?.PrimaryExchangeId;
+                    resCmd.Parameters.Add(new NpgsqlParameter("@primary_exchange_id", NpgsqlDbType.Bigint) { Value = primaryExchangeId.HasValue ? primaryExchangeId.Value : DBNull.Value });
+
+                    await using NpgsqlDataReader resReader = await resCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                    if (await resReader.ReadAsync(ct).ConfigureAwait(false))
+                    {
+                        long assignedResultId = resReader.GetInt64(0);
+                        DateTimeOffset createdAt = resReader.GetFieldValue<DateTimeOffset>(1);
+                        (string rawJson, var dynFields) = PostgresDatasetStore.ExtractDynamicFields(r.PayloadUtf8Json);
+                        pendingDatasetRows.Add(new PostgresDatasetStore.ExtractedRow(
+                            assignedResultId,
+                            run.TenantId.Value,
+                            run.SpiderId.Value,
+                            r.SchemaId,
+                            task.RunId.Value,
+                            item.TaskId.Value,
+                            item.AttemptEpoch.Value,
+                            primaryExchangeId,
+                            r.BusinessKey,
+                            createdAt,
+                            rawJson,
+                            dynFields));
+                    }
                 }
 
                 foreach (StagedAssetCommitRecord staged in outcome.Effects.StagedAssets)
@@ -2406,6 +2464,27 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         if (commitWriteBatch.BatchCommands.Count > 0)
         {
             await commitWriteBatch.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        if (pendingDatasetRows.Count > 0)
+        {
+            List<PostgresDatasetStore.ExtractedRow> cachedRows = [];
+            foreach (PostgresDatasetStore.ExtractedRow row in pendingDatasetRows)
+            {
+                if (_datasetStore.IsCached(row.TenantId, row.SchemaId, row.DynamicFields.Keys))
+                {
+                    cachedRows.Add(row);
+                }
+                else
+                {
+                    deferredDatasetRows?.Add(row);
+                }
+            }
+
+            if (cachedRows.Count > 0)
+            {
+                await _datasetStore.UpsertRowsInTransactionAsync(conn, tx, cachedRows, ct).ConfigureAwait(false);
+            }
         }
 
         if (childBatchesByRun.Count > 0)

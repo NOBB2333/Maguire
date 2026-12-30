@@ -59,7 +59,25 @@ samples/
 </Project>
 ```
 
+> **SDK 版本基线**：当前 `Maguire.Sdk` 版本为 **`1.1.1`**（目标框架 **`net11.0`**，自带 Roslyn 源生成器 `Maguire.Generators`）。下文三个内置示例工程（`Maguire.Platform/samples/`）的 `.csproj` 目前仍锁定 `1.1.0`，而新建的独立爬虫工程（如 `Maguire.Spiders.Gaokao/`）应直接引用 `Maguire.Sdk 1.1.1`。
+
 > 使用 `maguire new spider <name>` 脚手架时，也可以直接生成引用本地 `Maguire.Abstractions.dll`、`Maguire.Sdk.dll`（`Private=false`）及 `<Analyzer Include=".../Maguire.Generators.dll" />` 的工程文件。
+
+### 独立爬虫工程组织与打包（以 `Maguire.Spiders.Gaokao/` 为例）
+
+业务爬虫工程完全可以放在平台仓库之外独立维护（例如与 `Maguire.Framework/`、`Maguire.Platform/` 平级的 `Maguire.Spiders.Gaokao/`），通过最小化配置与运行时解耦：
+
+1. **只依赖 `Maguire.Sdk` `1.1.1`**：在工程根目录放置 `NuGet.Config`，将本地包源（如 `../Maguire.Platform/backend/.nuget-local` 或团队私有 NuGet 源）加入还原源，`.csproj` 中仅引用 `<PackageReference Include="Maguire.Sdk" Version="1.1.1" />` 并开启 `<EnableDynamicLoading>true</EnableDynamicLoading>`。
+2. **用 `schemas/config.json` 声明启动默认配置**：遵循 JSON Schema 2020-12，在 `spider.json` 中通过 `"configurationSchema": "schemas/config.json"` 指向该文件，并在 `.csproj` 中配置随输出目录复制（`CopyToOutputDirectory="PreserveNewest"`）。它定义了可在线传递的参数契约与默认值（例如 `years`、`provinceCodes`、`schoolIds`、`localTypeId`、`pageSize`、`maxPages`、`apiBaseUrl`、`userSignSecretRef`、`signKeySecretRef`）。
+3. **支持每次运行在线传入 JSON 入参**：控制面在发起单次运行或创建定时计划时，可按 `schemas/config.json` 在线覆盖入参 JSON；留空字段自动回退到默认值或运行时安全逻辑，无需为不同参数重新编译打包。
+4. **使用 `Maguire.Host.dll pack` 独立打包**（参考 `Maguire.Spiders.Gaokao/pack.sh`）：
+
+```bash
+dotnet build Maguire.Spiders.Gaokao/Maguire.Spiders.Gaokao.csproj -c Release --nologo
+dotnet Maguire.Framework/host/Maguire.Host/bin/Release/net11.0/Maguire.Host.dll \
+  pack --project Maguire.Spiders.Gaokao/Maguire.Spiders.Gaokao.csproj \
+  --configuration Release --output Maguire.Spiders.Gaokao/dist
+```
 
 ---
 

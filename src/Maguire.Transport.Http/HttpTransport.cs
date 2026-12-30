@@ -135,6 +135,17 @@ public sealed class HttpTransport : ITransport, IDisposable
                            string.Equals(request.Spec.Method, "HEAD", StringComparison.OrdinalIgnoreCase) ||
                            (contentLength == 0 && !isCompressed);
 
+            string? remoteIp = null;
+            if (httpRequest.Options.TryGetValue(HttpClientConnectionGroupPool.RemoteIpOptionKey, out string? connectedIp) &&
+                !string.IsNullOrWhiteSpace(connectedIp))
+            {
+                remoteIp = connectedIp;
+            }
+            else
+            {
+                remoteIp = lease.LastRemoteIp;
+            }
+
             if (isEmpty)
             {
                 TimeSpan totalElapsed = Stopwatch.GetElapsedTime(startTimestamp);
@@ -153,7 +164,8 @@ public sealed class HttpTransport : ITransport, IDisposable
                     contentType,
                     0,
                     protocolVersion,
-                    emptyTimings);
+                    emptyTimings,
+                    remoteIp);
 
                 return new TransportResponse(emptyMeta, ResponseBody.Empty());
             }
@@ -197,7 +209,8 @@ public sealed class HttpTransport : ITransport, IDisposable
                     contentType,
                     isCompressed ? body.KnownLength : contentLength,
                     protocolVersion,
-                    timings);
+                    timings,
+                    remoteIp);
 
                 return new TransportResponse(metadata, body);
             }
@@ -228,7 +241,8 @@ public sealed class HttpTransport : ITransport, IDisposable
                     contentType,
                     isCompressed ? null : contentLength,
                     protocolVersion,
-                    timings);
+                    timings,
+                    remoteIp);
 
                 ResponseBody body = ResponseBody.FromStream(ownedStream, isCompressed ? null : contentLength);
                 return new TransportResponse(metadata, body);

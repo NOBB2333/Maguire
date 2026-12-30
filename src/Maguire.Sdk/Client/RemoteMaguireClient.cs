@@ -1029,6 +1029,220 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
     }
 
     /// <summary>
+    /// Queries captured HTTP/HTTPS exchange summaries for a Run via <c>GET /v1/runs/{runId}/requests</c> (Schema V13).
+    /// </summary>
+    public async ValueTask<RemoteRunRequestsPage> GetRunRequestsAsync(
+        RunId runId,
+        string? statusClass = null,
+        int? statusCode = null,
+        string? method = null,
+        string? workerId = null,
+        string? taskId = null,
+        string? q = null,
+        int? limit = null,
+        int? offset = null,
+        CancellationToken ct = default)
+    {
+        List<string> query = [];
+        AddQueryParam(query, "statusClass", statusClass);
+        if (statusCode.HasValue)
+        {
+            query.Add($"statusCode={statusCode.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        AddQueryParam(query, "method", method);
+        AddQueryParam(query, "workerId", workerId);
+        AddQueryParam(query, "taskId", taskId);
+        AddQueryParam(query, "q", q);
+        if (limit.HasValue)
+        {
+            query.Add($"limit={limit.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        if (offset.HasValue)
+        {
+            query.Add($"offset={offset.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        string path = query.Count == 0
+            ? $"/v1/runs/{runId}/requests"
+            : $"/v1/runs/{runId}/requests?{string.Join('&', query)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteRunRequestsPage>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Queries all captured HTTP/HTTPS exchanges for a Task via <c>GET /v1/tasks/{taskId}/requests</c> (Schema V13).
+    /// </summary>
+    public async ValueTask<IReadOnlyList<RemoteHttpExchangeDetail>> GetTaskRequestsAsync(
+        GlobalTaskId taskId,
+        CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/tasks/{taskId}/requests");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<List<RemoteHttpExchangeDetail>>(resp, ct).ConfigureAwait(false)) ?? [];
+    }
+
+    /// <summary>
+    /// Retrieves full HTTP/HTTPS exchange detail via <c>GET /v1/requests/{exchangeId}</c> (Schema V13).
+    /// </summary>
+    public async ValueTask<RemoteHttpExchangeDetail?> GetRequestDetailAsync(
+        long exchangeId,
+        CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"/v1/requests/{exchangeId.ToString(CultureInfo.InvariantCulture)}");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<RemoteHttpExchangeDetail>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Lists registered per-schema datasets via <c>GET /v1/datasets</c> (Schema V13).
+    /// </summary>
+    public async ValueTask<IReadOnlyList<RemoteDatasetRegistryEntry>> ListDatasetsAsync(
+        string? tenantId = null,
+        CancellationToken ct = default)
+    {
+        RemoteDatasetsOverviewResponse overview = await GetDatasetsOverviewAsync(tenantId, spiderId: null, packageId: null, ct).ConfigureAwait(false);
+        return overview.Items;
+    }
+
+    /// <summary>
+    /// Queries physical database overview metadata and registered per-schema datasets via <c>GET /v1/datasets</c> (Schema V13).
+    /// </summary>
+    public async ValueTask<RemoteDatasetsOverviewResponse> GetDatasetsOverviewAsync(
+        string? tenantId = null,
+        string? spiderId = null,
+        string? packageId = null,
+        CancellationToken ct = default)
+    {
+        List<string> query = [];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "spiderId", spiderId);
+        AddQueryParam(query, "packageId", packageId);
+        string path = query.Count == 0 ? "/v1/datasets" : $"/v1/datasets?{string.Join('&', query)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+
+        await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            List<RemoteDatasetRegistryEntry> legacyItems = JsonSerializer.Deserialize<List<RemoteDatasetRegistryEntry>>(doc.RootElement.GetRawText(), JsonOptions) ?? [];
+            return new RemoteDatasetsOverviewResponse(legacyItems, Database: null);
+        }
+
+        RemoteDatasetsOverviewResponse? overview = JsonSerializer.Deserialize<RemoteDatasetsOverviewResponse>(doc.RootElement.GetRawText(), JsonOptions);
+        return overview ?? new RemoteDatasetsOverviewResponse([], Database: null);
+    }
+
+    /// <summary>
+    /// Exports the real-time physical data dictionary via <c>GET /v1/datasets/dictionary</c> (Schema V13).
+    /// </summary>
+    public async ValueTask<string> ExportDatasetDictionaryAsync(
+        string? spiderId = null,
+        string? packageId = null,
+        string? schemaId = null,
+        string format = "markdown",
+        string? tenantId = null,
+        CancellationToken ct = default)
+    {
+        List<string> query = [$"format={Uri.EscapeDataString(string.IsNullOrWhiteSpace(format) ? "markdown" : format.Trim())}"];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "spiderId", spiderId);
+        AddQueryParam(query, "packageId", packageId);
+        AddQueryParam(query, "schemaId", schemaId);
+
+        string path = $"/v1/datasets/dictionary?{string.Join('&', query)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Queries records from a per-schema physical dataset table via <c>GET /v1/datasets/{schemaId}/records</c> (Schema V13).
+    /// </summary>
+    public async ValueTask<RemoteDatasetRecordsPage?> GetDatasetRecordsAsync(
+        string schemaId,
+        string? tenantId = null,
+        string? runId = null,
+        string? businessKey = null,
+        bool latestOnly = true,
+        string? q = null,
+        int? limit = null,
+        int? offset = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(schemaId);
+        List<string> query = [$"latestOnly={(latestOnly ? "true" : "false")}"];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "runId", runId);
+        AddQueryParam(query, "businessKey", businessKey);
+        AddQueryParam(query, "q", q);
+        if (limit.HasValue)
+        {
+            query.Add($"limit={limit.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        if (offset.HasValue)
+        {
+            query.Add($"offset={offset.Value.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        string path = $"/v1/datasets/{Uri.EscapeDataString(schemaId)}/records?{string.Join('&', query)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<RemoteDatasetRecordsPage>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Streams a dataset export in CSV or JSONL format via <c>GET /v1/datasets/{schemaId}/export</c> (Schema V13).
+    /// </summary>
+    public async ValueTask<string> ExportDatasetAsync(
+        string schemaId,
+        string format = "csv",
+        string? tenantId = null,
+        string? runId = null,
+        string? businessKey = null,
+        bool latestOnly = true,
+        string? q = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(schemaId);
+        List<string> query =
+        [
+            $"format={Uri.EscapeDataString(format)}",
+            $"latestOnly={(latestOnly ? "true" : "false")}",
+        ];
+        AddQueryParam(query, "tenantId", tenantId);
+        AddQueryParam(query, "runId", runId);
+        AddQueryParam(query, "businessKey", businessKey);
+        AddQueryParam(query, "q", q);
+
+        string path = $"/v1/datasets/{Uri.EscapeDataString(schemaId)}/export?{string.Join('&', query)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Installs a Spider package from a host-accessible artifact path via <c>POST /v1/spiders</c>.
     /// </summary>
     public async ValueTask<RemoteSpiderVersionInfo> InstallSpiderAsync(

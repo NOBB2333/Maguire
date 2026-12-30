@@ -10,7 +10,7 @@ public static class SqliteDatabaseMigrator
     /// <summary>
     /// Current schema migration version applied by this migrator.
     /// </summary>
-    public const int CurrentSchemaVersion = 12;
+    public const int CurrentSchemaVersion = 13;
 
     /// <summary>
     /// Normalizes file-backed SQLite WAL connection strings away from <c>Cache=Shared</c> (which degrades WAL MVCC
@@ -694,6 +694,73 @@ public static class SqliteDatabaseMigrator
                 created_at_utc TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS runtime_dataset_registry (
+                tenant_id TEXT NOT NULL,
+                schema_id TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                spider_id TEXT NULL,
+                display_name TEXT NOT NULL,
+                columns_json TEXT NOT NULL DEFAULT '[]',
+                row_count INTEGER NOT NULL DEFAULT 0,
+                latest_run_id INTEGER NULL,
+                latest_collected_at_utc TEXT NULL,
+                updated_at_utc TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, schema_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS runtime_http_exchange (
+                exchange_id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                run_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                attempt_epoch INTEGER NOT NULL,
+                hop_index INTEGER NOT NULL DEFAULT 0,
+                worker_id TEXT NOT NULL,
+                worker_incarnation INTEGER NOT NULL,
+                worker_host TEXT NOT NULL,
+                worker_ip TEXT NULL,
+                partition_id INTEGER NOT NULL DEFAULT 0,
+                scheme TEXT NOT NULL,
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                origin_host TEXT NOT NULL,
+                final_url TEXT NULL,
+                remote_ip TEXT NULL,
+                protocol_version TEXT NULL,
+                request_headers_json TEXT NOT NULL,
+                request_content_type TEXT NULL,
+                request_bytes INTEGER NOT NULL DEFAULT 0,
+                request_body TEXT NULL,
+                request_body_truncated INTEGER NOT NULL DEFAULT 0,
+                status_code INTEGER NULL,
+                response_headers_json TEXT NULL,
+                response_content_type TEXT NULL,
+                response_bytes INTEGER NOT NULL DEFAULT 0,
+                response_body TEXT NULL,
+                response_body_truncated INTEGER NOT NULL DEFAULT 0,
+                started_at_utc TEXT NOT NULL,
+                completed_at_utc TEXT NOT NULL,
+                admission_wait_ms REAL NULL,
+                connect_headers_ms REAL NULL,
+                body_read_ms REAL NULL,
+                duration_ms REAL NOT NULL,
+                error_category TEXT NULL,
+                error_message TEXT NULL,
+                expires_at_utc TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_http_exchange_run_started
+                ON runtime_http_exchange (run_id, started_at_utc DESC, exchange_id DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_http_exchange_task_attempt_hop
+                ON runtime_http_exchange (task_id, attempt_epoch, hop_index);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_http_exchange_tenant_status_started
+                ON runtime_http_exchange (tenant_id, status_code, started_at_utc DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_http_exchange_worker_started
+                ON runtime_http_exchange (worker_id, started_at_utc DESC);
+
             INSERT OR IGNORE INTO runtime_schema_migrations (version, applied_at_utc)
             VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -706,7 +773,8 @@ public static class SqliteDatabaseMigrator
                    (9, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (11, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                   (12, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+                   (12, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                   (13, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
             """;
 
         await using SqliteCommand cmd = connection.CreateCommand();
@@ -761,6 +829,9 @@ public static class SqliteDatabaseMigrator
         await EnsureColumnExistsAsync(connection, "events_inbox", "status", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "events_inbox", "processing_epoch", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "events_inbox", "lease_until_utc", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_result", "spider_id", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_result", "attempt_epoch", "INTEGER NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_result", "primary_exchange_id", "INTEGER NULL", ct).ConfigureAwait(false);
 
         await using SqliteCommand idxCmd = connection.CreateCommand();
         idxCmd.CommandText = """

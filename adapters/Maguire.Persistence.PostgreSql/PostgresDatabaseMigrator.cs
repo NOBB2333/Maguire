@@ -12,7 +12,7 @@ public static class PostgresDatabaseMigrator
     /// <summary>
     /// Current schema migration version applied by this migrator.
     /// </summary>
-    public const int CurrentSchemaVersion = 12;
+    public const int CurrentSchemaVersion = 13;
 
     /// <summary>
     /// Applies idempotent multi-schema DDL migrations using <paramref name="connectionString"/>.
@@ -921,8 +921,86 @@ public static class PostgresDatabaseMigrator
             ON CONFLICT (subscription_id) DO NOTHING;
 
             INSERT INTO runtime.schema_migrations (version)
-            VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12)
+            VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13)
             ON CONFLICT (version) DO NOTHING;
+
+            -- Schema V13: per-schema physical dataset tables (`datasets` schema), dataset registry,
+            -- result provenance columns, and unified full HTTP/HTTPS exchange trace table.
+            CREATE SCHEMA IF NOT EXISTS datasets;
+
+            ALTER TABLE runtime.result
+                ADD COLUMN IF NOT EXISTS spider_id TEXT NULL;
+            ALTER TABLE runtime.result
+                ADD COLUMN IF NOT EXISTS attempt_epoch BIGINT NULL;
+            ALTER TABLE runtime.result
+                ADD COLUMN IF NOT EXISTS primary_exchange_id BIGINT NULL;
+
+            CREATE TABLE IF NOT EXISTS runtime.dataset_registry (
+                tenant_id TEXT NOT NULL,
+                schema_id TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                spider_id TEXT NULL,
+                display_name TEXT NOT NULL,
+                columns_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                row_count BIGINT NOT NULL DEFAULT 0,
+                latest_run_id BIGINT NULL,
+                latest_collected_at_utc TIMESTAMPTZ NULL,
+                updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                PRIMARY KEY (tenant_id, schema_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS runtime.http_exchange (
+                exchange_id BIGINT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                run_id BIGINT NOT NULL,
+                task_id BIGINT NOT NULL,
+                attempt_epoch BIGINT NOT NULL,
+                hop_index SMALLINT NOT NULL DEFAULT 0,
+                worker_id TEXT NOT NULL,
+                worker_incarnation BIGINT NOT NULL,
+                worker_host TEXT NOT NULL,
+                worker_ip TEXT NULL,
+                partition_id INT NOT NULL DEFAULT 0,
+                scheme TEXT NOT NULL,
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                origin_host TEXT NOT NULL,
+                final_url TEXT NULL,
+                remote_ip TEXT NULL,
+                protocol_version TEXT NULL,
+                request_headers_json TEXT NOT NULL,
+                request_content_type TEXT NULL,
+                request_bytes BIGINT NOT NULL DEFAULT 0,
+                request_body TEXT NULL,
+                request_body_truncated BOOLEAN NOT NULL DEFAULT FALSE,
+                status_code INT NULL,
+                response_headers_json TEXT NULL,
+                response_content_type TEXT NULL,
+                response_bytes BIGINT NOT NULL DEFAULT 0,
+                response_body TEXT NULL,
+                response_body_truncated BOOLEAN NOT NULL DEFAULT FALSE,
+                started_at_utc TIMESTAMPTZ NOT NULL,
+                completed_at_utc TIMESTAMPTZ NOT NULL,
+                admission_wait_ms DOUBLE PRECISION NULL,
+                connect_headers_ms DOUBLE PRECISION NULL,
+                body_read_ms DOUBLE PRECISION NULL,
+                duration_ms DOUBLE PRECISION NOT NULL,
+                error_category TEXT NULL,
+                error_message TEXT NULL,
+                expires_at_utc TIMESTAMPTZ NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_http_exchange_run_started
+                ON runtime.http_exchange (run_id, started_at_utc DESC, exchange_id DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_http_exchange_task_attempt_hop
+                ON runtime.http_exchange (task_id, attempt_epoch, hop_index);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_http_exchange_tenant_status_started
+                ON runtime.http_exchange (tenant_id, status_code, started_at_utc DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_runtime_http_exchange_worker_started
+                ON runtime.http_exchange (worker_id, started_at_utc DESC);
             """;
 
         await using NpgsqlCommand cmd = new(ddl, conn, tx);
@@ -942,6 +1020,14 @@ public static class PostgresDatabaseMigrator
                 AND to_regclass('runtime.run_partition_counters') IS NOT NULL
                 AND to_regclass('runtime.plan_ownership') IS NOT NULL
                 AND to_regclass('events.subscription_ownership') IS NOT NULL
+                AND to_regclass('runtime.dataset_registry') IS NOT NULL
+                AND to_regclass('runtime.http_exchange') IS NOT NULL
+                AND to_regnamespace('datasets') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('runtime.result')
+                      AND attname = 'primary_exchange_id' AND NOT attisdropped
+                )
                 AND EXISTS (
                     SELECT 1 FROM pg_attribute
                     WHERE attrelid = to_regclass('assets.download_checkpoint')

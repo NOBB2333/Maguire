@@ -77,7 +77,8 @@ internal sealed record HostLaunchConfig(
     HostRedisConfig? Redis = null,
     HostMessagingConfig? Messaging = null,
     IReadOnlyList<string>? AllowedArtifactRoots = null,
-    bool RequirePersistentMasterKey = false);
+    bool RequirePersistentMasterKey = false,
+    HttpTraceOptions? HttpTrace = null);
 
 internal static class HostWiring
 {
@@ -131,6 +132,22 @@ internal static class HostWiring
         // Fail fast at startup before binding/readiness if RequirePersistentMasterKey is violated,
         // and ensure ephemeral master key warnings always emit at boot across all host roles.
         _ = app.Services.GetRequiredService<ITenantSecretVault>();
+
+        // Idempotent V13 startup backfill when dataset_registry is empty while runtime.result has existing rows.
+        if (config.Role is MaguireHostRole.Api or MaguireHostRole.All)
+        {
+            IDatasetStore? datasetStore = app.Services.GetService<IDatasetStore>();
+            if (datasetStore is not null)
+            {
+                IReadOnlyList<DatasetRegistryEntry> existingDatasets = await datasetStore
+                    .ListDatasetsAsync(allowedTenantIds: null, tenantId: null, ct)
+                    .ConfigureAwait(false);
+                if (existingDatasets.Count == 0)
+                {
+                    _ = await datasetStore.BackfillFromResultsAsync(ct).ConfigureAwait(false);
+                }
+            }
+        }
 
         if (enableHttp)
         {
@@ -250,6 +267,7 @@ internal static class HostWiring
             SecretMasterKeyBase64 = config.SecretMasterKeyBase64 ?? Environment.GetEnvironmentVariable("MAGUIRE_SECRET_MASTER_KEY"),
             RequirePersistentMasterKey = config.RequirePersistentMasterKey,
             AllowedArtifactRoots = config.AllowedArtifactRoots ?? Array.Empty<string>(),
+            HttpTrace = config.HttpTrace ?? new HttpTraceOptions(),
         };
 
         HostObservabilityConfig obs = config.Observability ?? new HostObservabilityConfig();
@@ -333,9 +351,18 @@ internal static class HostWiring
         {
             NpgsqlDataSource dataSource = NpgsqlDataSource.Create(config.ConnectionString);
             services.AddSingleton(dataSource);
+            services.AddSingleton<PostgresDatasetStore>(sp => new PostgresDatasetStore(sp.GetRequiredService<NpgsqlDataSource>()));
+            services.AddSingleton<IDatasetStore>(sp => sp.GetRequiredService<PostgresDatasetStore>());
+            services.AddSingleton<PostgresHttpExchangeStore>(sp => new PostgresHttpExchangeStore(sp.GetRequiredService<NpgsqlDataSource>()));
+            if (!useRemoteGrpcWorker)
+            {
+                services.AddSingleton<IHttpExchangeStore>(sp => sp.GetRequiredService<PostgresHttpExchangeStore>());
+            }
+
             services.AddSingleton<PostgresFrontierStore>(sp => new PostgresFrontierStore(
                 sp.GetRequiredService<NpgsqlDataSource>(),
-                new PostgresFrontierStoreOptions { PartitionCount = Math.Max(1, serverOptions.PartitionCount) }));
+                new PostgresFrontierStoreOptions { PartitionCount = Math.Max(1, serverOptions.PartitionCount) },
+                sp.GetRequiredService<PostgresDatasetStore>()));
             if (!useRemoteGrpcWorker)
             {
                 services.AddSingleton<IFrontierStore>(sp => sp.GetRequiredService<PostgresFrontierStore>());
@@ -371,9 +398,18 @@ internal static class HostWiring
         }
         else
         {
-            services.AddSingleton(new SqliteFrontierStore(
+            services.AddSingleton<SqliteDatasetStore>(_ => new SqliteDatasetStore(config.ConnectionString));
+            services.AddSingleton<IDatasetStore>(sp => sp.GetRequiredService<SqliteDatasetStore>());
+            services.AddSingleton<SqliteHttpExchangeStore>(_ => new SqliteHttpExchangeStore(config.ConnectionString));
+            if (!useRemoteGrpcWorker)
+            {
+                services.AddSingleton<IHttpExchangeStore>(sp => sp.GetRequiredService<SqliteHttpExchangeStore>());
+            }
+
+            services.AddSingleton(sp => new SqliteFrontierStore(
                 config.ConnectionString,
-                new SqliteFrontierStoreOptions { PartitionCount = Math.Max(1, serverOptions.PartitionCount) }));
+                new SqliteFrontierStoreOptions { PartitionCount = Math.Max(1, serverOptions.PartitionCount) },
+                sp.GetRequiredService<SqliteDatasetStore>()));
             if (!useRemoteGrpcWorker)
             {
                 services.AddSingleton<IFrontierStore>(sp => sp.GetRequiredService<SqliteFrontierStore>());
@@ -423,6 +459,9 @@ internal static class HostWiring
                 sp.GetRequiredService<GrpcClusterClient>(),
                 new WorkerIdentity(new WorkerId(serverOptions.WorkerId), serverOptions.WorkerIncarnation)));
             services.AddSingleton<IFrontierStore>(sp => sp.GetRequiredService<GrpcRemoteFrontierDataPlane>());
+            services.AddSingleton<IHttpExchangeStore>(sp => new GrpcRemoteHttpExchangeStore(
+                sp.GetRequiredService<GrpcClusterClient>(),
+                new WorkerIdentity(new WorkerId(serverOptions.WorkerId), serverOptions.WorkerIncarnation)));
         }
 
         if (redisEnabled)
@@ -535,7 +574,12 @@ internal static class HostWiring
                 sp.GetRequiredService<IResourceGovernor>(),
                 sp.GetRequiredService<ISessionManager>(),
                 transports,
-                sp.GetRequiredService<IExecutionObserver>());
+                sp.GetRequiredService<IExecutionObserver>(),
+                new RequestExecutorOptions
+                {
+                    HttpExchangeStore = sp.GetService<IHttpExchangeStore>(),
+                    HttpTraceOptions = serverOptions.HttpTrace,
+                });
         });
 
         services.AddSingleton<ISpiderPackageExecutor>(sp =>
@@ -663,7 +707,8 @@ internal static class HostWiring
                 observer: sp.GetRequiredService<IExecutionObserver>(),
                 workerIdentity: new WorkerIdentity(new WorkerId(serverOptions.WorkerId), serverOptions.WorkerIncarnation),
                 assetStager: sp.GetRequiredService<IRuntimeAssetStager>(),
-                secretVault: sp.GetService<ITenantSecretVault>());
+                secretVault: sp.GetService<ITenantSecretVault>(),
+                httpExchangeStore: sp.GetService<IHttpExchangeStore>());
         });
 
         services.AddSingleton<IDeliveryTransport>(sp =>

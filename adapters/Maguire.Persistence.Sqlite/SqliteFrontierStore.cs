@@ -17,6 +17,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
 {
     private readonly string _connectionString;
     private readonly SqliteFrontierStoreOptions _options;
+    private readonly SqliteDatasetStore _datasetStore;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private bool _disposed;
 
@@ -25,10 +26,12 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
     /// </summary>
     /// <param name="connectionString">SQLite connection string (e.g. <c>Data Source=...;Mode=ReadWriteCreate;Cache=Shared</c>).</param>
     /// <param name="options">Optional store configuration.</param>
-    public SqliteFrontierStore(string connectionString, SqliteFrontierStoreOptions? options = null)
+    /// <param name="datasetStore">Optional shared <see cref="SqliteDatasetStore"/> instance whose schema/column cache is kept synchronized.</param>
+    public SqliteFrontierStore(string connectionString, SqliteFrontierStoreOptions? options = null, SqliteDatasetStore? datasetStore = null)
     {
         _connectionString = SqliteDatabaseMigrator.NormalizeWalConnectionString(connectionString);
         _options = options ?? new SqliteFrontierStoreOptions();
+        _datasetStore = datasetStore ?? new SqliteDatasetStore(_connectionString);
         if (_options.PartitionCount <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "PartitionCount must be positive.");
@@ -1758,6 +1761,10 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 }
             }
 
+            List<SqliteDatasetStore.ExtractedRow> datasetRows = [];
+            DateTimeOffset collectedAtUtc = DateTimeOffset.Parse(nowIso, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
+            long? primaryExchangeId = outcome.PhaseTimings?.PrimaryExchangeId;
+
             for (int i = 0; i < outcome.Effects.Results.Count; i++)
             {
                 ResultEffect r = outcome.Effects.Results[i];
@@ -1768,9 +1775,14 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 await using SqliteCommand resCmd = conn.CreateCommand();
                 resCmd.Transaction = tx;
                 resCmd.CommandText = """
-                    INSERT INTO runtime_result (run_id, task_id, idempotency_key, business_key, schema_id, payload_json, created_at_utc)
-                    VALUES (@run_id, @task_id, @idem, @bk, @schema_id, @payload, @now)
-                    ON CONFLICT (run_id, idempotency_key) DO NOTHING;
+                    INSERT INTO runtime_result (
+                        run_id, task_id, idempotency_key, business_key, schema_id, payload_json,
+                        spider_id, attempt_epoch, primary_exchange_id, created_at_utc)
+                    VALUES (
+                        @run_id, @task_id, @idem, @bk, @schema_id, @payload,
+                        @spider_id, @attempt_epoch, @primary_exchange_id, @now)
+                    ON CONFLICT (run_id, idempotency_key) DO NOTHING
+                    RETURNING result_id;
                     """;
                 resCmd.Parameters.AddWithValue("@run_id", task.RunId.Value);
                 resCmd.Parameters.AddWithValue("@task_id", item.TaskId.Value);
@@ -1778,8 +1790,35 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 resCmd.Parameters.AddWithValue("@bk", (object?)r.BusinessKey ?? DBNull.Value);
                 resCmd.Parameters.AddWithValue("@schema_id", r.SchemaId);
                 resCmd.Parameters.AddWithValue("@payload", r.PayloadUtf8Json.ToArray());
+                resCmd.Parameters.AddWithValue("@spider_id", run.SpiderId.Value);
+                resCmd.Parameters.AddWithValue("@attempt_epoch", item.AttemptEpoch.Value);
+                resCmd.Parameters.AddWithValue("@primary_exchange_id", primaryExchangeId.HasValue ? primaryExchangeId.Value : DBNull.Value);
                 resCmd.Parameters.AddWithValue("@now", nowIso);
-                await resCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                object? assignedIdObj = await resCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (assignedIdObj is not null and not DBNull)
+                {
+                    long assignedResultId = Convert.ToInt64(assignedIdObj, CultureInfo.InvariantCulture);
+                    (string rawJson, var dynFields) = SqliteDatasetStore.ExtractDynamicFields(r.PayloadUtf8Json);
+                    datasetRows.Add(new SqliteDatasetStore.ExtractedRow(
+                        assignedResultId,
+                        run.TenantId.Value,
+                        run.SpiderId.Value,
+                        r.SchemaId,
+                        task.RunId.Value,
+                        item.TaskId.Value,
+                        item.AttemptEpoch.Value,
+                        primaryExchangeId,
+                        r.BusinessKey,
+                        collectedAtUtc,
+                        rawJson,
+                        dynFields));
+                }
+            }
+
+            if (datasetRows.Count > 0)
+            {
+                await _datasetStore.UpsertRowsInTransactionAsync(conn, tx, datasetRows, ct).ConfigureAwait(false);
             }
 
             foreach (StagedAssetCommitRecord staged in outcome.Effects.StagedAssets)

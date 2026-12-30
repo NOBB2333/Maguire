@@ -61,6 +61,16 @@ public sealed class RequestExecutorOptions
     /// Gets the <see cref="System.TimeProvider"/> used for timestamps and retry delays.
     /// </summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+
+    /// <summary>
+    /// Gets an optional <see cref="IHttpExchangeStore"/> for persisting unified HTTP/HTTPS request/response traces (Schema V13).
+    /// </summary>
+    public IHttpExchangeStore? HttpExchangeStore { get; init; }
+
+    /// <summary>
+    /// Gets configuration controlling unified HTTP/HTTPS exchange capture (defaults to <see cref="HttpTraceCaptureLevel.Full"/>, 180-day retention).
+    /// </summary>
+    public HttpTraceOptions? HttpTraceOptions { get; init; }
 }
 
 /// <summary>
@@ -308,8 +318,16 @@ public sealed class RequestExecutor : IRequestExecutor
                         transportResponse = await transport.SendAsync(currentPrepared, transportCtx, effectiveCt)
                             .ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException ex)
                     {
+                        await CaptureErrorExchangeAsync(
+                            context,
+                            currentPrepared,
+                            startedAtUtc,
+                            currentIntentTs,
+                            currentAdmissionWait,
+                            ex,
+                            CancellationToken.None).ConfigureAwait(false);
                         EmitCompletedOnce(
                             ref completedEmitted,
                             ExecutionOutcomeKind.Cancelled,
@@ -326,6 +344,14 @@ public sealed class RequestExecutor : IRequestExecutor
                     }
                     catch (Exception ex) when (IsTransientException(ex))
                     {
+                        await CaptureErrorExchangeAsync(
+                            context,
+                            currentPrepared,
+                            startedAtUtc,
+                            currentIntentTs,
+                            currentAdmissionWait,
+                            ex,
+                            CancellationToken.None).ConfigureAwait(false);
                         if (TryComputeRetryDelay(effectiveSpec, attemptNumber, maxAttempts, sequenceStartUtc, retryAfter: null, out TimeSpan backoffDelay))
                         {
                             EmitCompletedOnce(
@@ -361,6 +387,14 @@ public sealed class RequestExecutor : IRequestExecutor
                     }
                     catch (Exception ex)
                     {
+                        await CaptureErrorExchangeAsync(
+                            context,
+                            currentPrepared,
+                            startedAtUtc,
+                            currentIntentTs,
+                            currentAdmissionWait,
+                            ex,
+                            CancellationToken.None).ConfigureAwait(false);
                         ExecutionOutcomeKind kind = ex is UnauthorizedAccessException
                             ? ExecutionOutcomeKind.Rejected
                             : ExecutionOutcomeKind.Failed;
@@ -448,6 +482,37 @@ public sealed class RequestExecutor : IRequestExecutor
                             }
 
                             int statusCode = transportResponse.Metadata.StatusCode;
+                            if (transportResponse.Body.Kind == ResponseBodyKind.Buffered)
+                            {
+                                ReadOnlyMemory<byte> redirSlice = transportResponse.Body.TransferBuffered(out IMemoryOwner<byte>? redirOwner);
+                                using (redirOwner)
+                                {
+                                    await CaptureResponseExchangeAsync(
+                                        context,
+                                        currentPrepared,
+                                        transportResponse.Metadata,
+                                        redirSlice.Span,
+                                        transportResponse.Metadata.ContentLength ?? redirSlice.Length,
+                                        currentIntentTs,
+                                        currentAdmissionWait,
+                                        errorCategory: null,
+                                        errorMessage: null).ConfigureAwait(false);
+                                }
+                            }
+                            else
+                            {
+                                await CaptureResponseExchangeAsync(
+                                    context,
+                                    currentPrepared,
+                                    transportResponse.Metadata,
+                                    ReadOnlySpan<byte>.Empty,
+                                    transportResponse.Metadata.ContentLength ?? 0,
+                                    currentIntentTs,
+                                    currentAdmissionWait,
+                                    errorCategory: null,
+                                    errorMessage: null).ConfigureAwait(false);
+                            }
+
                             await transportResponse.DisposeAsync().ConfigureAwait(false);
                             transportResponse = null;
                             responseTransferred = true;
@@ -567,6 +632,37 @@ public sealed class RequestExecutor : IRequestExecutor
                             if (TryComputeRetryDelay(effectiveSpec, attemptNumber, maxAttempts, sequenceStartUtc, retryAfter, out TimeSpan statusBackoffDelay))
                             {
                                 int status = transportResponse.Metadata.StatusCode;
+                                if (transportResponse.Body.Kind == ResponseBodyKind.Buffered)
+                                {
+                                    ReadOnlyMemory<byte> retrySlice = transportResponse.Body.TransferBuffered(out IMemoryOwner<byte>? retryOwner);
+                                    using (retryOwner)
+                                    {
+                                        await CaptureResponseExchangeAsync(
+                                            context,
+                                            currentPrepared,
+                                            transportResponse.Metadata,
+                                            retrySlice.Span,
+                                            transportResponse.Metadata.ContentLength ?? retrySlice.Length,
+                                            currentIntentTs,
+                                            currentAdmissionWait,
+                                            errorCategory: $"HttpStatus:{status}",
+                                            errorMessage: null).ConfigureAwait(false);
+                                    }
+                                }
+                                else
+                                {
+                                    await CaptureResponseExchangeAsync(
+                                        context,
+                                        currentPrepared,
+                                        transportResponse.Metadata,
+                                        ReadOnlySpan<byte>.Empty,
+                                        transportResponse.Metadata.ContentLength ?? 0,
+                                        currentIntentTs,
+                                        currentAdmissionWait,
+                                        errorCategory: $"HttpStatus:{status}",
+                                        errorMessage: null).ConfigureAwait(false);
+                                }
+
                                 await transportResponse.DisposeAsync().ConfigureAwait(false);
                                 transportResponse = null;
                                 responseTransferred = true;
@@ -591,6 +687,7 @@ public sealed class RequestExecutor : IRequestExecutor
                         IResourcePermit? remainingPermit = Interlocked.Exchange(ref transferablePermit, null);
                         TransportResponse finalized = FinalizeOwnedResponse(
                             transportResponse,
+                            currentPrepared,
                             remainingPermit,
                             capturedRevision,
                             context,
@@ -750,6 +847,7 @@ public sealed class RequestExecutor : IRequestExecutor
 
     private TransportResponse FinalizeOwnedResponse(
         TransportResponse response,
+        PreparedRequest preparedRequest,
         IResourcePermit? permit,
         PolicyRevision policyRevision,
         RequestExecutionContext context,
@@ -780,6 +878,14 @@ public sealed class RequestExecutor : IRequestExecutor
 
         if (response.Body.Kind == ResponseBodyKind.Empty)
         {
+            RecordResponseExchangeSync(
+                context,
+                preparedRequest,
+                updatedMetadata,
+                ReadOnlySpan<byte>.Empty,
+                0,
+                errorCategory: null,
+                errorMessage: null);
             response.Body.Dispose();
             permit?.Dispose();
             EmitCompleted(
@@ -809,6 +915,14 @@ public sealed class RequestExecutor : IRequestExecutor
             long reservedBytes = response.Body.ReservedBytes;
             bool clearOnDispose = response.Body.ClearOnDispose;
             ReadOnlyMemory<byte> slice = response.Body.TransferBuffered(out IMemoryOwner<byte>? owner);
+            RecordResponseExchangeSync(
+                context,
+                preparedRequest,
+                updatedMetadata,
+                slice.Span,
+                slice.Length,
+                errorCategory: null,
+                errorMessage: null);
             // Dispose the drained original ResponseBody so any upstream byte-release callback still executes.
             response.Body.Dispose();
 
@@ -837,13 +951,48 @@ public sealed class RequestExecutor : IRequestExecutor
             // Dispose the drained original ResponseBody so any upstream byte-release callback executes cleanly.
             response.Body.Dispose();
 
+            Stream streamToTrack = innerStream;
+            HttpTraceOptions traceOpts = _options.HttpTraceOptions ?? DefaultTraceOptions;
+            AttemptHttpExchangeScope? activeScope = AttemptHttpExchangeScope.Current;
+            bool shouldTraceStream = HttpExchangeSanitizer.ShouldPersist(traceOpts.CaptureLevel, updatedMetadata.StatusCode, errorCategory: null) &&
+                                     (activeScope is not null || _options.HttpExchangeStore is not null);
+            if (shouldTraceStream)
+            {
+                long streamExchangeId = ExchangeIdGenerator.NextId();
+                short streamHopIndex = activeScope?.NextHopIndex() ?? 0;
+                bool captureBodies = HttpExchangeSanitizer.ShouldCaptureBodies(traceOpts.CaptureLevel);
+                CapturingReadStream capturing = new(
+                    innerStream,
+                    traceOpts.MaxCapturedBodyBytes,
+                    captureBodies,
+                    (capturedBytes, totalRead, streamErr) =>
+                    {
+                        HttpExchangeRecord record = BuildResponseExchangeRecord(
+                            streamExchangeId,
+                            streamHopIndex,
+                            activeScope?.PartitionId ?? 0,
+                            context,
+                            preparedRequest,
+                            updatedMetadata,
+                            capturedBytes,
+                            totalRead > 0 ? totalRead : updatedMetadata.ContentLength ?? 0,
+                            Stopwatch.GetElapsedTime(intentTimestamp).TotalMilliseconds,
+                            streamErr,
+                            streamErr,
+                            traceOpts);
+                        PersistExchangeSync(activeScope, record);
+                    });
+                activeScope?.RegisterPending(streamExchangeId, capturing.ForceComplete);
+                streamToTrack = capturing;
+            }
+
             using (_streamingGate.EnterScope())
             {
                 _activeStreamingByAttempt[attemptKey] = _activeStreamingByAttempt.GetValueOrDefault(attemptKey) + 1;
             }
 
             TrackedPermitStream trackedStream = new(
-                innerStream,
+                streamToTrack,
                 permit,
                 outcome =>
                 {
@@ -888,6 +1037,279 @@ public sealed class RequestExecutor : IRequestExecutor
             policyRevision,
             errorCategory: null);
         return new TransportResponse(updatedMetadata, response.Body);
+    }
+
+    private static readonly HttpTraceOptions DefaultTraceOptions = new();
+
+    private ValueTask CaptureErrorExchangeAsync(
+        RequestExecutionContext context,
+        PreparedRequest prepared,
+        DateTimeOffset startedAtUtc,
+        long intentTimestamp,
+        TimeSpan admissionWait,
+        Exception ex,
+        CancellationToken ct)
+    {
+        HttpTraceOptions opts = _options.HttpTraceOptions ?? DefaultTraceOptions;
+        string errCat = ex.GetType().Name;
+        if (!HttpExchangeSanitizer.ShouldPersist(opts.CaptureLevel, statusCode: null, errCat))
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        AttemptHttpExchangeScope? scope = AttemptHttpExchangeScope.Current;
+        if (scope is null && _options.HttpExchangeStore is null)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        bool includeBodies = HttpExchangeSanitizer.ShouldCaptureBodies(opts.CaptureLevel);
+        (string? reqCt, long reqBytes, string? reqBody, bool reqTrunc) = HttpExchangeSanitizer.CaptureRequestBody(
+            prepared.Body,
+            prepared.EffectiveHeaders,
+            opts.MaxCapturedBodyBytes,
+            includeBodies);
+
+        DateTimeOffset completedAtUtc = _options.TimeProvider.GetUtcNow();
+        double durationMs = Stopwatch.GetElapsedTime(intentTimestamp).TotalMilliseconds;
+        Uri uri = prepared.ResolvedUri;
+        string originHost = uri.IsDefaultPort ? uri.IdnHost : $"{uri.IdnHost}:{uri.Port}";
+        long exchangeId = ExchangeIdGenerator.NextId();
+        short hopIndex = scope?.NextHopIndex() ?? 0;
+
+        HttpExchangeRecord record = new(
+            ExchangeId: exchangeId,
+            TenantId: context.TenantId.Value,
+            RunId: context.RunId.Value,
+            TaskId: context.GlobalTaskId.Value,
+            AttemptEpoch: context.AttemptEpoch.Value,
+            HopIndex: hopIndex,
+            WorkerId: context.WorkerIdentity.WorkerId.Value,
+            WorkerIncarnation: context.WorkerIdentity.Incarnation,
+            WorkerHost: WorkerHostMetadata.HostName,
+            WorkerIp: WorkerHostMetadata.WorkerIp,
+            PartitionId: scope?.PartitionId ?? 0,
+            Scheme: uri.Scheme.ToLowerInvariant(),
+            Method: prepared.Spec.Method,
+            Url: uri.AbsoluteUri,
+            OriginHost: originHost,
+            FinalUrl: null,
+            RemoteIp: null,
+            ProtocolVersion: null,
+            RequestHeadersJson: HttpExchangeSanitizer.RedactHeadersToJson(prepared.EffectiveHeaders),
+            RequestContentType: reqCt,
+            RequestBytes: reqBytes,
+            RequestBody: reqBody,
+            RequestBodyTruncated: reqTrunc,
+            StatusCode: null,
+            ResponseHeadersJson: null,
+            ResponseContentType: null,
+            ResponseBytes: 0,
+            ResponseBody: null,
+            ResponseBodyTruncated: false,
+            StartedAtUtc: startedAtUtc,
+            CompletedAtUtc: completedAtUtc,
+            AdmissionWaitMs: admissionWait.TotalMilliseconds,
+            ConnectHeadersMs: null,
+            BodyReadMs: null,
+            DurationMs: durationMs,
+            ErrorCategory: errCat,
+            ErrorMessage: LogRedactor.SanitizeException(ex, 1024),
+            ExpiresAtUtc: startedAtUtc.AddDays(Math.Max(1, opts.RetentionDays)));
+
+        if (scope is not null)
+        {
+            scope.Record(record);
+            return ValueTask.CompletedTask;
+        }
+
+        return _options.HttpExchangeStore!.WriteBatchAsync([record], ct);
+    }
+
+    private ValueTask CaptureResponseExchangeAsync(
+        RequestExecutionContext context,
+        PreparedRequest prepared,
+        TransportMetadata metadata,
+        ReadOnlySpan<byte> responseBodyBytes,
+        long totalResponseBytes,
+        long intentTimestamp,
+        TimeSpan admissionWait,
+        string? errorCategory,
+        string? errorMessage)
+    {
+        HttpTraceOptions opts = _options.HttpTraceOptions ?? DefaultTraceOptions;
+        if (!HttpExchangeSanitizer.ShouldPersist(opts.CaptureLevel, metadata.StatusCode, errorCategory))
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        AttemptHttpExchangeScope? scope = AttemptHttpExchangeScope.Current;
+        if (scope is null && _options.HttpExchangeStore is null)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        TransportMetadata adjusted = metadata with
+        {
+            Timings = metadata.Timings with
+            {
+                AdmissionWait = admissionWait,
+                TotalElapsed = Stopwatch.GetElapsedTime(intentTimestamp),
+                CompletedAtUtc = _options.TimeProvider.GetUtcNow(),
+            },
+        };
+
+        long exchangeId = ExchangeIdGenerator.NextId();
+        short hopIndex = scope?.NextHopIndex() ?? 0;
+        HttpExchangeRecord record = BuildResponseExchangeRecord(
+            exchangeId,
+            hopIndex,
+            scope?.PartitionId ?? 0,
+            context,
+            prepared,
+            adjusted,
+            responseBodyBytes,
+            totalResponseBytes,
+            adjusted.Timings.TotalElapsed.TotalMilliseconds,
+            errorCategory,
+            errorMessage,
+            opts);
+
+        if (scope is not null)
+        {
+            scope.Record(record);
+            return ValueTask.CompletedTask;
+        }
+
+        return _options.HttpExchangeStore!.WriteBatchAsync([record], CancellationToken.None);
+    }
+
+    private void RecordResponseExchangeSync(
+        RequestExecutionContext context,
+        PreparedRequest prepared,
+        TransportMetadata metadata,
+        ReadOnlySpan<byte> responseBodyBytes,
+        long totalResponseBytes,
+        string? errorCategory,
+        string? errorMessage)
+    {
+        HttpTraceOptions opts = _options.HttpTraceOptions ?? DefaultTraceOptions;
+        if (!HttpExchangeSanitizer.ShouldPersist(opts.CaptureLevel, metadata.StatusCode, errorCategory))
+        {
+            return;
+        }
+
+        AttemptHttpExchangeScope? scope = AttemptHttpExchangeScope.Current;
+        if (scope is null && _options.HttpExchangeStore is null)
+        {
+            return;
+        }
+
+        long exchangeId = ExchangeIdGenerator.NextId();
+        short hopIndex = scope?.NextHopIndex() ?? 0;
+        HttpExchangeRecord record = BuildResponseExchangeRecord(
+            exchangeId,
+            hopIndex,
+            scope?.PartitionId ?? 0,
+            context,
+            prepared,
+            metadata,
+            responseBodyBytes,
+            totalResponseBytes,
+            metadata.Timings.TotalElapsed.TotalMilliseconds,
+            errorCategory,
+            errorMessage,
+            opts);
+
+        PersistExchangeSync(scope, record);
+    }
+
+    private void PersistExchangeSync(AttemptHttpExchangeScope? scope, HttpExchangeRecord record)
+    {
+        if (scope is not null)
+        {
+            scope.Record(record);
+            return;
+        }
+
+        if (_options.HttpExchangeStore is not null)
+        {
+            _options.HttpExchangeStore.WriteBatchAsync([record], CancellationToken.None).AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static HttpExchangeRecord BuildResponseExchangeRecord(
+        long exchangeId,
+        short hopIndex,
+        int partitionId,
+        RequestExecutionContext context,
+        PreparedRequest prepared,
+        TransportMetadata metadata,
+        ReadOnlySpan<byte> responseBodyBytes,
+        long totalResponseBytes,
+        double durationMs,
+        string? errorCategory,
+        string? errorMessage,
+        HttpTraceOptions opts)
+    {
+        bool includeBodies = HttpExchangeSanitizer.ShouldCaptureBodies(opts.CaptureLevel);
+        (string? reqCt, long reqBytes, string? reqBody, bool reqTrunc) = HttpExchangeSanitizer.CaptureRequestBody(
+            prepared.Body,
+            prepared.EffectiveHeaders,
+            opts.MaxCapturedBodyBytes,
+            includeBodies);
+
+        long effectiveRespBytes = Math.Max(totalResponseBytes, responseBodyBytes.Length);
+        (string? respBody, bool respTrunc) = HttpExchangeSanitizer.CaptureResponseBody(
+            responseBodyBytes,
+            effectiveRespBytes,
+            metadata.ContentType,
+            opts.MaxCapturedBodyBytes,
+            includeBodies);
+
+        Uri uri = prepared.ResolvedUri;
+        string originHost = uri.IsDefaultPort ? uri.IdnHost : $"{uri.IdnHost}:{uri.Port}";
+        DateTimeOffset startedAtUtc = metadata.Timings.StartedAtUtc;
+
+        return new HttpExchangeRecord(
+            ExchangeId: exchangeId,
+            TenantId: context.TenantId.Value,
+            RunId: context.RunId.Value,
+            TaskId: context.GlobalTaskId.Value,
+            AttemptEpoch: context.AttemptEpoch.Value,
+            HopIndex: hopIndex,
+            WorkerId: context.WorkerIdentity.WorkerId.Value,
+            WorkerIncarnation: context.WorkerIdentity.Incarnation,
+            WorkerHost: WorkerHostMetadata.HostName,
+            WorkerIp: WorkerHostMetadata.WorkerIp,
+            PartitionId: partitionId,
+            Scheme: uri.Scheme.ToLowerInvariant(),
+            Method: prepared.Spec.Method,
+            Url: uri.AbsoluteUri,
+            OriginHost: originHost,
+            FinalUrl: metadata.FinalUri.AbsoluteUri,
+            RemoteIp: metadata.RemoteIp,
+            ProtocolVersion: metadata.ProtocolVersion,
+            RequestHeadersJson: HttpExchangeSanitizer.RedactHeadersToJson(prepared.EffectiveHeaders),
+            RequestContentType: reqCt,
+            RequestBytes: reqBytes,
+            RequestBody: reqBody,
+            RequestBodyTruncated: reqTrunc,
+            StatusCode: metadata.StatusCode,
+            ResponseHeadersJson: HttpExchangeSanitizer.RedactHeadersToJson(metadata.Headers),
+            ResponseContentType: metadata.ContentType,
+            ResponseBytes: effectiveRespBytes,
+            ResponseBody: respBody,
+            ResponseBodyTruncated: respTrunc,
+            StartedAtUtc: startedAtUtc,
+            CompletedAtUtc: metadata.Timings.CompletedAtUtc,
+            AdmissionWaitMs: metadata.Timings.AdmissionWait.TotalMilliseconds,
+            ConnectHeadersMs: metadata.Timings.ConnectAndHeaders.TotalMilliseconds,
+            BodyReadMs: metadata.Timings.BodyRead.TotalMilliseconds,
+            DurationMs: Math.Max(0.0, durationMs),
+            ErrorCategory: errorCategory,
+            ErrorMessage: errorMessage is null ? null : LogRedactor.Sanitize(errorMessage, 1024),
+            ExpiresAtUtc: startedAtUtc.AddDays(Math.Max(1, opts.RetentionDays)));
     }
 
     private void EmitStartedIfNeeded(
@@ -1671,6 +2093,7 @@ internal sealed class AttemptTelemetryScope : IDisposable
     private int? _httpStatusCode;
     private long _responseBytes;
     private bool _hasResponseBytes;
+    private long? _primaryExchangeId;
     private bool _disposed;
 
     private AttemptTelemetryScope()
@@ -1778,6 +2201,19 @@ internal sealed class AttemptTelemetryScope : IDisposable
         }
     }
 
+    public void SetPrimaryExchangeId(long? exchangeId)
+    {
+        if (!exchangeId.HasValue)
+        {
+            return;
+        }
+
+        using (_gate.EnterScope())
+        {
+            _primaryExchangeId = exchangeId.Value;
+        }
+    }
+
     public double TotalRecordedTransportMs
     {
         get
@@ -1802,7 +2238,8 @@ internal sealed class AttemptTelemetryScope : IDisposable
                 ParseMs: _hasParse ? _parseMs : null,
                 CommitMs: _hasCommit ? _commitMs : null,
                 HttpStatusCode: _httpStatusCode,
-                ResponseBytes: _hasResponseBytes ? _responseBytes : null);
+                ResponseBytes: _hasResponseBytes ? _responseBytes : null,
+                PrimaryExchangeId: _primaryExchangeId);
         }
     }
 

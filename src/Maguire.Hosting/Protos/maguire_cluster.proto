@@ -17,6 +17,7 @@ service MaguireClusterControl {
   rpc RenewLeases (RenewLeasesGrpcRequest) returns (RenewLeasesGrpcReply);
   rpc ReleaseTask (ReleaseTaskGrpcRequest) returns (ReleaseTaskGrpcReply);
   rpc CommitBatch (CommitBatchGrpcRequest) returns (CommitBatchGrpcReply);
+  rpc WriteHttpExchanges (WriteHttpExchangesGrpcRequest) returns (WriteHttpExchangesGrpcReply);
 }
 
 message RegisterWorkerRequest {
@@ -301,6 +302,7 @@ message CommitBatchItemGrpc {
   optional double commit_ms = 21;
   optional int32 http_status_code = 22;
   optional int64 response_bytes = 23;
+  optional int64 primary_exchange_id = 24;
 }
 
 message ShardTransferGrpc {
@@ -339,4 +341,58 @@ message CommitBatchGrpcReply {
   repeated int64 accepted_task_ids = 2;
   repeated int64 fenced_task_ids = 3;
   repeated int64 rejected_task_ids = 4;
+}
+
+message HttpExchangeGrpc {
+  int64 exchange_id = 1;
+  string tenant_id = 2;
+  int64 run_id = 3;
+  int64 task_id = 4;
+  int64 attempt_epoch = 5;
+  int32 hop_index = 6;
+  string worker_id = 7;
+  int64 worker_incarnation = 8;
+  string worker_host = 9;
+  string worker_ip = 10;
+  int32 partition_id = 11;
+  string scheme = 12;
+  string method = 13;
+  string url = 14;
+  string origin_host = 15;
+  string final_url = 16;
+  string remote_ip = 17;
+  string protocol_version = 18;
+  string request_headers_json = 19;
+  string request_content_type = 20;
+  int64 request_bytes = 21;
+  string request_body = 22;
+  bool has_request_body = 23;
+  bool request_body_truncated = 24;
+  optional int32 status_code = 25;
+  string response_headers_json = 26;
+  bool has_response_headers = 27;
+  string response_content_type = 28;
+  int64 response_bytes = 29;
+  string response_body = 30;
+  bool has_response_body = 31;
+  bool response_body_truncated = 32;
+  string started_at_utc = 33;
+  string completed_at_utc = 34;
+  optional double admission_wait_ms = 35;
+  optional double connect_headers_ms = 36;
+  optional double body_read_ms = 37;
+  double duration_ms = 38;
+  string error_category = 39;
+  string error_message = 40;
+  string expires_at_utc = 41;
+}
+
+message WriteHttpExchangesGrpcRequest {
+  string worker_id = 1;
+  int64 incarnation = 2;
+  repeated HttpExchangeGrpc exchanges = 3;
+}
+
+message WriteHttpExchangesGrpcReply {
+  int32 written_count = 1;
 }

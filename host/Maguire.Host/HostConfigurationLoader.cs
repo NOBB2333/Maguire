@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Maguire.Abstractions.Ports;
 using Maguire.Hosting.Server;
 using Maguire.Storage.S3;
 using Microsoft.Extensions.Configuration;
@@ -415,6 +416,21 @@ internal static partial class HostConfigurationLoader
             new HostRabbitMqConfig(rabbitEnabled, rabbitHost, rabbitPort, rabbitVhost, rabbitUser, rabbitPass, rabbitExchange),
             new HostKafkaConfig(kafkaEnabled, kafkaBrokers, kafkaClientId));
 
+        string rawTraceLevel = ResolveValue(p.Get("http-trace-level"), "MAGUIRE_HTTP_TRACE_LEVEL", "HttpTrace:CaptureLevel") ?? "Full";
+        HttpTraceCaptureLevel traceLevel = Enum.TryParse<HttpTraceCaptureLevel>(rawTraceLevel, ignoreCase: true, out HttpTraceCaptureLevel parsedTraceLevel)
+            ? parsedTraceLevel
+            : HttpTraceCaptureLevel.Full;
+        int traceMaxBodyBytes = Math.Max(0, ResolveInt("http-trace-max-body-bytes", "MAGUIRE_HTTP_TRACE_MAX_BODY_BYTES", "HttpTrace:MaxCapturedBodyBytes", HttpTraceOptions.DefaultMaxCapturedBodyBytes));
+        int traceRetentionDays = Math.Max(1, ResolveInt("http-trace-retention-days", "MAGUIRE_HTTP_TRACE_RETENTION_DAYS", "HttpTrace:RetentionDays", HttpTraceOptions.DefaultRetentionDays));
+        bool traceAutoPurge = ResolveBool("http-trace-auto-purge", "MAGUIRE_HTTP_TRACE_AUTO_PURGE", "HttpTrace:AutoPurgeEnabled", false);
+        HttpTraceOptions httpTraceOptions = new()
+        {
+            CaptureLevel = traceLevel,
+            MaxCapturedBodyBytes = traceMaxBodyBytes,
+            RetentionDays = traceRetentionDays,
+            AutoPurgeEnabled = traceAutoPurge,
+        };
+
         return new HostLaunchConfig(
             role,
             storage,
@@ -442,7 +458,8 @@ internal static partial class HostConfigurationLoader
             redis,
             messaging,
             allowedArtifactRoots,
-            requirePersistentMasterKey);
+            requirePersistentMasterKey,
+            httpTraceOptions);
     }
 
     internal static string ExpandPlaceholders(string raw, Func<string, string?> getEnv)

@@ -133,18 +133,25 @@ public readonly record struct ConnectionGroupKey(
 public sealed class ConnectionGroupLease : IDisposable
 {
     private readonly Action _onRelease;
+    private readonly Func<string?>? _getLastRemoteIp;
     private int _disposed;
 
-    internal ConnectionGroupLease(HttpMessageInvoker invoker, Action onRelease)
+    internal ConnectionGroupLease(HttpMessageInvoker invoker, Action onRelease, Func<string?>? getLastRemoteIp = null)
     {
         Invoker = invoker;
         _onRelease = onRelease;
+        _getLastRemoteIp = getLastRemoteIp;
     }
 
     /// <summary>
     /// Gets the leased <see cref="HttpMessageInvoker"/>.
     /// </summary>
     public HttpMessageInvoker Invoker { get; }
+
+    /// <summary>
+    /// Gets the last remote IP address connected by this connection group, when known.
+    /// </summary>
+    public string? LastRemoteIp => _getLastRemoteIp?.Invoke();
 
     /// <inheritdoc />
     public void Dispose()
@@ -163,6 +170,8 @@ public sealed class ConnectionGroupLease : IDisposable
 /// </summary>
 public sealed class HttpClientConnectionGroupPool : IDisposable
 {
+    internal static readonly HttpRequestOptionsKey<string> RemoteIpOptionKey = new("Maguire.RemoteIp");
+
     private readonly HttpTransportOptions _options;
     private readonly EndpointSecurityValidator _securityValidator;
     private readonly Func<string, CancellationToken, ValueTask<IPAddress[]>>? _dnsResolver;
@@ -271,7 +280,7 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
         }
 
         DisposeEntries(toDispose);
-        return new ConnectionGroupLease(entry.Invoker, () => Release(entry));
+        return new ConnectionGroupLease(entry.Invoker, () => Release(entry), () => Volatile.Read(ref entry.LastRemoteIp));
     }
 
     /// <summary>
@@ -407,6 +416,7 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
 
     private PooledInvokerEntry CreateEntry(ConnectionGroupKey key, long nowTicks)
     {
+        PooledInvokerEntry?[] entryRef = new PooledInvokerEntry?[1];
         SocketsHttpHandler handler = new()
         {
             UseCookies = false,
@@ -416,7 +426,7 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
             MaxConnectionsPerServer = _options.MaxConnectionsPerServer,
             // NEVER enable unbounded automatic decompression on SocketsHttpHandler; HttpTransport enforces BoundedDecompressionStream.
             AutomaticDecompression = DecompressionMethods.None,
-            ConnectCallback = ConnectValidatedAsync,
+            ConnectCallback = (context, cancellationToken) => ConnectValidatedAsync(context, entryRef[0], cancellationToken),
         };
 
         if (!string.IsNullOrEmpty(key.ProxyUri))
@@ -430,11 +440,14 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
         }
 
         HttpMessageInvoker invoker = new(handler, disposeHandler: true);
-        return new PooledInvokerEntry(key, invoker, nowTicks);
+        PooledInvokerEntry entry = new(key, invoker, nowTicks);
+        entryRef[0] = entry;
+        return entry;
     }
 
     private async ValueTask<Stream> ConnectValidatedAsync(
         SocketsHttpConnectionContext context,
+        PooledInvokerEntry? entry,
         CancellationToken cancellationToken)
     {
         string host = context.DnsEndPoint.Host.Trim('[', ']');
@@ -481,6 +494,13 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
             try
             {
                 await socket.ConnectAsync(new IPEndPoint(candidate, port), cancellationToken).ConfigureAwait(false);
+                string remoteIp = (socket.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? candidate.ToString();
+                if (entry is not null)
+                {
+                    Volatile.Write(ref entry.LastRemoteIp, remoteIp);
+                }
+
+                context.InitialRequestMessage?.Options.Set(RemoteIpOptionKey, remoteIp);
                 return new NetworkStream(socket, ownsSocket: true);
             }
             catch (OperationCanceledException)
@@ -521,5 +541,6 @@ public sealed class HttpClientConnectionGroupPool : IDisposable
         public long LastUsedTimestamp { get; set; } = lastUsedTimestamp;
         public int ActiveLeases { get; set; }
         public bool Retired { get; set; }
+        public string? LastRemoteIp;
     }
 }

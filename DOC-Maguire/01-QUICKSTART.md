@@ -27,7 +27,7 @@ dotnet run --project host/Maguire.Host/Maguire.Host.csproj -c Release --no-build
   doctor --storage sqlite --connection "Data Source=/tmp/maguire.db"
 ```
 
-> `doctor` 会自动建库/迁移到 Schema `V12`，并输出 JSON 格式的 `targetFramework`、`languageVersion`、`dbConnected` 与 `schemaVersion`。
+> `doctor` 会自动建库/迁移到 Schema `V13`，并输出 JSON 格式的 `targetFramework`、`languageVersion`、`dbConnected` 与 `schemaVersion`。
 
 ---
 
@@ -80,7 +80,7 @@ dotnet run --project host/Maguire.Host/Maguire.Host.csproj -c Release --no-build
 
 ### 模式 B：PostgreSQL 16 模式（推荐预发与生产）
 
-先准备好空库（例如 `maguire_runtime`），然后启动（`Maguire.Host` 启动时会自动执行幂等迁移至 Schema `V12`）：
+先准备好空库（例如 `maguire_runtime`），然后启动（`Maguire.Host` 启动时会自动执行幂等迁移至 Schema `V13`）：
 
 ```bash
 # 可选：提前单独执行迁移验证
@@ -116,7 +116,7 @@ curl -sS -H "Authorization: Bearer dev-admin-key" http://127.0.0.1:5080/v1/capab
 
 ## 四、构建并安装示例 `.spider` 包
 
-真实示例工程位于 `Maguire.Platform/samples/` 下，包含三个开箱即用的爬虫包（`net11.0` + `Maguire.Sdk 1.1.0`）：
+真实示例工程位于 `Maguire.Platform/samples/` 下，包含三个开箱即用的爬虫包（`net11.0`，示例工程当前引用 `Maguire.Sdk 1.1.0`；框架最新 SDK 为 `1.1.1`，独立爬虫工程参见 `Maguire.Spiders.Gaokao/`）：
 
 | 目录 | `packageId` | `spiderId` | 暴露 Operation | 上游数据源 |
 |---|---|---|---|---|
@@ -237,9 +237,12 @@ curl -sS -X POST "$API/v1/runs/$RUN_ID/tasks" \
     }]
   }' | jq .
 
-# 3. 查询进度与结构化结果
+# 3. 查询进度、结构化结果、物理数据集与抓包追踪（Schema V13）
 curl -sS -H "$AUTH" "$API/v1/runs/$RUN_ID/progress" | jq .
 curl -sS -H "$AUTH" "$API/v1/runs/$RUN_ID/results" | jq .
+curl -sS -H "$AUTH" "$API/v1/runs/$RUN_ID/requests" | jq .
+curl -sS -H "$AUTH" "$API/v1/datasets" | jq .
+curl -sS -H "$AUTH" "$API/v1/datasets/dictionary?format=markdown"
 
 # 4. 实时订阅 SSE 事件流（支持 Last-Event-ID 断线续传）
 curl -N -H "$AUTH" "$API/v1/runs/$RUN_ID/events"
