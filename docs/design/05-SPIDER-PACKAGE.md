@@ -40,7 +40,7 @@ product-1.1.0.spider (ZIP)
   "manifestVersion": 1,
   "packageId": "product.catalog",
   "version": "1.1.0",
-  "sdkVersion": "1.0.0",
+  "sdkVersion": "1.1.1",
   "runtime": "managed",
   "entryAssembly": "Product.Spider.dll",
   "entryType": "Product.Catalog.Registration",
