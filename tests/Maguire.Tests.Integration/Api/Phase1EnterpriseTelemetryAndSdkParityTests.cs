@@ -51,13 +51,13 @@ public sealed class Phase1EnterpriseTelemetryAndSdkParityTests
     public async Task P1_01_SchemaV12_Capabilities_AndAttemptPhaseTimings_DirectAndGrpcRoundTrip(BackendKind backend)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        Assert.Equal(13, PostgresDatabaseMigrator.CurrentSchemaVersion);
-        Assert.Equal(13, SqliteDatabaseMigrator.CurrentSchemaVersion);
+        Assert.Equal(14, PostgresDatabaseMigrator.CurrentSchemaVersion);
+        Assert.Equal(14, SqliteDatabaseMigrator.CurrentSchemaVersion);
 
         await using Phase1Fixture fixture = await Phase1Fixture.CreateAsync(backend, MaguireHostRole.All, ct);
 
         JsonElement caps = await fixture.AdminClient.GetCapabilitiesAsync(ct);
-        Assert.Equal(13, caps.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(14, caps.GetProperty("schemaVersion").GetInt32());
         string[] features = caps.GetProperty("features").EnumerateArray().Select(static e => e.GetString()!).ToArray();
         Assert.Contains("attempt-phase-timings", features);
         Assert.Contains("wait-age-histogram", features);

@@ -20,6 +20,7 @@ public sealed class PostgresDatasetStore : IDatasetStore
 
     private readonly NpgsqlDataSource _dataSource;
     private readonly ConcurrentDictionary<(string TenantId, string SchemaId), CachedSchemaInfo> _cache = new();
+    private readonly ConcurrentDictionary<string, string> _appliedCommentHashes = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Initializes a new <see cref="PostgresDatasetStore"/>.
@@ -1231,4 +1232,121 @@ public sealed class PostgresDatasetStore : IDatasetStore
 
     private static NpgsqlParameter CloneParam(NpgsqlParameter source) =>
         new(source.ParameterName, source.NpgsqlDbType) { Value = source.Value };
+
+    /// <inheritdoc />
+    public async ValueTask ApplyCommentsAsync(
+        string tableName,
+        string? tableComment,
+        IReadOnlyDictionary<string, string>? columnComments,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(tableName))
+        {
+            return;
+        }
+
+        string trimmedTable = tableName.Trim();
+        string unqual = trimmedTable.StartsWith("datasets.", StringComparison.OrdinalIgnoreCase)
+            ? trimmedTable["datasets.".Length..]
+            : trimmedTable;
+        if (!DatasetNaming.IsSafeIdentifier(unqual))
+        {
+            return;
+        }
+
+        string qualifiedTable = $"datasets.{unqual}";
+        bool hasTableComment = !string.IsNullOrWhiteSpace(tableComment);
+        List<(string ColumnName, string Comment)> validColumnComments = [];
+        if (columnComments is { Count: > 0 })
+        {
+            foreach ((string col, string comment) in columnComments.OrderBy(static kv => kv.Key, StringComparer.Ordinal))
+            {
+                if (!string.IsNullOrWhiteSpace(comment) && DatasetNaming.IsSafeIdentifier(col))
+                {
+                    validColumnComments.Add((col, comment.Trim()));
+                }
+            }
+        }
+
+        if (!hasTableComment && validColumnComments.Count == 0)
+        {
+            return;
+        }
+
+        StringBuilder fingerprintBuilder = new(256);
+        fingerprintBuilder.Append(tableComment?.Trim() ?? string.Empty).Append('\n');
+        foreach ((string col, string comment) in validColumnComments)
+        {
+            fingerprintBuilder.Append(col).Append('=').Append(comment).Append('\n');
+        }
+
+        string hash = DatasetNaming.ComputeShortHash(fingerprintBuilder.ToString(), 16);
+        if (_appliedCommentHashes.TryGetValue(qualifiedTable, out string? prevHash) &&
+            string.Equals(prevHash, hash, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        if (hasTableComment)
+        {
+            string sql = $"COMMENT ON TABLE {qualifiedTable} IS {EscapeSqlLiteral(tableComment!.Trim())};";
+            try
+            {
+                await using NpgsqlCommand cmd = new(sql, conn);
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            catch (PostgresException ex) when (ex.SqlState is "42P01")
+            {
+                // Table does not exist yet.
+                return;
+            }
+        }
+
+        if (validColumnComments.Count > 0)
+        {
+            HashSet<string> existingColumns = new(StringComparer.Ordinal);
+            await using (NpgsqlCommand colsCmd = new("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'datasets' AND table_name = @unqual;
+                """, conn))
+            {
+                colsCmd.Parameters.AddWithValue("@unqual", unqual);
+                await using NpgsqlDataReader reader = await colsCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    existingColumns.Add(reader.GetString(0));
+                }
+            }
+
+            foreach ((string col, string comment) in validColumnComments)
+            {
+                if (!existingColumns.Contains(col))
+                {
+                    continue;
+                }
+
+                string sql = $"COMMENT ON COLUMN {qualifiedTable}.{col} IS {EscapeSqlLiteral(comment)};";
+                try
+                {
+                    await using NpgsqlCommand cmd = new(sql, conn);
+                    await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+                catch (PostgresException ex) when (ex.SqlState is "42P01" or "42703")
+                {
+                    // Ignore missing table/column during concurrent schema evolution.
+                }
+            }
+        }
+
+        _appliedCommentHashes[qualifiedTable] = hash;
+    }
+
+    private static string EscapeSqlLiteral(string value)
+    {
+        string sanitized = value.Replace("\0", string.Empty, StringComparison.Ordinal);
+        return "'" + sanitized.Replace("'", "''", StringComparison.Ordinal) + "'";
+    }
 }

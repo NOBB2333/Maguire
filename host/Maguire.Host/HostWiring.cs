@@ -78,7 +78,8 @@ internal sealed record HostLaunchConfig(
     HostMessagingConfig? Messaging = null,
     IReadOnlyList<string>? AllowedArtifactRoots = null,
     bool RequirePersistentMasterKey = false,
-    HttpTraceOptions? HttpTrace = null);
+    HttpTraceOptions? HttpTrace = null,
+    string? WorkerZone = null);
 
 internal static class HostWiring
 {
@@ -256,6 +257,7 @@ internal static class HostWiring
             AssetsRoot = assetsRoot,
             SegmentsRoot = segmentsRoot,
             WorkerId = config.WorkerId,
+            WorkerZone = config.WorkerZone,
             WorkerIncarnation = config.WorkerIncarnation,
             WorkerConcurrency = config.WorkerConcurrency,
             AllowedLoopbackAuthorities = config.AllowedLoopbackAuthorities,
@@ -392,6 +394,7 @@ internal static class HostWiring
             {
                 services.AddSingleton<PostgresClusterCoordinator>(sp => new PostgresClusterCoordinator(sp.GetRequiredService<NpgsqlDataSource>()));
                 services.AddSingleton<IClusterCoordinator>(sp => sp.GetRequiredService<PostgresClusterCoordinator>());
+                services.AddSingleton<IClusterPartitionRebalancer>(sp => sp.GetRequiredService<PostgresClusterCoordinator>());
                 services.AddSingleton<IPlacementReservationStore>(sp => sp.GetRequiredService<PostgresClusterCoordinator>());
                 services.AddSingleton<PlacementEngine>(sp => new PlacementEngine(sp.GetRequiredService<IPlacementReservationStore>()));
             }
@@ -438,6 +441,7 @@ internal static class HostWiring
             {
                 services.AddSingleton<SqliteClusterCoordinator>(_ => new SqliteClusterCoordinator(config.ConnectionString));
                 services.AddSingleton<IClusterCoordinator>(sp => sp.GetRequiredService<SqliteClusterCoordinator>());
+                services.AddSingleton<IClusterPartitionRebalancer>(sp => sp.GetRequiredService<SqliteClusterCoordinator>());
                 services.AddSingleton<IPlacementReservationStore>(sp => sp.GetRequiredService<SqliteClusterCoordinator>());
                 services.AddSingleton<PlacementEngine>(sp => new PlacementEngine(sp.GetRequiredService<IPlacementReservationStore>()));
             }
@@ -1038,40 +1042,69 @@ internal static class HostWiring
         }
     }
 
-    private sealed class InMemoryClusterCoordinator : IClusterCoordinator
+    private sealed class InMemoryClusterCoordinator : IClusterCoordinator, IClusterPartitionRebalancer
     {
-        private readonly ConcurrentDictionary<string, WorkerState> _workers = new(StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<int, PartitionOwnership> _partitions = new();
+        private readonly ConcurrentDictionary<string, (WorkerState State, long Incarnation, string? Zone, DateTimeOffset LastSeenUtc)> _workers = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<int, (PartitionOwnership Ownership, long Incarnation)> _partitions = new();
 
-        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default)
+        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default, string? zone = null)
         {
-            _workers[worker.WorkerId.Value] = WorkerState.Active;
+            string? normalizedZone = string.IsNullOrWhiteSpace(zone) ? null : zone.Trim();
+            _workers[worker.WorkerId.Value] = (WorkerState.Active, worker.Incarnation, normalizedZone, DateTimeOffset.UtcNow);
             return ValueTask.FromResult(WorkerState.Active);
         }
 
-        public ValueTask<bool> HeartbeatAsync(WorkerIdentity worker, long telemetrySequence, CancellationToken ct = default) =>
-            ValueTask.FromResult(_workers.ContainsKey(worker.WorkerId.Value));
+        public ValueTask<bool> HeartbeatAsync(WorkerIdentity worker, long telemetrySequence, CancellationToken ct = default)
+        {
+            if (!_workers.TryGetValue(worker.WorkerId.Value, out var existing) || existing.Incarnation != worker.Incarnation)
+            {
+                return ValueTask.FromResult(false);
+            }
+
+            _workers[worker.WorkerId.Value] = (existing.State, existing.Incarnation, existing.Zone, DateTimeOffset.UtcNow);
+            return ValueTask.FromResult(true);
+        }
 
         public ValueTask<PartitionOwnership?> AcquirePartitionAsync(PartitionId partitionId, WorkerIdentity candidateOwner, TimeSpan leaseDuration, CancellationToken ct = default)
         {
-            PartitionOwnership updated = _partitions.AddOrUpdate(
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var updated = _partitions.AddOrUpdate(
                 partitionId.Value,
-                _ => new PartitionOwnership(partitionId, candidateOwner.WorkerId, new OwnerEpoch(1), DateTimeOffset.UtcNow + leaseDuration, RebalancePhase.Active),
-                (_, existing) => existing.LeaseExpiresAtUtc <= DateTimeOffset.UtcNow
-                    ? new PartitionOwnership(partitionId, candidateOwner.WorkerId, existing.OwnerEpoch.Next(), DateTimeOffset.UtcNow + leaseDuration, RebalancePhase.Active)
-                    : existing);
+                _ => (new PartitionOwnership(partitionId, candidateOwner.WorkerId, new OwnerEpoch(1), now + leaseDuration, RebalancePhase.Active), candidateOwner.Incarnation),
+                (_, existing) =>
+                {
+                    if (existing.Ownership.OwnerWorkerId == candidateOwner.WorkerId &&
+                        existing.Incarnation == candidateOwner.Incarnation &&
+                        existing.Ownership.Phase == RebalancePhase.Active &&
+                        existing.Ownership.LeaseExpiresAtUtc > now)
+                    {
+                        DateTimeOffset targetLease = now + leaseDuration;
+                        DateTimeOffset effectiveLease = existing.Ownership.LeaseExpiresAtUtc >= targetLease
+                            ? existing.Ownership.LeaseExpiresAtUtc
+                            : targetLease;
+                        return (existing.Ownership with { LeaseExpiresAtUtc = effectiveLease }, existing.Incarnation);
+                    }
 
-            return ValueTask.FromResult<PartitionOwnership?>(updated.OwnerWorkerId == candidateOwner.WorkerId ? updated : null);
+                    return existing.Ownership.LeaseExpiresAtUtc <= now
+                        ? (new PartitionOwnership(partitionId, candidateOwner.WorkerId, existing.Ownership.OwnerEpoch.Next(), now + leaseDuration, RebalancePhase.Active), candidateOwner.Incarnation)
+                        : existing;
+                });
+
+            return ValueTask.FromResult<PartitionOwnership?>(
+                updated.Ownership.OwnerWorkerId == candidateOwner.WorkerId && updated.Incarnation == candidateOwner.Incarnation
+                    ? updated.Ownership
+                    : null);
         }
 
         public ValueTask<PartitionOwnership?> RenewPartitionAsync(PartitionId partitionId, WorkerIdentity currentOwner, OwnerEpoch expectedEpoch, TimeSpan leaseExtension, CancellationToken ct = default)
         {
-            if (_partitions.TryGetValue(partitionId.Value, out PartitionOwnership? existing) &&
-                existing.OwnerWorkerId == currentOwner.WorkerId &&
-                existing.OwnerEpoch == expectedEpoch)
+            if (_partitions.TryGetValue(partitionId.Value, out var existing) &&
+                existing.Ownership.OwnerWorkerId == currentOwner.WorkerId &&
+                existing.Incarnation == currentOwner.Incarnation &&
+                existing.Ownership.OwnerEpoch == expectedEpoch)
             {
-                PartitionOwnership renewed = existing with { LeaseExpiresAtUtc = DateTimeOffset.UtcNow + leaseExtension };
-                _partitions[partitionId.Value] = renewed;
+                PartitionOwnership renewed = existing.Ownership with { LeaseExpiresAtUtc = DateTimeOffset.UtcNow + leaseExtension };
+                _partitions[partitionId.Value] = (renewed, existing.Incarnation);
                 return ValueTask.FromResult<PartitionOwnership?>(renewed);
             }
 
@@ -1079,9 +1112,63 @@ internal static class HostWiring
         }
 
         public ValueTask<IReadOnlyList<PartitionOwnership>> GetPartitionsAsync(CancellationToken ct = default) =>
-            ValueTask.FromResult<IReadOnlyList<PartitionOwnership>>(_partitions.Values.OrderBy(static p => p.PartitionId.Value).ToArray());
+            ValueTask.FromResult<IReadOnlyList<PartitionOwnership>>(_partitions.Values.Select(static v => v.Ownership).OrderBy(static p => p.PartitionId.Value).ToArray());
 
         public ValueTask<bool> ReportWorkerTelemetryAsync(WorkerTelemetryReport report, CancellationToken ct = default) =>
             ValueTask.FromResult(_workers.ContainsKey(report.WorkerId.Value));
+
+        public ValueTask<ClusterRebalanceResult> RebalancePartitionsAsync(
+            int partitionCount,
+            TimeSpan leaseDuration,
+            TimeSpan workerStaleThreshold,
+            CancellationToken ct = default)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(partitionCount);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset staleCutoff = now - workerStaleThreshold;
+            ActiveWorkerCandidate[] active = _workers
+                .Where(kv => kv.Value.State == WorkerState.Active && kv.Value.LastSeenUtc >= staleCutoff)
+                .OrderBy(static kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => new ActiveWorkerCandidate(new WorkerId(kv.Key), kv.Value.Incarnation, kv.Value.Zone))
+                .ToArray();
+
+            if (active.Length == 0)
+            {
+                return ValueTask.FromResult(new ClusterRebalanceResult(
+                    0,
+                    0,
+                    partitionCount,
+                    _partitions.Values.Select(static v => v.Ownership).OrderBy(static p => p.PartitionId.Value).ToArray()));
+            }
+
+            IReadOnlyDictionary<int, ActiveWorkerCandidate> target = BoundedLoadHrwPartitionBalancer.ComputeAssignments(partitionCount, active);
+            int rebalanced = 0;
+            List<PartitionOwnership> result = new(partitionCount);
+
+            for (int p = 0; p < partitionCount; p++)
+            {
+                ActiveWorkerCandidate owner = target[p];
+                bool hasExisting = _partitions.TryGetValue(p, out var existing);
+                bool needsUpdate = !hasExisting ||
+                                   existing.Ownership.OwnerWorkerId != owner.WorkerId ||
+                                   existing.Incarnation != owner.Incarnation ||
+                                   existing.Ownership.Phase != RebalancePhase.Active ||
+                                   existing.Ownership.LeaseExpiresAtUtc <= now;
+                if (needsUpdate)
+                {
+                    OwnerEpoch nextEpoch = hasExisting ? existing.Ownership.OwnerEpoch.Next() : new OwnerEpoch(1);
+                    PartitionOwnership updated = new(new PartitionId(p), owner.WorkerId, nextEpoch, now + leaseDuration, RebalancePhase.Active);
+                    _partitions[p] = (updated, owner.Incarnation);
+                    result.Add(updated);
+                    rebalanced++;
+                }
+                else
+                {
+                    result.Add(existing.Ownership);
+                }
+            }
+
+            return ValueTask.FromResult(new ClusterRebalanceResult(rebalanced, active.Length, partitionCount, result));
+        }
     }
 }

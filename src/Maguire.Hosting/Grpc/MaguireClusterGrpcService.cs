@@ -70,10 +70,12 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             }
         }
 
+        string? zone = string.IsNullOrWhiteSpace(request.Zone) ? null : request.Zone.Trim();
         WorkerState state = await _coordinator.RegisterWorkerAsync(
             new WorkerIdentity(new WorkerId(request.WorkerId.Trim()), request.Incarnation),
             versions,
-            context.CancellationToken).ConfigureAwait(false);
+            context.CancellationToken,
+            zone).ConfigureAwait(false);
 
         return new RegisterWorkerReply
         {
@@ -221,6 +223,32 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             OwnerEpoch = renewed.OwnerEpoch.Value,
             LeaseExpiresAtUtc = renewed.LeaseExpiresAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
         };
+    }
+
+    public override async Task<ListPartitionsReply> ListPartitions(
+        ListPartitionsRequest request,
+        ServerCallContext context)
+    {
+        AuthenticateCaller(context, requireClusterWrite: false);
+
+        IReadOnlyList<PartitionOwnership> partitions = await _coordinator
+            .GetPartitionsAsync(context.CancellationToken)
+            .ConfigureAwait(false);
+
+        ListPartitionsReply reply = new();
+        foreach (PartitionOwnership p in partitions)
+        {
+            reply.Partitions.Add(new PartitionOwnershipGrpc
+            {
+                PartitionId = p.PartitionId.Value,
+                OwnerWorkerId = p.OwnerWorkerId.Value,
+                OwnerEpoch = p.OwnerEpoch.Value,
+                LeaseExpiresAtUtc = p.LeaseExpiresAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                Phase = p.Phase.ToString(),
+            });
+        }
+
+        return reply;
     }
 
     public override Task<GetCapabilitiesReply> GetCapabilities(
@@ -553,6 +581,11 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             outcome,
             context.CancellationToken).ConfigureAwait(false);
 
+        if (released)
+        {
+            _notifier?.NotifyWorkAvailable();
+        }
+
         return new ReleaseTaskGrpcReply { Released = released };
     }
 
@@ -661,6 +694,11 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
             {
                 reply.RejectedTaskIds.Add(r.TaskId.Value);
             }
+        }
+
+        if (reply.AcceptedTaskIds.Count > 0)
+        {
+            _notifier?.NotifyWorkAvailable();
         }
 
         return reply;

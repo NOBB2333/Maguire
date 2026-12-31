@@ -125,6 +125,9 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
 
         string? sourceKind = string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim();
         string? planId = string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim();
+        string? routingPolicyJson = string.IsNullOrWhiteSpace(request.RoutingPolicyJson)
+            ? null
+            : RunRoutingPolicy.Normalize(RunRoutingPolicy.TryParse(request.RoutingPolicyJson)).SerializeOrNull();
         DateTimeOffset txNow = await ReadClockTimestampAsync(conn, tx, ct).ConfigureAwait(false);
         DateTimeOffset? startedAt = request.InitialState == RunState.Running ? txNow : null;
 
@@ -133,12 +136,12 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                 state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
                 discovered_count, duplicate_count, created_at, updated_at,
-                started_at, terminal_at, source_kind, plan_id)
+                started_at, terminal_at, source_kind, plan_id, routing_policy_json)
             VALUES (
                 @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                 @state, NULL, @generation, @command_revision, @is_input_sealed, @idempotency_key,
                 0, 0, @now, @now,
-                @started_at, NULL, @source_kind, @plan_id);
+                @started_at, NULL, @source_kind, @plan_id, @routing_policy_json);
             """, conn, tx);
         cmd.Parameters.AddWithValue("@run_id", runId.Value);
         cmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
@@ -159,6 +162,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         cmd.Parameters.Add(new NpgsqlParameter("@started_at", NpgsqlDbType.TimestampTz) { Value = startedAt.HasValue ? startedAt.Value : DBNull.Value });
         cmd.Parameters.Add(new NpgsqlParameter("@source_kind", NpgsqlDbType.Text) { Value = (object?)sourceKind ?? DBNull.Value });
         cmd.Parameters.Add(new NpgsqlParameter("@plan_id", NpgsqlDbType.Text) { Value = (object?)planId ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("@routing_policy_json", NpgsqlDbType.Text) { Value = (object?)routingPolicyJson ?? DBNull.Value });
 
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         DateTimeOffset createdAt = txNow;
@@ -198,7 +202,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             startedAt,
             TerminalAtUtc: null,
             sourceKind,
-            planId);
+            planId,
+            routingPolicyJson);
     }
 
     /// <inheritdoc />
@@ -827,8 +832,11 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
 
         await EnsurePinnedPluginAllowsExternalSubmitAsync(conn, tx, run.SpiderVersion, ct).ConfigureAwait(false);
 
+        IReadOnlyList<int>? eligiblePartitions = string.IsNullOrWhiteSpace(run.RoutingPolicyJson) || _options.PartitionCount <= 1
+            ? null
+            : await ResolveEligiblePartitionsInTxAsync(conn, tx, run.RoutingPolicyJson, ct).ConfigureAwait(false);
         (List<TaskSubmissionReceipt> receipts, int dupCount) =
-            await InsertTasksWithDedupAsync(conn, tx, runId, items, taskIdPool, ct).ConfigureAwait(false);
+            await InsertTasksWithDedupAsync(conn, tx, runId, items, taskIdPool, blockIds: null, blockOrdinals: null, ct, advisoryLocksAlreadyHeld: false, eligiblePartitions).ConfigureAwait(false);
 
         int primaryPartition = _options.PartitionCount == 1
             ? 0
@@ -900,8 +908,9 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         // Canonical lock order: cluster.worker -> cluster.partition -> runtime.run -> runtime.task.
         // Refuse claiming if this worker is not Active or its incarnation has been superseded in cluster.worker (P0-1A, Q09),
         // and require an existing registration row whenever cluster authority is active (P0-2).
+        string? workerZone = null;
         await using (NpgsqlCommand workerStateCmd = new("""
-            SELECT state, incarnation
+            SELECT state, incarnation, zone
             FROM cluster.worker
             WHERE worker_id = @worker_id
             FOR SHARE;
@@ -913,6 +922,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             {
                 WorkerState workerState = (WorkerState)workerReader.GetInt32(0);
                 long registeredIncarnation = workerReader.GetInt64(1);
+                workerZone = workerReader.IsDBNull(2) ? null : workerReader.GetString(2);
                 if (workerState != WorkerState.Active || registeredIncarnation != request.Worker.Incarnation)
                 {
                     return Array.Empty<LeasedTask>();
@@ -977,7 +987,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         Dictionary<long, long> activeRunningGenerations = new();
         Dictionary<long, string> activeRunningTenants = new();
         await using (NpgsqlCommand lockRunsCmd = new("""
-            SELECT r.run_id, r.generation, r.tenant_id
+            SELECT r.run_id, r.generation, r.tenant_id, r.routing_policy_json
             FROM runtime.run r
             LEFT JOIN runtime.plugin_version pv
               ON pv.package_id = r.package_id
@@ -1014,6 +1024,12 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             await using NpgsqlDataReader runReader = await lockRunsCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await runReader.ReadAsync(ct).ConfigureAwait(false))
             {
+                string? routingPolicyJson = runReader.IsDBNull(3) ? null : runReader.GetString(3);
+                if (!RunRoutingPolicy.IsWorkerEligible(routingPolicyJson, request.Worker.WorkerId.Value, workerZone))
+                {
+                    continue;
+                }
+
                 long rid = runReader.GetInt64(0);
                 activeRunningGenerations[rid] = runReader.GetInt64(1);
                 activeRunningTenants[rid] = runReader.GetString(2);
@@ -1839,7 +1855,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 SELECT r.run_id, r.tenant_id, r.solution_id, r.spider_id, r.package_id, r.spider_version, r.content_hash,
                        r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
                        r.discovered_count, r.duplicate_count, r.created_at, r.updated_at,
-                       r.started_at, r.terminal_at, r.source_kind, r.plan_id
+                       r.started_at, r.terminal_at, r.source_kind, r.plan_id, r.routing_policy_json
                 FROM runtime.run r
                 WHERE r.run_id = ANY(@run_ids)
                 ORDER BY r.run_id ASC
@@ -2515,6 +2531,10 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
 
             foreach ((long childRunId, List<TaskSubmissionItem> children) in childBatchesByRun.OrderBy(static kv => kv.Key))
             {
+                string? childRoutingJson = runsById.TryGetValue(childRunId, out RunRecord? childRun) ? childRun.RoutingPolicyJson : null;
+                IReadOnlyList<int>? childEligiblePartitions = string.IsNullOrWhiteSpace(childRoutingJson) || _options.PartitionCount <= 1
+                    ? null
+                    : await ResolveEligiblePartitionsInTxAsync(conn, tx, childRoutingJson, ct).ConfigureAwait(false);
                 (List<TaskSubmissionReceipt> childReceipts, int dupCount) = await InsertTasksWithDedupAsync(
                     conn,
                     tx,
@@ -2524,7 +2544,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     blockIds: null,
                     blockOrdinals: null,
                     ct,
-                    advisoryLocksAlreadyHeld: true).ConfigureAwait(false);
+                    advisoryLocksAlreadyHeld: true,
+                    eligiblePartitions: childEligiblePartitions).ConfigureAwait(false);
                 int primaryPartition = _options.PartitionCount == 1
                     ? 0
                     : (int)((ulong)children[0].DedupKey.Fingerprint % (uint)_options.PartitionCount);
@@ -3099,7 +3120,8 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         IReadOnlyList<long>? blockIds,
         IReadOnlyList<long>? blockOrdinals,
         CancellationToken ct,
-        bool advisoryLocksAlreadyHeld = false)
+        bool advisoryLocksAlreadyHeld = false,
+        IReadOnlyList<int>? eligiblePartitions = null)
     {
         // Collect distinct dedup buckets once so advisory locking and existing-key probing each run in ONE round-trip.
         List<(string ScopeKey, long FpHi, long FpLo)> distinctBuckets = [];
@@ -3199,13 +3221,13 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 int nextOrdinal = maxOrdinal + 1;
                 entries.Add((canonicalCopy, newTaskId, nextOrdinal));
                 keysToInsert.Add(new PendingKeyInsert(scopeKey, fpHi, fpLo, nextOrdinal, canonicalCopy, newTaskId.Value));
-                toInsert.Add(BuildPendingTask(runId, newTaskId, item.Task, item.DedupKey.Fingerprint, blockId, blockOrdinal));
+                toInsert.Add(BuildPendingTask(runId, newTaskId, item.Task, item.DedupKey.Fingerprint, blockId, blockOrdinal, eligiblePartitions));
                 receipts.Add(new TaskSubmissionReceipt(newTaskId, item.DedupKey, AcceptedAsNew: true));
             }
             else
             {
                 GlobalTaskId newTaskId = new(taskIdPool.TakeNext());
-                toInsert.Add(BuildPendingTask(runId, newTaskId, item.Task, item.DedupKey.Fingerprint, blockId, blockOrdinal));
+                toInsert.Add(BuildPendingTask(runId, newTaskId, item.Task, item.DedupKey.Fingerprint, blockId, blockOrdinal, eligiblePartitions));
                 receipts.Add(new TaskSubmissionReceipt(newTaskId, item.DedupKey, AcceptedAsNew: true));
             }
         }
@@ -3243,11 +3265,14 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         TaskSpec spec,
         UInt128 fingerprint,
         long? blockId = null,
-        long? blockOrdinal = null)
+        long? blockOrdinal = null,
+        IReadOnlyList<int>? eligiblePartitions = null)
     {
-        int partitionId = _options.PartitionCount == 1
-            ? 0
-            : (int)((ulong)fingerprint % (uint)_options.PartitionCount);
+        int partitionId = eligiblePartitions is { Count: > 0 }
+            ? eligiblePartitions[(int)((ulong)fingerprint % (uint)eligiblePartitions.Count)]
+            : _options.PartitionCount == 1
+                ? 0
+                : (int)((ulong)fingerprint % (uint)_options.PartitionCount);
 
         DateTimeOffset? availableAt = spec.DueAtUtc?.ToUniversalTime();
         DateTimeOffset? deadlineAt = spec.DeadlineUtc?.ToUniversalTime();
@@ -4018,7 +4043,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                        r.state, r.pause_mode, r.generation, r.command_revision, r.is_input_sealed, r.idempotency_key,
                        r.discovered_count, r.duplicate_count,
                        r.created_at, r.updated_at,
-                       r.started_at, r.terminal_at, r.source_kind, r.plan_id
+                       r.started_at, r.terminal_at, r.source_kind, r.plan_id, r.routing_policy_json
                 FROM runtime.run r
                 WHERE r.run_id = @run_id
                 FOR UPDATE OF r;
@@ -4069,7 +4094,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                    (r.discovered_count + COALESCE((SELECT SUM(c.discovered_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS discovered_count,
                    (r.duplicate_count + COALESCE((SELECT SUM(c.duplicate_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS duplicate_count,
                    r.created_at, r.updated_at,
-                   r.started_at, r.terminal_at, r.source_kind, r.plan_id
+                   r.started_at, r.terminal_at, r.source_kind, r.plan_id, r.routing_policy_json
             FROM runtime.run r
             WHERE r.run_id = @run_id
             {lockClause};
@@ -4092,7 +4117,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                    (r.discovered_count + COALESCE((SELECT SUM(c.discovered_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS discovered_count,
                    (r.duplicate_count + COALESCE((SELECT SUM(c.duplicate_count) FROM runtime.run_partition_counters c WHERE c.run_id = r.run_id), 0))::BIGINT AS duplicate_count,
                    r.created_at, r.updated_at,
-                   r.started_at, r.terminal_at, r.source_kind, r.plan_id
+                   r.started_at, r.terminal_at, r.source_kind, r.plan_id, r.routing_policy_json
             FROM runtime.run r
             WHERE r.idempotency_key = @idem;
             """, conn, tx);
@@ -4122,7 +4147,70 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             reader.IsDBNull(17) ? null : reader.GetFieldValue<DateTimeOffset>(17),
             reader.IsDBNull(18) ? null : reader.GetFieldValue<DateTimeOffset>(18),
             reader.IsDBNull(19) ? null : reader.GetString(19),
-            reader.IsDBNull(20) ? null : reader.GetString(20));
+            reader.IsDBNull(20) ? null : reader.GetString(20),
+            reader.IsDBNull(21) ? null : reader.GetString(21));
+
+    private static async ValueTask<IReadOnlyList<int>> ResolveEligiblePartitionsInTxAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        string routingPolicyJson,
+        CancellationToken ct)
+    {
+        RunRoutingPolicy? policy = RunRoutingPolicy.TryParse(routingPolicyJson);
+        if (policy is null || policy.IsAutoBalanced)
+        {
+            return [];
+        }
+
+        HashSet<string> eligibleWorkerIds = new(StringComparer.Ordinal);
+        await using (NpgsqlCommand wCmd = new("""
+            SELECT worker_id, zone
+            FROM cluster.worker
+            WHERE state = @active
+            ORDER BY worker_id ASC
+            FOR SHARE;
+            """, conn, tx))
+        {
+            wCmd.Parameters.AddWithValue("@active", (int)WorkerState.Active);
+            await using NpgsqlDataReader reader = await wCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string workerId = reader.GetString(0);
+                string? zone = reader.IsDBNull(1) ? null : reader.GetString(1);
+                if (policy.IsWorkerEligible(workerId, zone))
+                {
+                    eligibleWorkerIds.Add(workerId);
+                }
+            }
+        }
+
+        if (eligibleWorkerIds.Count == 0)
+        {
+            return [];
+        }
+
+        List<int> partitions = [];
+        await using (NpgsqlCommand pCmd = new("""
+            SELECT partition_id
+            FROM cluster.partition
+            WHERE owner_id = ANY(@worker_ids)
+              AND status = 'active'
+              AND lease_until IS NOT NULL
+              AND lease_until > clock_timestamp()
+            ORDER BY partition_id ASC
+            FOR SHARE;
+            """, conn, tx))
+        {
+            pCmd.Parameters.Add(new NpgsqlParameter("@worker_ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = eligibleWorkerIds.ToArray() });
+            await using NpgsqlDataReader reader = await pCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                partitions.Add(reader.GetInt32(0));
+            }
+        }
+
+        return partitions;
+    }
 
     private static async ValueTask<long> CountActiveLeasesAsync(
         NpgsqlConnection conn,

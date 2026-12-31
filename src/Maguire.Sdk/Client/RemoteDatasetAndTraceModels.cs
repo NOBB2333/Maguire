@@ -103,7 +103,10 @@ public sealed record RemoteHttpExchangeDetail(
 public sealed record RemoteDatasetColumn(
     string Name,
     string SourceName,
-    string DataType);
+    string DataType,
+    string? Label = null,
+    string? Description = null,
+    IReadOnlyDictionary<string, string>? ValueMap = null);
 
 /// <summary>
 /// Physical database overview and aggregate dataset storage metrics returned by <c>GET /v1/datasets</c> (Schema V13).
@@ -136,7 +139,8 @@ public sealed record RemoteDatasetRegistryEntry(
     long TotalSizeBytes = 0,
     long TableSizeBytes = 0,
     long IndexSizeBytes = 0,
-    int ColumnCount = 0);
+    int ColumnCount = 0,
+    string? Description = null);
 
 /// <summary>
 /// Envelope returned by <c>GET /v1/datasets</c> containing database overview metadata and registered tables (Schema V13).
@@ -154,7 +158,9 @@ public sealed record RemoteDatasetDictionaryColumn(
     string DataType,
     string Category,
     bool Nullable,
-    string Description);
+    string Description,
+    string? Label = null,
+    IReadOnlyDictionary<string, string>? ValueMap = null);
 
 /// <summary>
 /// Single physical table descriptor inside a data dictionary export returned by <c>GET /v1/datasets/dictionary</c>.
@@ -174,7 +180,8 @@ public sealed record RemoteDatasetDictionaryTable(
     string? LatestRunId,
     DateTimeOffset? LatestCollectedAtUtc,
     DateTimeOffset UpdatedAtUtc,
-    IReadOnlyList<RemoteDatasetDictionaryColumn> Columns);
+    IReadOnlyList<RemoteDatasetDictionaryColumn> Columns,
+    string? Description = null);
 
 /// <summary>
 /// Filter scope echoed inside <c>GET /v1/datasets/dictionary?format=json</c>.
@@ -217,4 +224,35 @@ public sealed record RemoteDatasetRecordsPage(
     string? SpiderId,
     IReadOnlyList<RemoteDatasetColumn> Columns,
     long TotalCount,
-    IReadOnlyList<RemoteDatasetRecordItem> Items);
+    IReadOnlyList<RemoteDatasetRecordItem> Items,
+    string? DisplayName = null,
+    string? Description = null);
+
+/// <summary>
+/// Single embedded documentation asset entry returned by <c>GET /v1/spiders/{packageId}/versions/{version}/docs</c>.
+/// </summary>
+public sealed record RemotePackageDocFile(
+    string Path,
+    string Title,
+    string Kind,
+    string ContentType,
+    long SizeBytes);
+
+/// <summary>
+/// Documentation index returned by <c>GET /v1/spiders/{packageId}/versions/{version}/docs</c>.
+/// </summary>
+public sealed record RemotePackageDocsResponse(
+    string PackageId,
+    string Version,
+    bool HasDocumentation,
+    string Root,
+    string? Entry,
+    IReadOnlyList<RemotePackageDocFile> Files);
+
+/// <summary>
+/// Binary/text payload returned by <c>GET /v1/spiders/{packageId}/versions/{version}/docs/file</c>.
+/// </summary>
+public sealed record RemotePackageDocFileContent(
+    string Path,
+    string ContentType,
+    byte[] Bytes);

@@ -6,7 +6,10 @@ namespace Maguire.Abstractions.Ports;
 public sealed record DatasetColumnInfo(
     string Name,
     string SourceName,
-    string DataType);
+    string DataType,
+    string? Label = null,
+    string? Description = null,
+    IReadOnlyDictionary<string, string>? ValueMap = null);
 
 /// <summary>
 /// Registry entry stored in <c>runtime.dataset_registry</c> describing a per-schema physical dataset table (Schema V13).
@@ -25,7 +28,8 @@ public sealed record DatasetRegistryEntry(
     string? PackageId = null,
     long TotalSizeBytes = 0,
     long TableSizeBytes = 0,
-    long IndexSizeBytes = 0);
+    long IndexSizeBytes = 0,
+    string? Description = null);
 
 /// <summary>
 /// Physical database overview and aggregate dataset storage metrics (Schema V13).
@@ -76,7 +80,9 @@ public sealed record DatasetRecordPage(
     string? SpiderId,
     IReadOnlyList<DatasetColumnInfo> Columns,
     long TotalCount,
-    IReadOnlyList<DatasetRecordItem> Items);
+    IReadOnlyList<DatasetRecordItem> Items,
+    string? DisplayName = null,
+    string? Description = null);
 
 /// <summary>
 /// Port for inspecting, querying, streaming, and backfilling per-schema physical dataset tables (Schema V13).
@@ -136,4 +142,15 @@ public interface IDatasetStore
     /// and updates <c>runtime.dataset_registry</c>. Returns the number of rows processed.
     /// </summary>
     ValueTask<long> BackfillFromResultsAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// Applies human-readable table and column comments (e.g., PostgreSQL <c>COMMENT ON TABLE/COLUMN</c>)
+    /// so database clients display localized metadata and enum value hints.
+    /// Default implementation is a no-op for storage engines without comment DDL.
+    /// </summary>
+    ValueTask ApplyCommentsAsync(
+        string tableName,
+        string? tableComment,
+        IReadOnlyDictionary<string, string>? columnComments,
+        CancellationToken ct = default) => ValueTask.CompletedTask;
 }

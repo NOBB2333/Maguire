@@ -1,6 +1,6 @@
 # Maguire.Framework 中文文档导航（DOC-Maguire）
 
-> **适用版本**：`.NET 11`（`net11.0` / `C# 15.0`）｜**Schema 基线**：`V13`｜**SDK 版本**：`Maguire.Sdk 1.1.1`｜**工程规模**：`Maguire.Framework.slnx`（固定 30 个工程）  
+> **适用版本**：`.NET 11`（`net11.0` / `C# 15.0`）｜**Schema 基线**：`V14`｜**SDK 版本**：`Maguire.Sdk 1.1.1`｜**工程规模**：`Maguire.Framework.slnx`（固定 30 个工程）  
 > 本目录面向需要**快速上手运行、编写 `.spider` 爬虫包、二次开发框架内核、以及生产部署与排障**的工程师。原始规范与 ADR 档案仍保留在 `docs/` 下作为设计真值台账。
 
 ---
@@ -10,9 +10,10 @@
 | 文档 | 内容摘要 | 推荐对象 |
 |---|---|---|
 | [01-QUICKSTART.md](./01-QUICKSTART.md) | 5 分钟跑起 `Maguire.Host`（SQLite 与 PostgreSQL 16 两种模式）、核心环境变量、构建并安装示例 `.spider` 包（`weather-forecast`、`gold-quote`、`fx-rates`）、触发第一次运行与查看结果 | 所有人（首次接触必读） |
-| [02-ARCHITECTURE-AND-RUNTIME.md](./02-ARCHITECTURE-AND-RUNTIME.md) | 统一式 Runtime 架构详解：Controller / Coordinator / Worker 角色、HRW 一致性分片与 Epoch 栅栏、Frontier 漏斗与 XxHash128 精确去重、ALC 可回收热插拔与卸载诊断、九维非叠加配额与五阶段资源预算、CAS 安全资产、双阶段 Inbox 与 Outbox、Schema V13（按 Schema 物理数据集表 `datasets.tbl_*` 与统一全量 HTTP/HTTPS 抓包 `runtime.http_exchange`） | 框架开发者 / 架构师 / SRE |
+| [02-ARCHITECTURE-AND-RUNTIME.md](./02-ARCHITECTURE-AND-RUNTIME.md) | 统一式 Runtime 架构详解：Controller / Coordinator / Worker 角色、有界负载 HRW 一致性分片自动均衡与 Epoch 栅栏、`Zone` / `PinnedWorkers` 运行级热迁移路由、Frontier 漏斗与 XxHash128 精确去重、ALC 可回收热插拔与卸载诊断、九维非叠加配额与五阶段资源预算、CAS 安全资产、双阶段 Inbox 与 Outbox、Schema V14（物理数据集表 `datasets.tbl_*`、全量抓包 `runtime.http_exchange` 与 `routing_policy_json`） | 框架开发者 / 架构师 / SRE |
 | [03-SPIDER-SDK-GUIDE.md](./03-SPIDER-SDK-GUIDE.md) | 基于真实示例工程（`weather-forecast`、`gold-quote`、`fx-rates`）及独立爬虫工程（`Maguire.Spiders.Gaokao/`）编写爬虫包：工程结构、`Maguire.Sdk 1.1.1` 与源生成器、`schemas/config.json` 与在线运行入参、`[SpiderOperation]`、`Http`/`Playwright`/`FileDownload` 传输、错误处理与重试、打包 `.spider`（`Maguire.Host.dll pack`）、安装/激活/排空/卸载、Fake-IP TUN 与 `--allow-loopback` 常见坑 | 爬虫作者 / 业务研发 |
-| [04-HOST-API-AND-OPS.md](./04-HOST-API-AND-OPS.md) | `Maguire.Host` 完整 CLI 子命令与启动参数表（含 `HttpTrace` 抓包参数）、认证与 20 个 Scope（含 `results:read` 与 Schema V12 归属表保护）、控制面 REST/gRPC 路由速查表（含 `/v1/datasets`、物理数据字典导出、`/v1/runs/{runId}/requests` 与 `WriteHttpExchanges`）、SSE 事件流与断点续传、Prometheus `_bucket` 指标、故障排查清单 | 运维 SRE / 平台接入方 |
+| [04-HOST-API-AND-OPS.md](./04-HOST-API-AND-OPS.md) | `Maguire.Host` 完整 CLI 子命令与启动参数表（含 `HttpTrace` 抓包与空闲退避参数）、认证与 20 个 Scope（含 `results:read` 与 Schema V12 归属表保护）、控制面 REST/gRPC 路由速查表（含 `/v1/datasets`、物理数据字典导出、`/v1/runs/{runId}/requests`、包内 `docs/` 接口与 `WriteHttpExchanges`）、SSE 事件流与断点续传、Prometheus `_bucket` 指标、故障排查清单 | 运维 SRE / 平台接入方 |
+| **[05-AI-AGENT-PLAYBOOK.md](./05-AI-AGENT-PLAYBOOK.md)** | **AI Agent 标准化操作手册**：关键路径索引表、从零开发/注释/`schemas/config.json` + `schemas/datasets.json` + `docs/`（禁 `.svg`）/打包/激活 `.spider`、HTTP API (`5080`) 发现与抓包排障、分布式多机部署命令模板（Coordinator vs 远端纯 Worker）、常见踩坑红线 | AI Agent / 研发 / 运维 |
 
 ---
 
@@ -24,7 +25,7 @@
 3. [04-HOST-API-AND-OPS.md](./04-HOST-API-AND-OPS.md)（按需查阅）— 使用 `/v1/dev/sessions` 远程开发会话、`/v1/runs/{id}/events` SSE 观察实时日志与进度。
 
 ### 2. 框架开发者（改内核、扩展存储/传输适配器、集成控制面）
-1. [02-ARCHITECTURE-AND-RUNTIME.md](./02-ARCHITECTURE-AND-RUNTIME.md) — 掌握权威状态、分片栅栏、九维非叠加配额、双阶段 Inbox 与 Schema V13 约束。
+1. [02-ARCHITECTURE-AND-RUNTIME.md](./02-ARCHITECTURE-AND-RUNTIME.md) — 掌握权威状态、分片栅栏、九维非叠加配额、双阶段 Inbox 与 Schema V14 约束。
 2. [03-SPIDER-SDK-GUIDE.md](./03-SPIDER-SDK-GUIDE.md) — 理解源生成器 `Maguire.Generators` 与 `CollectibleAlcPluginLoader` 对插件程序集的边界要求。
 3. [04-HOST-API-AND-OPS.md](./04-HOST-API-AND-OPS.md) — 核对 REST/gRPC 契约、权限 Scope、归属表 fail-closed 逻辑。
 4. 深入设计规范时再查阅上级目录的 [README.md](../README.md) 与 `docs/architecture/TECHNICAL-SPEC.md`。
@@ -38,6 +39,7 @@
 
 ## 三、与 `Maguire.Platform` 的关系
 
-- **`Maguire.Framework`**（本仓库）：纯运行时底座，提供分布式调度、任务 Frontier、插件热插拔、传输引擎、CAS 资产、Outbox/Inbox 与 `/v1` 控制面（REST + SSE + gRPC + OpenAPI + Prometheus）。
-- **`Maguire.Platform`**（独立平台仓库）：基于 `XiHan.BasicApp` 干净企业底座与 Tier-3 `XiHan.BasicApp.Maguire` 模块构建的可视化管控台与 B2B 数据商业交付平台，包含 **工作台 / 数据采集 / 开放服务 / 系统运维** 4 分组 16 个页面，通过 HTTP/JSON 联邦连接一个或多个 `Maguire.Host` 实例。
-- 示例爬虫源码位于 `Maguire.Platform/samples/`，本文档的 SDK 指南与快速开始直接引用这些真实源码和构建出的 `.spider` 包。
+- **`Maguire.Framework`**（本仓库）：纯运行时底座，提供分布式调度、任务 Frontier、插件热插拔、传输引擎、CAS 资产、Outbox/Inbox、空闲自适应退避与 `/v1` 控制面（REST + SSE + gRPC + OpenAPI + Prometheus）。
+  - **分布式生产部署只需按角色拆分**：控制调度主节点运行 `Maguire.Host --role Coordinator`（或 `--role All`），**远端采集 Worker 服务器仅需部署 `Maguire.Host --role Worker`（无需部署 `Maguire.Platform`）**，通过 `--coordinator-grpc` 接入主节点即可横向扩容。
+- **`Maguire.Platform`**（独立平台仓库）：基于 `XiHan.BasicApp` 企业底座与 Tier-3 `XiHan.BasicApp.Maguire` 模块构建的可视化管控台与 B2B 数据商业交付平台，包含 **11 个精简页面**（顶层 `运行总览` + 数据采集 4 项 / 开放服务 3 项 / 系统运维 3 项），**全网只需集中部署 1 套**，通过 HTTP/SSE 联邦纳管 1 个或多个 `Maguire.Host` 集群。
+- 内置示例爬虫位于 `Maguire.Platform/samples/`（`weather-forecast@1.1.2`、`gold-quote@1.1.2`、`fx-rates@1.1.2` 及 1 分钟 24 城监控演示包 `global-pulse@1.0.1`）；独立高考爬虫包位于仓库外同级目录 `Maguire.Spiders.Gaokao/`（当前 `v1.1.1`，140 详情字段 + 46 摘要字段全量审计入库）。

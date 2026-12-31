@@ -17,6 +17,7 @@ namespace Maguire.Abstractions.Ports;
 /// <param name="IdempotencyKey">Optional caller idempotency key for safe create retries.</param>
 /// <param name="SourceKind">Optional origin classification (e.g., <c>"Cli"</c>, <c>"Platform"</c>, <c>"Invoke"</c>, <c>"Plan"</c>, <c>"ManualPlan"</c>, <c>"External"</c>).</param>
 /// <param name="PlanId">Optional owning schedule plan identifier when triggered from a plan.</param>
+/// <param name="RoutingPolicyJson">Optional serialized <see cref="RunRoutingPolicy"/> JSON constraining eligible workers.</param>
 public sealed record CreateRunRequest(
     TenantId TenantId,
     SolutionId SolutionId,
@@ -27,7 +28,8 @@ public sealed record CreateRunRequest(
     RunState InitialState = RunState.Running,
     string? IdempotencyKey = null,
     string? SourceKind = null,
-    string? PlanId = null);
+    string? PlanId = null,
+    string? RoutingPolicyJson = null);
 
 /// <summary>
 /// Authoritative durable projection of a Run record.
@@ -51,6 +53,7 @@ public sealed record CreateRunRequest(
 /// <param name="TerminalAtUtc">UTC timestamp when Run entered its current terminal state (<see langword="null"/> if active or reopened via replay).</param>
 /// <param name="SourceKind">Optional origin classification (<see langword="null"/> on legacy rows).</param>
 /// <param name="PlanId">Optional owning schedule plan identifier (<see langword="null"/> when not plan-triggered).</param>
+/// <param name="RoutingPolicyJson">Optional serialized <see cref="RunRoutingPolicy"/> JSON constraining eligible workers.</param>
 public sealed record RunRecord(
     RunId RunId,
     TenantId TenantId,
@@ -70,7 +73,8 @@ public sealed record RunRecord(
     DateTimeOffset? StartedAtUtc = null,
     DateTimeOffset? TerminalAtUtc = null,
     string? SourceKind = null,
-    string? PlanId = null);
+    string? PlanId = null,
+    string? RoutingPolicyJson = null);
 
 /// <summary>
 /// Authoritative result of requesting or polling a Run pause barrier (<c>TECHNICAL-SPEC.md</c> §5.1).

@@ -98,6 +98,9 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             string? idem = string.IsNullOrWhiteSpace(request.IdempotencyKey) ? null : request.IdempotencyKey.Trim();
             string? sourceKind = string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim();
             string? planId = string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim();
+            string? routingPolicyJson = string.IsNullOrWhiteSpace(request.RoutingPolicyJson)
+                ? null
+                : RunRoutingPolicy.Normalize(RunRoutingPolicy.TryParse(request.RoutingPolicyJson)).SerializeOrNull();
             DateTimeOffset? startedAt = request.InitialState == RunState.Running ? now : null;
 
             await using (SqliteCommand cmd = conn.CreateCommand())
@@ -108,12 +111,12 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                         run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                         state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
                         discovered_count, duplicate_count, created_at_utc, updated_at_utc,
-                        started_at, terminal_at, source_kind, plan_id)
+                        started_at, terminal_at, source_kind, plan_id, routing_policy_json)
                     VALUES (
                         @run_id, @tenant_id, @solution_id, @spider_id, @package_id, @spider_version, @content_hash,
                         @state, NULL, @generation, @command_revision, @is_input_sealed, @idempotency_key,
                         0, 0, @now, @now,
-                        @started_at, NULL, @source_kind, @plan_id);
+                        @started_at, NULL, @source_kind, @plan_id, @routing_policy_json);
                     """;
                 cmd.Parameters.AddWithValue("@run_id", runId.Value);
                 cmd.Parameters.AddWithValue("@tenant_id", request.TenantId.Value);
@@ -131,6 +134,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 cmd.Parameters.AddWithValue("@started_at", startedAt.HasValue ? nowIso : DBNull.Value);
                 cmd.Parameters.AddWithValue("@source_kind", (object?)sourceKind ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@plan_id", (object?)planId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@routing_policy_json", (object?)routingPolicyJson ?? DBNull.Value);
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
@@ -171,7 +175,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                 startedAt,
                 TerminalAtUtc: null,
                 sourceKind,
-                planId);
+                planId,
+                routingPolicyJson);
         }
         finally
         {
@@ -896,8 +901,11 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             await EnsurePinnedPluginAllowsExternalSubmitAsync(conn, tx, run.SpiderVersion, ct).ConfigureAwait(false);
 
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
+            IReadOnlyList<int>? eligiblePartitions = string.IsNullOrWhiteSpace(run.RoutingPolicyJson) || _options.PartitionCount <= 1
+                ? null
+                : await ResolveEligiblePartitionsInTxAsync(conn, tx, run.RoutingPolicyJson, now, ct).ConfigureAwait(false);
             (List<TaskSubmissionReceipt> receipts, int newCount, int dupCount) =
-                await InsertTasksWithDedupAsync(conn, tx, runId, items, now, ct).ConfigureAwait(false);
+                await InsertTasksWithDedupAsync(conn, tx, runId, items, blockIds: null, blockOrdinals: null, now, ct, eligiblePartitions).ConfigureAwait(false);
 
             await IncrementRunCountersAsync(conn, tx, runId, items.Count, dupCount, now, ct).ConfigureAwait(false);
             await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -933,16 +941,18 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             await using SqliteTransaction tx = conn.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
 
             // Refuse claiming if this worker is not Active or its incarnation has been superseded in cluster_worker (P0-1A, Q09).
+            string? workerZone = null;
             await using (SqliteCommand workerStateCmd = conn.CreateCommand())
             {
                 workerStateCmd.Transaction = tx;
-                workerStateCmd.CommandText = "SELECT state, incarnation FROM cluster_worker WHERE worker_id = @worker_id;";
+                workerStateCmd.CommandText = "SELECT state, incarnation, zone FROM cluster_worker WHERE worker_id = @worker_id;";
                 workerStateCmd.Parameters.AddWithValue("@worker_id", request.Worker.WorkerId.Value);
                 await using SqliteDataReader workerReader = await workerStateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 if (await workerReader.ReadAsync(ct).ConfigureAwait(false))
                 {
                     WorkerState workerState = (WorkerState)workerReader.GetInt32(0);
                     long registeredIncarnation = workerReader.GetInt64(1);
+                    workerZone = workerReader.IsDBNull(2) ? null : workerReader.GetString(2);
                     if (workerState != WorkerState.Active || registeredIncarnation != request.Worker.Incarnation)
                     {
                         await workerReader.CloseAsync().ConfigureAwait(false);
@@ -951,6 +961,36 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                     }
                 }
             }
+
+            // Filter out Running runs whose routing policy excludes this worker/zone.
+            List<long> excludedRunIds = [];
+            await using (SqliteCommand routingCmd = conn.CreateCommand())
+            {
+                routingCmd.Transaction = tx;
+                routingCmd.CommandText = """
+                    SELECT run_id, routing_policy_json
+                    FROM runtime_run
+                    WHERE state = @run_running
+                      AND routing_policy_json IS NOT NULL
+                      AND (@filter_run_id IS NULL OR run_id = @filter_run_id);
+                    """;
+                routingCmd.Parameters.AddWithValue("@run_running", (int)RunState.Running);
+                routingCmd.Parameters.AddWithValue("@filter_run_id", request.RunId.HasValue ? request.RunId.Value.Value : DBNull.Value);
+                await using SqliteDataReader routingReader = await routingCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await routingReader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    long rid = routingReader.GetInt64(0);
+                    string policyJson = routingReader.GetString(1);
+                    if (!RunRoutingPolicy.IsWorkerEligible(policyJson, request.Worker.WorkerId.Value, workerZone))
+                    {
+                        excludedRunIds.Add(rid);
+                    }
+                }
+            }
+
+            string? excludedRunClause = excludedRunIds.Count > 0
+                ? $"AND t.run_id NOT IN ({string.Join(',', excludedRunIds.Select(static id => id.ToString(CultureInfo.InvariantCulture)))})"
+                : null;
 
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
             long nowMs = now.ToUnixTimeMilliseconds();
@@ -1007,6 +1047,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                           AND r.state = @run_running
                           AND (@filter_run_id IS NULL OR t.run_id = @filter_run_id)
                           AND (pv.lifecycle_state IS NULL OR pv.lifecycle_state IN (@plugin_active, @plugin_draining))
+                          {excludedRunClause}
                           {kindFilterClause}
                           {pluginFilterClause}
                     )
@@ -1923,7 +1964,10 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                     childSubmissions.Add(new TaskSubmissionItem(assetTaskSpec, key));
                 }
 
-                (_, _, int dupCount) = await InsertTasksWithDedupAsync(conn, tx, task.RunId, childSubmissions, now, ct)
+                IReadOnlyList<int>? childEligiblePartitions = string.IsNullOrWhiteSpace(run.RoutingPolicyJson) || _options.PartitionCount <= 1
+                    ? null
+                    : await ResolveEligiblePartitionsInTxAsync(conn, tx, run.RoutingPolicyJson, now, ct).ConfigureAwait(false);
+                (_, _, int dupCount) = await InsertTasksWithDedupAsync(conn, tx, task.RunId, childSubmissions, blockIds: null, blockOrdinals: null, now, ct, childEligiblePartitions)
                     .ConfigureAwait(false);
                 await IncrementRunCountersAsync(conn, tx, task.RunId, childSubmissions.Count, dupCount, now, ct)
                     .ConfigureAwait(false);
@@ -2113,7 +2157,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         IReadOnlyList<long>? blockIds,
         IReadOnlyList<long>? blockOrdinals,
         DateTimeOffset now,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<int>? eligiblePartitions = null)
     {
         List<TaskSubmissionReceipt> receipts = new(items.Count);
         int newCount = 0;
@@ -2167,7 +2212,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
                     await idxCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 }
 
-                await InsertTaskRowAsync(conn, tx, runId, newTaskId, item.Task, item.DedupKey.Fingerprint, now, nowIso, blockId, blockOrdinal, ct).ConfigureAwait(false);
+                await InsertTaskRowAsync(conn, tx, runId, newTaskId, item.Task, item.DedupKey.Fingerprint, now, nowIso, blockId, blockOrdinal, ct, eligiblePartitions).ConfigureAwait(false);
                 newCount++;
                 receipts.Add(new TaskSubmissionReceipt(newTaskId, item.DedupKey, AcceptedAsNew: true));
             }
@@ -2175,7 +2220,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             {
                 IdRange allocated = await AllocateBlockInTxAsync(conn, tx, "task", 1, ct).ConfigureAwait(false);
                 GlobalTaskId newTaskId = new(allocated.StartInclusive);
-                await InsertTaskRowAsync(conn, tx, runId, newTaskId, item.Task, item.DedupKey.Fingerprint, now, nowIso, blockId, blockOrdinal, ct).ConfigureAwait(false);
+                await InsertTaskRowAsync(conn, tx, runId, newTaskId, item.Task, item.DedupKey.Fingerprint, now, nowIso, blockId, blockOrdinal, ct, eligiblePartitions).ConfigureAwait(false);
                 newCount++;
                 receipts.Add(new TaskSubmissionReceipt(newTaskId, item.DedupKey, AcceptedAsNew: true));
             }
@@ -2195,11 +2240,14 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         string nowIso,
         long? blockId,
         long? blockOrdinal,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<int>? eligiblePartitions = null)
     {
-        int partitionId = _options.PartitionCount == 1
-            ? 0
-            : (int)((ulong)fingerprint % (uint)_options.PartitionCount);
+        int partitionId = eligiblePartitions is { Count: > 0 }
+            ? eligiblePartitions[(int)((ulong)fingerprint % (uint)eligiblePartitions.Count)]
+            : _options.PartitionCount == 1
+                ? 0
+                : (int)((ulong)fingerprint % (uint)_options.PartitionCount);
 
         long availableAtMs = (spec.DueAtUtc ?? now).ToUnixTimeMilliseconds();
         long? deadlineAtMs = spec.DeadlineUtc?.ToUnixTimeMilliseconds();
@@ -2665,7 +2713,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
                    discovered_count, duplicate_count, created_at_utc, updated_at_utc,
-                   started_at, terminal_at, source_kind, plan_id
+                   started_at, terminal_at, source_kind, plan_id, routing_policy_json
             FROM runtime_run
             WHERE run_id = @run_id;
             """;
@@ -2687,7 +2735,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             SELECT run_id, tenant_id, solution_id, spider_id, package_id, spider_version, content_hash,
                    state, pause_mode, generation, command_revision, is_input_sealed, idempotency_key,
                    discovered_count, duplicate_count, created_at_utc, updated_at_utc,
-                   started_at, terminal_at, source_kind, plan_id
+                   started_at, terminal_at, source_kind, plan_id, routing_policy_json
             FROM runtime_run
             WHERE idempotency_key = @idem;
             """;
@@ -2717,7 +2765,69 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             reader.IsDBNull(17) ? null : ParseIso(reader.GetString(17)),
             reader.IsDBNull(18) ? null : ParseIso(reader.GetString(18)),
             reader.IsDBNull(19) ? null : reader.GetString(19),
-            reader.IsDBNull(20) ? null : reader.GetString(20));
+            reader.IsDBNull(20) ? null : reader.GetString(20),
+            reader.IsDBNull(21) ? null : reader.GetString(21));
+
+    private static async ValueTask<IReadOnlyList<int>> ResolveEligiblePartitionsInTxAsync(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string routingPolicyJson,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        RunRoutingPolicy? policy = RunRoutingPolicy.TryParse(routingPolicyJson);
+        if (policy is null || policy.IsAutoBalanced)
+        {
+            return [];
+        }
+
+        HashSet<string> eligibleWorkerIds = new(StringComparer.Ordinal);
+        await using (SqliteCommand wCmd = conn.CreateCommand())
+        {
+            wCmd.Transaction = tx;
+            wCmd.CommandText = "SELECT worker_id, zone FROM cluster_worker WHERE state = @active ORDER BY worker_id ASC;";
+            wCmd.Parameters.AddWithValue("@active", (int)WorkerState.Active);
+            await using SqliteDataReader reader = await wCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string workerId = reader.GetString(0);
+                string? zone = reader.IsDBNull(1) ? null : reader.GetString(1);
+                if (policy.IsWorkerEligible(workerId, zone))
+                {
+                    eligibleWorkerIds.Add(workerId);
+                }
+            }
+        }
+
+        if (eligibleWorkerIds.Count == 0)
+        {
+            return [];
+        }
+
+        List<int> partitions = [];
+        await using (SqliteCommand pCmd = conn.CreateCommand())
+        {
+            pCmd.Transaction = tx;
+            pCmd.CommandText = "SELECT partition_id, owner_id, lease_until_utc, status FROM cluster_partition ORDER BY partition_id ASC;";
+            await using SqliteDataReader reader = await pCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string? ownerId = reader.IsDBNull(1) ? null : reader.GetString(1);
+                string? leaseIso = reader.IsDBNull(2) ? null : reader.GetString(2);
+                string status = reader.GetString(3);
+                if (ownerId is not null &&
+                    eligibleWorkerIds.Contains(ownerId) &&
+                    string.Equals(status, "active", StringComparison.Ordinal) &&
+                    !string.IsNullOrWhiteSpace(leaseIso) &&
+                    ParseIso(leaseIso) > nowUtc)
+                {
+                    partitions.Add(reader.GetInt32(0));
+                }
+            }
+        }
+
+        return partitions;
+    }
 
     private static async ValueTask<long> CountActiveLeasesAsync(
         SqliteConnection conn,

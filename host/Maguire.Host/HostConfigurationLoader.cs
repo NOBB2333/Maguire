@@ -254,6 +254,7 @@ internal static partial class HostConfigurationLoader
 
         string workerId = ResolveValue(p.Get("worker-id"), "MAGUIRE_WORKER_ID", "WorkerId")
             ?? $"worker-{Environment.MachineName}";
+        string? workerZone = ResolveValue(p.Get("zone"), "MAGUIRE_WORKER_ZONE", "WorkerZone");
         long incarnation = ResolveLong("incarnation", "MAGUIRE_WORKER_INCARNATION", "WorkerIncarnation", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         int concurrency = ResolveInt("concurrency", "MAGUIRE_WORKER_CONCURRENCY", "WorkerConcurrency", 8);
 
@@ -459,7 +460,8 @@ internal static partial class HostConfigurationLoader
             messaging,
             allowedArtifactRoots,
             requirePersistentMasterKey,
-            httpTraceOptions);
+            httpTraceOptions,
+            workerZone);
     }
 
     internal static string ExpandPlaceholders(string raw, Func<string, string?> getEnv)

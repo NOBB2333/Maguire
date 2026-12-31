@@ -88,7 +88,8 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
     public async ValueTask<WorkerState> RegisterWorkerAsync(
         WorkerIdentity worker,
         IReadOnlyList<SpiderVersionId> pluginVersions,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? zone = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(pluginVersions);
@@ -97,6 +98,7 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
         {
             WorkerId = worker.WorkerId.Value,
             Incarnation = worker.Incarnation,
+            Zone = string.IsNullOrWhiteSpace(zone) ? string.Empty : zone.Trim(),
         };
         foreach (SpiderVersionId version in pluginVersions)
         {
@@ -245,8 +247,41 @@ public sealed class GrpcClusterClient : IClusterCoordinator, IAsyncDisposable, I
     }
 
     /// <inheritdoc />
-    public ValueTask<IReadOnlyList<PartitionOwnership>> GetPartitionsAsync(CancellationToken ct = default) =>
-        throw new NotSupportedException("Partition inventory listing is exposed via the Open Control API, not the worker gRPC client.");
+    public async ValueTask<IReadOnlyList<PartitionOwnership>> GetPartitionsAsync(CancellationToken ct = default)
+    {
+        ListPartitionsReply reply = await _client
+            .ListPartitionsAsync(new ListPartitionsRequest(), CreateMetadata(), cancellationToken: ct)
+            .ResponseAsync
+            .ConfigureAwait(false);
+
+        if (reply.Partitions.Count == 0)
+        {
+            return [];
+        }
+
+        List<PartitionOwnership> results = new(reply.Partitions.Count);
+        foreach (PartitionOwnershipGrpc p in reply.Partitions)
+        {
+            DateTimeOffset expiresAt = DateTimeOffset.TryParse(
+                p.LeaseExpiresAtUtc,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind,
+                out DateTimeOffset parsed)
+                ? parsed
+                : DateTimeOffset.MinValue;
+            RebalancePhase phase = Enum.TryParse<RebalancePhase>(p.Phase, ignoreCase: true, out RebalancePhase parsedPhase)
+                ? parsedPhase
+                : RebalancePhase.Active;
+            results.Add(new PartitionOwnership(
+                new PartitionId(p.PartitionId),
+                new WorkerId(p.OwnerWorkerId),
+                new OwnerEpoch(p.OwnerEpoch),
+                expiresAt,
+                phase));
+        }
+
+        return results;
+    }
 
     /// <summary>
     /// Pulls leased tasks from the coordinator over gRPC (<c>PullTasks</c>), optionally enforcing partition epoch fencing.

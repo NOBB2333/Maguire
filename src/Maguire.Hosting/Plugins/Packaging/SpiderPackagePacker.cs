@@ -125,6 +125,8 @@ public static class SpiderPackagePacker
             }
         }
 
+        SpiderPackageMetadataProvider.ValidateDeclaredMetadata(rootFull, manifest);
+
         foreach (string dir in Directory.EnumerateDirectories(rootFull, "*", SearchOption.AllDirectories))
         {
             SpiderPackagePathValidator.EnsureNoSymlinkEscape(rootFull, dir);

@@ -12,7 +12,7 @@ public static class PostgresDatabaseMigrator
     /// <summary>
     /// Current schema migration version applied by this migrator.
     /// </summary>
-    public const int CurrentSchemaVersion = 13;
+    public const int CurrentSchemaVersion = 14;
 
     /// <summary>
     /// Applies idempotent multi-schema DDL migrations using <paramref name="connectionString"/>.
@@ -921,8 +921,12 @@ public static class PostgresDatabaseMigrator
             ON CONFLICT (subscription_id) DO NOTHING;
 
             INSERT INTO runtime.schema_migrations (version)
-            VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13)
+            VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14)
             ON CONFLICT (version) DO NOTHING;
+
+            -- Schema V14: Run-level distributed worker routing policy (AutoBalanced / Zone / PinnedWorkers).
+            ALTER TABLE runtime.run
+                ADD COLUMN IF NOT EXISTS routing_policy_json TEXT NULL;
 
             -- Schema V13: per-schema physical dataset tables (`datasets` schema), dataset registry,
             -- result provenance columns, and unified full HTTP/HTTPS exchange trace table.
@@ -1062,6 +1066,11 @@ public static class PostgresDatabaseMigrator
                     SELECT 1 FROM pg_attribute
                     WHERE attrelid = to_regclass('cluster.resource_policy')
                       AND attname = 'is_inherited_default' AND NOT attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('runtime.run')
+                      AND attname = 'routing_policy_json' AND NOT attisdropped
                 );
             """;
 

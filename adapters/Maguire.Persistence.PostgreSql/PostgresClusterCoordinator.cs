@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Lifecycle;
+using Maguire.Abstractions.Models;
 using Maguire.Abstractions.Observability;
 using Maguire.Abstractions.Ports;
 using Npgsql;
@@ -14,7 +15,7 @@ namespace Maguire.Persistence.PostgreSql;
 /// Enforces monotonic <see cref="OwnerEpoch"/> fencing, atomic partition lease acquisition/renewal,
 /// durable <c>cluster.rebalance</c> journal transitions, and versioned <c>cluster.route_manifest</c> updates.
 /// </summary>
-public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRebalanceStore, IPlacementReservationStore, IAsyncDisposable
+public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterPartitionRebalancer, IClusterRebalanceStore, IPlacementReservationStore, IAsyncDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -57,9 +58,11 @@ public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRe
     public async ValueTask<WorkerState> RegisterWorkerAsync(
         WorkerIdentity worker,
         IReadOnlyList<SpiderVersionId> pluginVersions,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? zone = null)
     {
         ArgumentNullException.ThrowIfNull(pluginVersions);
+        string? normalizedZone = string.IsNullOrWhiteSpace(zone) ? null : zone.Trim();
 
         string versionsJson = JsonSerializer.Serialize(
             pluginVersions.Select(static v => v.ToString()).ToArray(),
@@ -90,10 +93,11 @@ public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRe
                 worker_id, incarnation, zone, capabilities_json, plugin_versions_json, capacity_json,
                 state, last_seen, telemetry_seq)
             VALUES (
-                @worker_id, @incarnation, NULL, '{}'::jsonb, @versions::jsonb, '{}'::jsonb,
+                @worker_id, @incarnation, @zone, '{}'::jsonb, @versions::jsonb, '{}'::jsonb,
                 @active, clock_timestamp(), 0)
             ON CONFLICT (worker_id) DO UPDATE SET
                 incarnation = EXCLUDED.incarnation,
+                zone = EXCLUDED.zone,
                 plugin_versions_json = EXCLUDED.plugin_versions_json,
                 state = CASE
                     WHEN EXCLUDED.incarnation > cluster.worker.incarnation
@@ -119,6 +123,7 @@ public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRe
         {
             cmd.Parameters.AddWithValue("@worker_id", worker.WorkerId.Value);
             cmd.Parameters.AddWithValue("@incarnation", worker.Incarnation);
+            cmd.Parameters.Add(new NpgsqlParameter("@zone", NpgsqlDbType.Text) { Value = (object?)normalizedZone ?? DBNull.Value });
             cmd.Parameters.AddWithValue("@versions", versionsJson);
             cmd.Parameters.AddWithValue("@active", (int)WorkerState.Active);
             cmd.Parameters.AddWithValue("@draining", (int)WorkerState.Draining);
@@ -415,11 +420,34 @@ public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRe
             UPDATE cluster.partition
             SET owner_id = @owner,
                 owner_incarnation = @inc,
-                owner_epoch = owner_epoch + 1,
-                lease_until = clock_timestamp() + @ttl,
+                owner_epoch = CASE
+                    WHEN owner_id = @owner
+                     AND owner_incarnation = @inc
+                     AND status = 'active'
+                     AND lease_until IS NOT NULL
+                     AND lease_until > clock_timestamp()
+                    THEN owner_epoch
+                    ELSE owner_epoch + 1
+                END,
+                lease_until = CASE
+                    WHEN owner_id = @owner
+                     AND owner_incarnation = @inc
+                     AND status = 'active'
+                     AND lease_until IS NOT NULL
+                     AND lease_until > clock_timestamp()
+                    THEN GREATEST(lease_until, clock_timestamp() + @ttl)
+                    ELSE clock_timestamp() + @ttl
+                END,
                 status = 'active'
             WHERE partition_id = @pid
-              AND (owner_id IS NULL OR lease_until IS NULL OR lease_until <= clock_timestamp() OR status = 'expired')
+              AND (
+                  owner_id IS NULL
+                  OR lease_until IS NULL
+                  OR lease_until <= clock_timestamp()
+                  OR status = 'expired'
+                  OR status = 'available'
+                  OR (owner_id = @owner AND owner_incarnation = @inc AND status = 'active' AND lease_until > clock_timestamp())
+              )
               AND EXISTS (
                   SELECT 1
                   FROM cluster.worker w
@@ -532,6 +560,173 @@ public sealed class PostgresClusterCoordinator : IClusterCoordinator, IClusterRe
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return renewed;
     }
+
+    /// <inheritdoc />
+    public async ValueTask<ClusterRebalanceResult> RebalancePartitionsAsync(
+        int partitionCount,
+        TimeSpan leaseDuration,
+        TimeSpan workerStaleThreshold,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(partitionCount);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(leaseDuration, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(workerStaleThreshold, TimeSpan.Zero);
+
+        await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        // Canonical lock order: cluster.worker -> cluster.partition.
+        DateTimeOffset dbNow;
+        await using (NpgsqlCommand nowCmd = new("SELECT clock_timestamp();", conn, tx))
+        await using (NpgsqlDataReader nowReader = await nowCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            await nowReader.ReadAsync(ct).ConfigureAwait(false);
+            dbNow = nowReader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime();
+        }
+
+        DateTimeOffset staleCutoff = dbNow - workerStaleThreshold;
+        List<ActiveWorkerCandidate> activeWorkers = [];
+        await using (NpgsqlCommand workersCmd = new("""
+            SELECT worker_id, incarnation, zone, state, last_seen
+            FROM cluster.worker
+            ORDER BY worker_id ASC
+            FOR SHARE;
+            """, conn, tx))
+        {
+            await using NpgsqlDataReader reader = await workersCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                WorkerState state = (WorkerState)reader.GetInt32(3);
+                long incarnation = reader.GetInt64(1);
+                DateTimeOffset lastSeen = reader.GetFieldValue<DateTimeOffset>(4);
+                if (state == WorkerState.Active && incarnation > 0 && lastSeen >= staleCutoff)
+                {
+                    activeWorkers.Add(new ActiveWorkerCandidate(
+                        new WorkerId(reader.GetString(0)),
+                        incarnation,
+                        reader.IsDBNull(2) ? null : reader.GetString(2)));
+                }
+            }
+        }
+
+        for (int p = 0; p < partitionCount; p++)
+        {
+            await EnsurePartitionRowAsync(conn, tx, new PartitionId(p), _defaultShardId, 1, ct).ConfigureAwait(false);
+        }
+
+        Dictionary<int, (string? OwnerId, long OwnerIncarnation, long OwnerEpoch, DateTimeOffset? LeaseUntil, string Status)> currentByPid = new(partitionCount);
+        await using (NpgsqlCommand partsCmd = new("""
+            SELECT partition_id, owner_id, owner_incarnation, owner_epoch, lease_until, status
+            FROM cluster.partition
+            WHERE partition_id >= 0 AND partition_id < @partition_count
+            ORDER BY partition_id ASC
+            FOR UPDATE;
+            """, conn, tx))
+        {
+            partsCmd.Parameters.AddWithValue("@partition_count", partitionCount);
+            await using NpgsqlDataReader reader = await partsCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                currentByPid[reader.GetInt32(0)] = (
+                    reader.IsDBNull(1) ? null : reader.GetString(1),
+                    reader.GetInt64(2),
+                    reader.GetInt64(3),
+                    reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4),
+                    reader.GetString(5));
+            }
+        }
+
+        if (activeWorkers.Count == 0)
+        {
+            List<PartitionOwnership> snapshot = [];
+            for (int p = 0; p < partitionCount; p++)
+            {
+                if (currentByPid.TryGetValue(p, out var cur) && !string.IsNullOrWhiteSpace(cur.OwnerId))
+                {
+                    snapshot.Add(new PartitionOwnership(
+                        new PartitionId(p),
+                        new WorkerId(cur.OwnerId!),
+                        new OwnerEpoch(cur.OwnerEpoch),
+                        cur.LeaseUntil ?? DateTimeOffset.MinValue,
+                        MapPartitionStatus(cur.Status)));
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return new ClusterRebalanceResult(0, 0, partitionCount, snapshot);
+        }
+
+        IReadOnlyDictionary<int, ActiveWorkerCandidate> assignments =
+            BoundedLoadHrwPartitionBalancer.ComputeAssignments(partitionCount, activeWorkers);
+
+        DateTimeOffset targetLeaseUntil = dbNow + leaseDuration;
+        int rebalancedCount = 0;
+        List<PartitionOwnership> finalPartitions = new(partitionCount);
+
+        for (int p = 0; p < partitionCount; p++)
+        {
+            ActiveWorkerCandidate target = assignments[p];
+            bool hasCurrent = currentByPid.TryGetValue(p, out var cur);
+            bool needsTransfer = !hasCurrent ||
+                                 !string.Equals(cur.OwnerId, target.WorkerId.Value, StringComparison.Ordinal) ||
+                                 cur.OwnerIncarnation != target.Incarnation ||
+                                 !string.Equals(cur.Status, "active", StringComparison.Ordinal) ||
+                                 !cur.LeaseUntil.HasValue ||
+                                 cur.LeaseUntil.Value <= dbNow;
+
+            if (needsTransfer)
+            {
+                await using NpgsqlCommand updCmd = new("""
+                    UPDATE cluster.partition
+                    SET owner_id = @owner,
+                        owner_incarnation = @inc,
+                        owner_epoch = owner_epoch + 1,
+                        lease_until = @lease_until,
+                        status = 'active'
+                    WHERE partition_id = @pid
+                    RETURNING owner_epoch, lease_until;
+                    """, conn, tx);
+                updCmd.Parameters.AddWithValue("@owner", target.WorkerId.Value);
+                updCmd.Parameters.AddWithValue("@inc", target.Incarnation);
+                updCmd.Parameters.Add(new NpgsqlParameter("@lease_until", NpgsqlDbType.TimestampTz) { Value = targetLeaseUntil });
+                updCmd.Parameters.AddWithValue("@pid", p);
+
+                await using NpgsqlDataReader reader = await updCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                await reader.ReadAsync(ct).ConfigureAwait(false);
+                finalPartitions.Add(new PartitionOwnership(
+                    new PartitionId(p),
+                    target.WorkerId,
+                    new OwnerEpoch(reader.GetInt64(0)),
+                    reader.GetFieldValue<DateTimeOffset>(1),
+                    RebalancePhase.Active));
+                rebalancedCount++;
+            }
+            else
+            {
+                finalPartitions.Add(new PartitionOwnership(
+                    new PartitionId(p),
+                    new WorkerId(cur.OwnerId!),
+                    new OwnerEpoch(cur.OwnerEpoch),
+                    cur.LeaseUntil ?? targetLeaseUntil,
+                    RebalancePhase.Active));
+            }
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return new ClusterRebalanceResult(rebalancedCount, activeWorkers.Count, partitionCount, finalPartitions);
+    }
+
+    private static RebalancePhase MapPartitionStatus(string status) =>
+        status switch
+        {
+            "draining" => RebalancePhase.Draining,
+            "checkpointed" => RebalancePhase.Checkpointed,
+            "transferring" => RebalancePhase.OwnerTransferred,
+            "expired" => RebalancePhase.Expired,
+            "fenced" => RebalancePhase.Fenced,
+            "recovering" => RebalancePhase.Recovering,
+            _ => RebalancePhase.Active,
+        };
 
     /// <inheritdoc />
     public async ValueTask<IReadOnlyList<PartitionOwnership>> GetPartitionsAsync(CancellationToken ct = default)

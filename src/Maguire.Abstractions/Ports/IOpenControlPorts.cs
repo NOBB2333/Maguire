@@ -172,7 +172,17 @@ public sealed record AtomicRunRequest(
     IReadOnlyList<TaskSubmissionItem>? InitialTasks = null,
     int PartitionCount = 1,
     string? SourceKind = null,
-    string? PlanId = null);
+    string? PlanId = null,
+    string? RoutingPolicyJson = null);
+
+/// <summary>
+/// Result returned by <see cref="IOpenControlStore.UpdateRunRoutingAsync"/> after updating a Run's routing policy
+/// and remapping pending (<c>Ready</c>/<c>RetryWait</c>) tasks onto eligible worker partitions.
+/// </summary>
+public sealed record UpdateRunRoutingResult(
+    RunRecord Run,
+    int ReassignedTaskCount,
+    IReadOnlyList<int> EligiblePartitions);
 
 /// <summary>
 /// Filter and keyset-pagination specification for <see cref="IOpenControlStore.QueryRunsCatalogAsync"/> (<c>F01</c>).
@@ -706,4 +716,15 @@ public interface IOpenControlStore
         OutputsSummaryQuery query,
         CancellationToken ct = default) =>
         throw new NotSupportedException("QueryOutputsSummaryAsync is not implemented by this IOpenControlStore.");
+
+    /// <summary>
+    /// Updates a Run's distributed worker routing policy and immediately remaps pending (<c>Ready</c>/<c>RetryWait</c>)
+    /// tasks onto currently active partitions held by eligible workers.
+    /// </summary>
+    ValueTask<UpdateRunRoutingResult?> UpdateRunRoutingAsync(
+        RunId runId,
+        string? routingPolicyJson,
+        int partitionCount,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("UpdateRunRoutingAsync is not implemented by this IOpenControlStore.");
 }

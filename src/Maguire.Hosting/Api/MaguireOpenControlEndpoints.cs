@@ -344,6 +344,8 @@ public static class MaguireOpenControlExtensions
                 "plan-manual-trigger",
                 "http-trace",
                 "datasets",
+                "cluster-rebalance",
+                "run-routing",
             ];
             if (opts.EnablePackageUploads)
             {
@@ -354,7 +356,7 @@ public static class MaguireOpenControlExtensions
                 MaguireFrameworkVersion.ProductName,
                 MaguireFrameworkVersion.TargetFramework,
                 opts.Storage.ToString().ToLowerInvariant(),
-                13,
+                14,
                 opts.Role.ToString().ToLowerInvariant(),
                 ["http/1.1", "sse", "grpc", "openapi"],
                 features));
@@ -376,6 +378,7 @@ public static class MaguireOpenControlExtensions
 
         v1.MapPost("/runs", CreateRunAsync);
         v1.MapPost("/runs/{id}/tasks", SubmitRunTasksAsync);
+        v1.MapPatch("/runs/{id}/routing", UpdateRunRoutingAsync);
         v1.MapPost("/runs/{id}/pause", PauseRunAsync);
         v1.MapPost("/runs/{id}/resume", ResumeRunAsync);
         v1.MapPost("/runs/{id}/cancel", CancelRunAsync);
@@ -400,6 +403,7 @@ public static class MaguireOpenControlExtensions
         v1.MapGet("/workers", ListWorkersAsync);
         v1.MapPost("/workers/{id}/drain", DrainWorkerAsync);
         v1.MapGet("/partitions", ListPartitionsAsync);
+        v1.MapPost("/cluster/rebalance", RebalanceClusterAsync);
         v1.MapGet("/operations/{id}", GetControlOperationAsync);
 
         v1.MapGet("/subscriptions", ListSubscriptionsAsync);
@@ -450,6 +454,7 @@ public static class MaguireOpenControlExtensions
                 activationMode: mode,
                 ct).ConfigureAwait(false);
 
+            ctx.RequestServices.GetService<RunCompletionNotifier>()?.NotifyWorkAvailable();
             return Results.Created($"/v1/spiders/{installed.VersionId.PackageId}", ToSpiderDto(installed));
         }
         catch (SpiderPackageValidationException ex)
@@ -498,6 +503,7 @@ public static class MaguireOpenControlExtensions
         string? version,
         IPluginRegistryStore store,
         AuthoritativePluginRegistry registry,
+        MaguireServerOptions serverOptions,
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
@@ -563,13 +569,16 @@ public static class MaguireOpenControlExtensions
                 o.Description))
             .ToArray();
 
+        JsonElement? configSchema = SpiderPackageMetadataProvider.TryGetConfigurationSchema(serverOptions.PackagesRoot, resolved);
+
         return Results.Ok(new SpiderOperationsResponseDto(
             spiderId.Value,
             resolved.VersionId.PackageId,
             resolved.VersionId.Version,
             resolved.VersionId.ContentHash,
             ops,
-            spiderMeta.HandlerIds));
+            spiderMeta.HandlerIds,
+            configSchema));
     }
 
     private static Task<IResult> ActivateSpiderVersionAsync(
@@ -724,6 +733,8 @@ public static class MaguireOpenControlExtensions
                     CompletedAtUtc = DateTimeOffset.UtcNow,
                 },
                 ct).ConfigureAwait(false);
+
+            ctx.RequestServices.GetService<RunCompletionNotifier>()?.NotifyWorkAvailable();
 
             return Results.Ok(new
             {
@@ -1126,6 +1137,21 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Request", "spiderId is required.");
         }
 
+        string? normalizedRoutingJson = null;
+        if (request.RoutingPolicy is not null)
+        {
+            RunRoutingPolicy rawPolicy = new(
+                request.RoutingPolicy.Strategy,
+                request.RoutingPolicy.TargetZones,
+                request.RoutingPolicy.TargetWorkerIds);
+            if (!RunRoutingPolicy.TryValidate(rawPolicy, out RunRoutingPolicy validatedPolicy, out string? routingError))
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Routing Policy", routingError!);
+            }
+
+            normalizedRoutingJson = validatedPolicy.SerializeOrNull();
+        }
+
         SpiderId spiderId = new(request.SpiderId.Trim());
         SolutionId solutionId = new(string.IsNullOrWhiteSpace(request.SolutionId) ? "default" : request.SolutionId.Trim());
         RunState initialState = string.Equals(request.InitialState, "Created", StringComparison.OrdinalIgnoreCase)
@@ -1138,7 +1164,9 @@ public static class MaguireOpenControlExtensions
         string tasksCanonical = request.Tasks is { Count: > 0 }
             ? JsonSerializer.Serialize(request.Tasks, JsonOptions)
             : "[]";
-        string bodyHash = string.IsNullOrWhiteSpace(request.SourceKind) && string.IsNullOrWhiteSpace(request.PlanId)
+        string bodyHash = string.IsNullOrWhiteSpace(request.SourceKind) &&
+                          string.IsNullOrWhiteSpace(request.PlanId) &&
+                          normalizedRoutingJson is null
             ? ComputeCanonicalSha256Hex(
                 tenantId.Value,
                 solutionId.Value,
@@ -1147,16 +1175,28 @@ public static class MaguireOpenControlExtensions
                 initialState.ToString(),
                 request.SealInput ? "1" : "0",
                 tasksCanonical)
-            : ComputeCanonicalSha256Hex(
-                tenantId.Value,
-                solutionId.Value,
-                spiderId.Value,
-                requestedVersion,
-                initialState.ToString(),
-                request.SealInput ? "1" : "0",
-                tasksCanonical,
-                request.SourceKind?.Trim() ?? string.Empty,
-                request.PlanId?.Trim() ?? string.Empty);
+            : normalizedRoutingJson is null
+                ? ComputeCanonicalSha256Hex(
+                    tenantId.Value,
+                    solutionId.Value,
+                    spiderId.Value,
+                    requestedVersion,
+                    initialState.ToString(),
+                    request.SealInput ? "1" : "0",
+                    tasksCanonical,
+                    request.SourceKind?.Trim() ?? string.Empty,
+                    request.PlanId?.Trim() ?? string.Empty)
+                : ComputeCanonicalSha256Hex(
+                    tenantId.Value,
+                    solutionId.Value,
+                    spiderId.Value,
+                    requestedVersion,
+                    initialState.ToString(),
+                    request.SealInput ? "1" : "0",
+                    tasksCanonical,
+                    request.SourceKind?.Trim() ?? string.Empty,
+                    request.PlanId?.Trim() ?? string.Empty,
+                    normalizedRoutingJson);
 
         if (idemKey is not null)
         {
@@ -1232,7 +1272,8 @@ public static class MaguireOpenControlExtensions
                     initialTasks,
                     Math.Max(1, serverOptions.PartitionCount),
                     SourceKind: string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim(),
-                    PlanId: string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim()),
+                    PlanId: string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim(),
+                    RoutingPolicyJson: normalizedRoutingJson),
                 ct).ConfigureAwait(false);
 
             if (atomic.CreatedNew)
@@ -2872,6 +2913,8 @@ public static class MaguireOpenControlExtensions
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Worker Not Found", $"Worker '{id}' was not found.");
         }
 
+        ctx.RequestServices.GetService<RunCompletionNotifier>()?.NotifyWorkAvailable();
+
         return Results.Ok(new
         {
             workerId = drained.WorkerId.Value,
@@ -2899,6 +2942,117 @@ public static class MaguireOpenControlExtensions
         return Results.Ok(new
         {
             items = partitions.Select(static p => new
+            {
+                partitionId = p.PartitionId.Value,
+                ownerWorkerId = p.OwnerWorkerId.Value,
+                ownerEpoch = p.OwnerEpoch.Value,
+                leaseExpiresAtUtc = p.LeaseExpiresAtUtc,
+                phase = p.Phase.ToString(),
+            }).ToArray(),
+        });
+    }
+
+    private static async Task<IResult> UpdateRunRoutingAsync(
+        HttpContext ctx,
+        string id,
+        UpdateRunRoutingHttpRequest request,
+        IRunStore runStore,
+        IOpenControlStore openControlStore,
+        RunCompletionNotifier notifier,
+        MaguireServerOptions serverOptions,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:write permission.");
+        }
+
+        if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId runId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
+        }
+
+        RunRoutingPolicy rawPolicy = new(request.Strategy, request.TargetZones, request.TargetWorkerIds);
+        if (!RunRoutingPolicy.TryValidate(rawPolicy, out RunRoutingPolicy validatedPolicy, out string? routingError))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Routing Policy", routingError!);
+        }
+
+        RunRecord? existing = await runStore.GetRunAsync(runId, ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
+        }
+
+        if (!caller.CanAccessTenant(existing.TenantId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Cannot update routing policy for another tenant's Run.");
+        }
+
+        UpdateRunRoutingResult? updated = await openControlStore.UpdateRunRoutingAsync(
+            runId,
+            validatedPolicy.SerializeOrNull(),
+            Math.Max(1, serverOptions.PartitionCount),
+            ct).ConfigureAwait(false);
+        if (updated is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
+        }
+
+        notifier.NotifyRunUpdated(runId);
+
+        RunRoutingPolicyDto policyDto = ToRoutingPolicyDto(validatedPolicy);
+        return Results.Ok(new
+        {
+            runId = updated.Run.RunId.ToString(),
+            routingPolicy = policyDto,
+            reassignedTaskCount = updated.ReassignedTaskCount,
+            eligiblePartitions = updated.EligiblePartitions,
+            run = ToRunDto(updated.Run),
+        });
+    }
+
+    private static async Task<IResult> RebalanceClusterAsync(
+        HttpContext ctx,
+        IClusterCoordinator coordinator,
+        RunCompletionNotifier notifier,
+        MaguireServerOptions serverOptions,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("cluster:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status403Forbidden,
+                "Forbidden",
+                "Rebalancing cluster partitions requires cluster:write permission.");
+        }
+
+        IClusterPartitionRebalancer? rebalancer = ctx.RequestServices.GetService<IClusterPartitionRebalancer>()
+            ?? coordinator as IClusterPartitionRebalancer;
+        if (rebalancer is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status501NotImplemented,
+                "Not Supported",
+                "The configured cluster coordinator does not support partition rebalancing.");
+        }
+
+        ClusterRebalanceResult result = await rebalancer.RebalancePartitionsAsync(
+            Math.Max(1, serverOptions.PartitionCount),
+            serverOptions.LeaseDuration,
+            serverOptions.WorkerStaleThreshold,
+            ct).ConfigureAwait(false);
+
+        notifier.NotifyWorkAvailable();
+
+        return Results.Ok(new
+        {
+            rebalancedCount = result.RebalancedCount,
+            activeWorkerCount = result.ActiveWorkerCount,
+            partitionCount = result.PartitionCount,
+            partitions = result.Partitions.Select(static p => new
             {
                 partitionId = p.PartitionId.Value,
                 ownerWorkerId = p.OwnerWorkerId.Value,
@@ -3422,6 +3576,8 @@ public static class MaguireOpenControlExtensions
                 $"Outbox event '{eventId}' is in state '{ev.DeliveryState}' and can only be replayed from DeadLetter.");
         }
 
+        ctx.RequestServices.GetService<RunCompletionNotifier>()?.NotifyWorkAvailable();
+
         return Results.Ok(new
         {
             eventId = parsedEventId.ToString(),
@@ -3937,7 +4093,17 @@ public static class MaguireOpenControlExtensions
             run.StartedAtUtc,
             run.TerminalAtUtc,
             run.SourceKind,
-            run.PlanId);
+            run.PlanId,
+            ToRoutingPolicyDto(RunRoutingPolicy.TryParse(run.RoutingPolicyJson)));
+
+    private static RunRoutingPolicyDto ToRoutingPolicyDto(RunRoutingPolicy? policy)
+    {
+        RunRoutingPolicy effective = policy ?? RunRoutingPolicy.Default;
+        return new RunRoutingPolicyDto(
+            effective.Strategy,
+            effective.TargetZones,
+            effective.TargetWorkerIds);
+    }
 
     private static PluginActivationMode ParseActivationMode(string? raw) =>
         Enum.TryParse<PluginActivationMode>(raw, ignoreCase: true, out PluginActivationMode mode)

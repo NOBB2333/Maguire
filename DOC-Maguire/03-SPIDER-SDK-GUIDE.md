@@ -2,9 +2,10 @@
 
 本文档基于 `Maguire.Platform/samples/` 下三个**真实可运行**的示例工程，完整演示如何用 `Maguire.Sdk` 编写、调试、打包、发布与排查 `.spider` 爬虫包：
 
-- `Maguire.Spiders.Weather`（`weather-forecast`）：多城市扇出派生（`EmitOperationAsync`）+ Open-Meteo 天气查询
-- `Maguire.Spiders.GoldQuote`（`gold-quote`）：主备双源回退（新浪财经 Latin1 防 GB18030 异常 + 东方财富 push2）
-- `Maguire.Spiders.FxRates`（`fx-rates`）：批量快照与单货币对查询（Frankfurter / ECB）
+- `Maguire.Spiders.Weather`（`weather-forecast@1.1.2`）：多城市扇出派生（`EmitOperationAsync`）+ Open-Meteo 天气查询
+- `Maguire.Spiders.GoldQuote`（`gold-quote@1.1.2`）：主备双源回退（新浪财经 Latin1 防 GB18030 异常 + 东方财富 push2）
+- `Maguire.Spiders.FxRates`（`fx-rates@1.1.2`）：批量快照与单货币对查询（Frankfurter / ECB）
+- `Maguire.Spiders.GlobalPulse`（`global-pulse@1.0.1`）：1 分钟 24 城实时监控演示包（搭配 `Spider:global-pulse` `maxConcurrency=2, maxRequestsPerSecond=0.4` 实现平滑约 60 秒可观测执行）
 
 ---
 
@@ -62,6 +63,18 @@ samples/
 > **SDK 版本基线**：当前 `Maguire.Sdk` 版本为 **`1.1.1`**（目标框架 **`net11.0`**，自带 Roslyn 源生成器 `Maguire.Generators`）。下文三个内置示例工程（`Maguire.Platform/samples/`）的 `.csproj` 目前仍锁定 `1.1.0`，而新建的独立爬虫工程（如 `Maguire.Spiders.Gaokao/`）应直接引用 `Maguire.Sdk 1.1.1`。
 
 > 使用 `maguire new spider <name>` 脚手架时，也可以直接生成引用本地 `Maguire.Abstractions.dll`、`Maguire.Sdk.dll`（`Private=false`）及 `<Analyzer Include=".../Maguire.Generators.dll" />` 的工程文件。
+
+### `.spider` 内嵌文档与元数据规范（`schemas/` + `docs/`）
+
+自 Schema `V13` 起，推荐每个 `.spider` 包在 `spider.json` 中声明以下三份元数据并随输出目录复制：
+
+- **`schemas/config.json`**：运行参数表单 JSON Schema（2020-12），平台「运行记录」宽抽屉据此渲染引导式配置表单。
+- **`schemas/datasets.json`**：字段中文名、说明与 `valueMap` 字典映射；启动/写入时自动同步 PostgreSQL **`COMMENT ON TABLE / COLUMN`**，并在平台「采集数据」页自动展示中文表头与枚举值翻译。
+- **`docs/`**：包内说明文档（默认入口 `docs/README.md`），平台「爬虫管理」支持在线阅读与附图预览。
+  - **允许扩展名**：`.md`、`.markdown`、`.txt`、`.png`、`.jpg`、`.jpeg`、`.webp`、`.gif`（单文件 ≤ 10 MiB）。
+  - **禁止 `.svg` 文件**（与符号链接 / 越界相对路径），否则会被 `SpiderPackageMetadataProvider` 拒绝。
+
+独立高考爬虫包位于仓库外同级目录 `Maguire.Spiders.Gaokao/`（当前 **`v1.1.1`**，`GaokaoSchoolDetailDto` 含 **140 个详情字段**、`GaokaoSchoolSummaryDto` 含 **46 个摘要字段**，`GaokaoSchoolScoreDto` 27 字段，`GaokaoMajorScoreDto` 22 字段，全量审计入库）。
 
 ### 独立爬虫工程组织与打包（以 `Maguire.Spiders.Gaokao/` 为例）
 

@@ -272,7 +272,7 @@ public sealed class GrpcClusterDataPlaneIntegrationTests
         private readonly ConcurrentDictionary<string, WorkerState> _workers = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<int, PartitionOwnership> _partitions = new();
 
-        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default)
+        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default, string? zone = null)
         {
             _workers[worker.WorkerId.Value] = WorkerState.Active;
             return ValueTask.FromResult(WorkerState.Active);

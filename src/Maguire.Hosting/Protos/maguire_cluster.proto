@@ -10,6 +10,7 @@ service MaguireClusterControl {
   rpc ReportWorkerTelemetry (ReportWorkerTelemetryRequest) returns (ReportWorkerTelemetryReply);
   rpc AcquirePartition (AcquirePartitionRequest) returns (AcquirePartitionReply);
   rpc RenewPartition (RenewPartitionRequest) returns (RenewPartitionReply);
+  rpc ListPartitions (ListPartitionsRequest) returns (ListPartitionsReply);
   rpc GetCapabilities (GetCapabilitiesRequest) returns (GetCapabilitiesReply);
   rpc WatchRun (WatchRunRequest) returns (stream WatchRunEvent);
 
@@ -24,6 +25,7 @@ message RegisterWorkerRequest {
   string worker_id = 1;
   int64 incarnation = 2;
   repeated string plugin_versions = 3;
+  string zone = 4;
 }
 
 message RegisterWorkerReply {
@@ -81,6 +83,21 @@ message RenewPartitionReply {
   bool renewed = 1;
   int64 owner_epoch = 2;
   string lease_expires_at_utc = 3;
+}
+
+message ListPartitionsRequest {
+}
+
+message PartitionOwnershipGrpc {
+  int32 partition_id = 1;
+  string owner_worker_id = 2;
+  int64 owner_epoch = 3;
+  string lease_expires_at_utc = 4;
+  string phase = 5;
+}
+
+message ListPartitionsReply {
+  repeated PartitionOwnershipGrpc partitions = 1;
 }
 
 message GetCapabilitiesRequest {

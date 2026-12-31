@@ -50,7 +50,8 @@ internal sealed class InMemoryDevStore : IFrontierStore, IRunStore, IPluginRegis
                 StartedAtUtc: request.InitialState == RunState.Running ? now : null,
                 TerminalAtUtc: null,
                 SourceKind: string.IsNullOrWhiteSpace(request.SourceKind) ? null : request.SourceKind.Trim(),
-                PlanId: string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim());
+                PlanId: string.IsNullOrWhiteSpace(request.PlanId) ? null : request.PlanId.Trim(),
+                RoutingPolicyJson: string.IsNullOrWhiteSpace(request.RoutingPolicyJson) ? null : request.RoutingPolicyJson.Trim());
             _runs[rid] = run;
             return ValueTask.FromResult(run);
         }
@@ -268,6 +269,11 @@ internal sealed class InMemoryDevStore : IFrontierStore, IRunStore, IPluginRegis
                 }
 
                 if (!_runs.TryGetValue(entry.RunId.Value, out RunRecord? run) || run.State != RunState.Running)
+                {
+                    continue;
+                }
+
+                if (!RunRoutingPolicy.IsWorkerEligible(run.RoutingPolicyJson, request.Worker.WorkerId.Value, workerZone: null))
                 {
                     continue;
                 }

@@ -25,12 +25,13 @@ public sealed record PartitionOwnership(
 public interface IClusterCoordinator
 {
     /// <summary>
-    /// Registers a worker incarnation and its capabilities.
+    /// Registers a worker incarnation, its capabilities, and optional zone label.
     /// </summary>
     ValueTask<WorkerState> RegisterWorkerAsync(
         WorkerIdentity worker,
         IReadOnlyList<SpiderVersionId> pluginVersions,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        string? zone = null);
 
     /// <summary>
     /// Records a worker heartbeat, rejecting stale incarnations.
@@ -72,4 +73,32 @@ public interface IClusterCoordinator
     ValueTask<bool> ReportWorkerTelemetryAsync(
         WorkerTelemetryReport report,
         CancellationToken ct = default) => ValueTask.FromResult(false);
+}
+
+/// <summary>
+/// Result returned by <see cref="IClusterPartitionRebalancer.RebalancePartitionsAsync"/>.
+/// </summary>
+/// <param name="RebalancedCount">Number of partitions reassigned or renewed onto a new owner/lease.</param>
+/// <param name="ActiveWorkerCount">Number of healthy active workers considered during rebalance.</param>
+/// <param name="PartitionCount">Total virtual partitions evaluated.</param>
+/// <param name="Partitions">Authoritative post-rebalance partition ownership list.</param>
+public sealed record ClusterRebalanceResult(
+    int RebalancedCount,
+    int ActiveWorkerCount,
+    int PartitionCount,
+    IReadOnlyList<PartitionOwnership> Partitions);
+
+/// <summary>
+/// Optional cluster coordinator capability performing deterministic Bounded-Load HRW partition rebalancing.
+/// </summary>
+public interface IClusterPartitionRebalancer
+{
+    /// <summary>
+    /// Atomically computes and applies deterministic Bounded-Load HRW partition ownership across healthy active workers.
+    /// </summary>
+    ValueTask<ClusterRebalanceResult> RebalancePartitionsAsync(
+        int partitionCount,
+        TimeSpan leaseDuration,
+        TimeSpan workerStaleThreshold,
+        CancellationToken ct = default);
 }

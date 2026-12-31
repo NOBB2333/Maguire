@@ -28,9 +28,11 @@ flowchart LR
 ```
 
 核心设计准则：
-- **权威状态唯一**：Run、Task、Attempt、DedupKey、PluginVersion、QuotaPolicy、Outbox 全部以关系数据库（PG16 / SQLite）为唯一事实源。
+- **权威状态唯一**：Run、Task、Attempt、DedupKey、PluginVersion、QuotaPolicy、Outbox、业务数据集（`datasets.tbl_*`）与 180 天抓包（`runtime.http_exchange`）默认全部以 PostgreSQL 为唯一事实源；超高并发场景下可选接入 Redis/Garnet 互斥替代分布式配额锁。
+- **远端 Worker 极简部署**：生产扩容时，远端采集服务器**只需部署单进程 `Maguire.Host --role Worker`**（通过 `--coordinator-grpc` 接入主节点），**不需要部署 `Maguire.Platform` 的后端或前端**；`Maguire.Platform` 全网只需集中部署 1 套。
 - **不以中央 MQ 搬运完整 HTTP 响应**：MQ 仅作为事件通知与 Outbox 下发通道；响应解析与结构化结果直写存储，大二进制资产直落 CAS 对象存储。
 - **轻量全局 Observer（不做通用爬虫 Middleware 链）**：只在 Run / Task Attempt / Request 三个固定边界暴露 `IExecutionObserver` 与 OpenTelemetry/Serilog 观测，业务逻辑（签名、解密、解析）全部写在普通 C# 方法中。
+- **空闲 CPU 自适应退避与 0ms 即时唤醒**：Worker 空闲轮询采用 **`15ms → 500ms`** 指数退避（`IdlePollInterval` / `MaxIdlePollInterval`），Coordinator 扫库采用 **`50ms → 1000ms`** 指数退避（`CoordinatorSweepInterval` / `MaxCoordinatorIdleSweepInterval`）；当新任务入队、追加、恢复或提交时，通过 `RunCompletionNotifier` **0ms 即时唤醒**，兼顾毫秒级响应与极低空载 CPU。
 
 ---
 
@@ -204,17 +206,17 @@ flowchart LR
 
 ---
 
-## 十、Schema V13 表族速览
+## 十、Schema V14 表族速览
 
-PostgreSQL 与 SQLite 均使用 `CurrentSchemaVersion = 13`（定义于 `PostgresDatabaseMigrator.cs` 与 `SqliteDatabaseMigrator.cs`），PostgreSQL 按 5 个 Schema 逻辑分层：
+PostgreSQL 与 SQLite 均使用 `CurrentSchemaVersion = 14`（定义于 `PostgresDatabaseMigrator.cs` 与 `SqliteDatabaseMigrator.cs`），PostgreSQL 按 5 个 Schema 逻辑分层：
 
 | Schema | 核心表 | 职责 |
 |---|---|---|
-| `runtime` | `schema_migrations`、`id_allocator`、`run`、`task`、`attempt`、`result`（V13 增 `spider_id`/`attempt_epoch`/`primary_exchange_id`）、`checkpoint`、`plan`、`plan_occurrence`、`http_validator_cache`、`entity_state`、`entity_history`、`plugin_version`、`invocation`、`control_operation`、`run_event`、`tenant_fairness`、`tenant_secret`、`task_failure_event`、`run_partition_counters`、`plan_ownership`（V12）、**`dataset_registry`（V13）**、**`http_exchange`（V13）** | 运行生命周期、任务状态、结果、Cronos 计划、插件版本、AES-GCM 租户密钥、失败历史、事件流、计划属主永久登记、数据集注册表、统一全量 HTTP/HTTPS 抓包 |
+| `runtime` | `schema_migrations`、`id_allocator`、`run`（V14 增 `routing_policy_json`）、`task`、`attempt`、`result`（V13 增 `spider_id`/`attempt_epoch`/`primary_exchange_id`）、`checkpoint`、`plan`、`plan_occurrence`、`http_validator_cache`、`entity_state`、`entity_history`、`plugin_version`、`invocation`、`control_operation`、`run_event`、`tenant_fairness`、`tenant_secret`、`task_failure_event`、`run_partition_counters`、`plan_ownership`（V12）、**`dataset_registry`（V13）**、**`http_exchange`（V13）** | 运行生命周期与分布式路由策略、任务状态、结果、Cronos 计划、插件版本、AES-GCM 租户密钥、失败历史、事件流、计划属主永久登记、数据集注册表、统一全量 HTTP/HTTPS 抓包 |
 | `datasets` | **`tbl_<slug>`（V13 动态建表，SQLite 为 `dataset_<slug>`）** | 按业务 Schema 隔离的物理数据集表（9 个固定溯源列 + 动态业务列） |
 | `frontier` | `key_index`、`segment_manifest`、`segment_read_lease`、`segment_retirement`、`block`、`block_override`、`shard_transfer`、`shard_transfer_inbox` | XxHash128 精确去重索引、L3 冷段清单与租约、跨分片迁移箱 |
 | `cluster` | `worker`、`partition`、`quota_grant`、`resource_policy`、`rate_bucket`、`fenced_worker`、`rebalance`、`route_manifest`、`placement_reservation` | 节点心跳/遥测、分片租约、九维配额策略与速率桶、HRW 预留、再平衡 |
 | `events` | `outbox`、`outbox_target`、`inbox`、`subscription`、`delivery`、`subscription_ownership`（V12） | 事务性 Outbox、订阅与投递记录、双阶段 Inbox、订阅属主永久登记 |
 | `assets` | `object`、`reference`、`download_checkpoint` | CAS 物理对象、脱敏逻辑引用、下载断点 |
 
-> **Schema V12–V13 核心增量**：V12 新增 `runtime.plan_ownership` 与 `events.subscription_ownership` 永久属主绑定表（迁移时自动回填，防止删除后被其他租户抢注同名 ID）；V13 新增 `datasets` Schema（`datasets.tbl_*` / `dataset_*`）、`runtime.dataset_registry`、`runtime.http_exchange`（`runtime_http_exchange`）以及 `runtime.result` 的 `spider_id` / `attempt_epoch` / `primary_exchange_id` 溯源列。
+> **Schema V12–V14 核心增量**：V12 新增 `runtime.plan_ownership` 与 `events.subscription_ownership` 永久属主绑定表（迁移时自动回填，防止删除后被其他租户抢注同名 ID）；V13 新增 `datasets` Schema（`datasets.tbl_*` / `dataset_*`）、`runtime.dataset_registry`、`runtime.http_exchange`（`runtime_http_exchange`）以及 `runtime.result` 的 `spider_id` / `attempt_epoch` / `primary_exchange_id` 溯源列；**V14 新增 `runtime.run.routing_policy_json` 分布式路由策略列，配合有界负载 HRW 自动均衡、gRPC `ListPartitions` 拓扑发现与 `PATCH /v1/runs/{id}/routing` 运行中热迁移待跑任务。**

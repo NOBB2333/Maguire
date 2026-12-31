@@ -42,6 +42,15 @@ public sealed record SpiderManifestEntry(
     [property: JsonPropertyName("handlers")] IReadOnlyList<string>? Handlers = null);
 
 /// <summary>
+/// Optional embedded documentation metadata declared in <c>spider.json</c>.
+/// </summary>
+/// <param name="Root">Relative root directory containing documentation files (defaults to <c>"docs"</c>).</param>
+/// <param name="Entry">Optional relative entry file path inside <paramref name="Root"/> (e.g., <c>"docs/README.md"</c>).</param>
+public sealed record SpiderDocumentationManifest(
+    [property: JsonPropertyName("root")] string Root = "docs",
+    [property: JsonPropertyName("entry")] string? Entry = null);
+
+/// <summary>
 /// Strongly typed <c>spider.json</c> manifest model (<c>05-SPIDER-PACKAGE.md</c> §2).
 /// </summary>
 public sealed record SpiderPackageManifest
@@ -112,6 +121,18 @@ public sealed record SpiderPackageManifest
     /// </summary>
     [JsonPropertyName("configurationSchema")]
     public string? ConfigurationSchema { get; init; }
+
+    /// <summary>
+    /// Gets optional embedded documentation configuration (root folder and entry markdown path) inside the package.
+    /// </summary>
+    [JsonPropertyName("documentation")]
+    public SpiderDocumentationManifest? Documentation { get; init; }
+
+    /// <summary>
+    /// Gets optional relative path to a JSON dataset field dictionary file (e.g., <c>"schemas/datasets.json"</c>) inside the package.
+    /// </summary>
+    [JsonPropertyName("datasetSchema")]
+    public string? DatasetSchema { get; init; }
 
     /// <summary>
     /// Gets compiled operation metadata (<c>OperationId</c>, <c>IsOpenApi</c>, <c>IsRetryable</c>) verified against the entry assembly (<c>Schema V9</c>, <c>P0-2</c>).

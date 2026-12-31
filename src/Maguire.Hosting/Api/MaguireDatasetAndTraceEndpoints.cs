@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -5,6 +6,8 @@ using System.Text.Json;
 using Maguire.Abstractions.Identifiers;
 using Maguire.Abstractions.Models;
 using Maguire.Abstractions.Ports;
+using Maguire.Hosting.Plugins.Packaging;
+using Maguire.Hosting.Server;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -112,7 +115,10 @@ internal sealed record HttpExchangeDetailDto(
 internal sealed record DatasetColumnDto(
     string Name,
     string SourceName,
-    string DataType);
+    string DataType,
+    string? Label = null,
+    string? Description = null,
+    IReadOnlyDictionary<string, string>? ValueMap = null);
 
 /// <summary>
 /// DTO describing physical database overview and aggregate dataset storage metrics.
@@ -145,7 +151,8 @@ internal sealed record DatasetRegistryDto(
     long TotalSizeBytes = 0,
     long TableSizeBytes = 0,
     long IndexSizeBytes = 0,
-    int ColumnCount = 0);
+    int ColumnCount = 0,
+    string? Description = null);
 
 /// <summary>
 /// DTO returned by <c>GET /v1/datasets</c>.
@@ -163,7 +170,9 @@ internal sealed record DatasetDictionaryColumnDto(
     string DataType,
     string Category,
     bool Nullable,
-    string Description);
+    string Description,
+    string? Label = null,
+    IReadOnlyDictionary<string, string>? ValueMap = null);
 
 /// <summary>
 /// DTO describing a single physical dataset table inside a data dictionary export.
@@ -183,7 +192,8 @@ internal sealed record DatasetDictionaryTableDto(
     string? LatestRunId,
     DateTimeOffset? LatestCollectedAtUtc,
     DateTimeOffset UpdatedAtUtc,
-    IReadOnlyList<DatasetDictionaryColumnDto> Columns);
+    IReadOnlyList<DatasetDictionaryColumnDto> Columns,
+    string? Description = null);
 
 /// <summary>
 /// DTO describing the filter scope applied to a data dictionary export.
@@ -226,12 +236,15 @@ internal sealed record DatasetRecordsPageDto(
     string? SpiderId,
     IReadOnlyList<DatasetColumnDto> Columns,
     long TotalCount,
-    IReadOnlyList<DatasetRecordItemDto> Items);
+    IReadOnlyList<DatasetRecordItemDto> Items,
+    string? DisplayName = null,
+    string? Description = null);
 
 internal static class MaguireDatasetAndTraceEndpoints
 {
     private static readonly SemaphoreSlim BackfillGate = new(1, 1);
     private static readonly ConditionalWeakTable<IDatasetStore, StrongBox<int>> BackfillFlags = new();
+    private static readonly ConcurrentDictionary<string, string> AppliedCommentVersions = new(StringComparer.OrdinalIgnoreCase);
 
     public static void MapDatasetAndTraceEndpoints(RouteGroupBuilder v1)
     {
@@ -245,6 +258,10 @@ internal static class MaguireDatasetAndTraceEndpoints
         v1.MapGet("/datasets/dictionary", ExportDatasetDictionaryAsync);
         v1.MapGet("/datasets/{schemaId}/records", GetDatasetRecordsAsync);
         v1.MapGet("/datasets/{schemaId}/export", ExportDatasetAsync);
+
+        // Spider Package embedded documentation endpoints (spiders:read | spiders:write | runs:read)
+        v1.MapGet("/spiders/{packageId}/versions/{version}/docs", GetSpiderVersionDocsAsync);
+        v1.MapGet("/spiders/{packageId}/versions/{version}/docs/file", GetSpiderVersionDocFileAsync);
     }
 
     private static async Task<IResult> GetRunRequestsAsync(
@@ -443,10 +460,11 @@ internal static class MaguireDatasetAndTraceEndpoints
         DatasetDatabaseInfo dbInfo = await datasetStore.GetDatabaseInfoAsync(allowedTenants, tenantFilter, ct).ConfigureAwait(false);
         IReadOnlyList<DatasetRegistryEntry> entries = await datasetStore.ListDatasetsAsync(allowedTenants, tenantFilter, ct).ConfigureAwait(false);
         IReadOnlyList<DatasetRegistryEntry> filtered = FilterDatasets(entries, spiderId, packageId, schemaId: null);
+        IReadOnlyList<DatasetRegistryEntry> enriched = await EnrichDatasetsAsync(ctx, datasetStore, filtered, ct).ConfigureAwait(false);
 
         return Results.Ok(new DatasetsOverviewDto(
             ToDatabaseInfoDto(dbInfo),
-            filtered.Select(ToDatasetRegistryDto).ToArray()));
+            enriched.Select(ToDatasetRegistryDto).ToArray()));
     }
 
     private static async Task ExportDatasetDictionaryAsync(
@@ -507,9 +525,10 @@ internal static class MaguireDatasetAndTraceEndpoints
         DatasetDatabaseInfo dbInfo = await datasetStore.GetDatabaseInfoAsync(allowedTenants, tenantFilter, ct).ConfigureAwait(false);
         IReadOnlyList<DatasetRegistryEntry> entries = await datasetStore.ListDatasetsAsync(allowedTenants, tenantFilter, ct).ConfigureAwait(false);
         IReadOnlyList<DatasetRegistryEntry> filtered = FilterDatasets(entries, spiderFilter, packageFilter, schemaFilter);
+        IReadOnlyList<DatasetRegistryEntry> enriched = await EnrichDatasetsAsync(ctx, datasetStore, filtered, ct).ConfigureAwait(false);
 
         DateTimeOffset generatedAtUtc = DateTimeOffset.UtcNow;
-        DatasetDictionaryTableDto[] tables = filtered.Select(BuildDictionaryTable).ToArray();
+        DatasetDictionaryTableDto[] tables = enriched.Select(BuildDictionaryTable).ToArray();
         DatasetDictionaryScopeDto scope = new(tenantFilter, spiderFilter, packageFilter, schemaFilter);
         DatasetDictionaryResponseDto responseDto = new(ToDatabaseInfoDto(dbInfo), scope, generatedAtUtc, tables);
         string scopeSlug = BuildDictionaryScopeSlug(schemaFilter, spiderFilter, packageFilter);
@@ -527,7 +546,7 @@ internal static class MaguireDatasetAndTraceEndpoints
             ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"maguire-dictionary-{scopeSlug}.csv\"";
 
             await using StreamWriter csvWriter = new(ctx.Response.Body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), leaveOpen: true);
-            await csvWriter.WriteLineAsync("table_name,display_name,spider_id,package_id,row_count,total_size_bytes,column_name,source_field,data_type,category,nullable,description".AsMemory(), ct).ConfigureAwait(false);
+            await csvWriter.WriteLineAsync("table_name,display_name,spider_id,package_id,row_count,total_size_bytes,column_name,source_field,data_type,category,nullable,description,label,value_map".AsMemory(), ct).ConfigureAwait(false);
 
             foreach (DatasetDictionaryTableDto table in tables)
             {
@@ -545,7 +564,9 @@ internal static class MaguireDatasetAndTraceEndpoints
                     row.Append(DatasetNaming.CsvEscape(col.DataType)).Append(',');
                     row.Append(DatasetNaming.CsvEscape(col.Category)).Append(',');
                     row.Append(col.Nullable ? "true" : "false").Append(',');
-                    row.Append(DatasetNaming.CsvEscape(col.Description));
+                    row.Append(DatasetNaming.CsvEscape(col.Description)).Append(',');
+                    row.Append(DatasetNaming.CsvEscape(col.Label)).Append(',');
+                    row.Append(DatasetNaming.CsvEscape(SpiderPackageMetadataProvider.FormatValueMap(col.ValueMap)));
                     await csvWriter.WriteLineAsync(row.ToString().AsMemory(), ct).ConfigureAwait(false);
                 }
             }
@@ -597,10 +618,19 @@ internal static class MaguireDatasetAndTraceEndpoints
         cols.AddRange(FixedProvenanceDictionaryColumns);
         foreach (DatasetColumnInfo c in e.Columns)
         {
-            string desc = string.Equals(c.SourceName, c.Name, StringComparison.Ordinal)
-                ? "动态业务字段 / Dynamic business column"
-                : $"动态业务字段（来源 JSON 属性: {c.SourceName}） / Dynamic business column (source: {c.SourceName})";
-            cols.Add(new DatasetDictionaryColumnDto(c.Name, c.SourceName, c.DataType, "business", true, desc));
+            string desc;
+            if (!string.IsNullOrWhiteSpace(c.Description))
+            {
+                desc = c.Description;
+            }
+            else
+            {
+                desc = string.Equals(c.SourceName, c.Name, StringComparison.Ordinal)
+                    ? "动态业务字段 / Dynamic business column"
+                    : $"动态业务字段（来源 JSON 属性: {c.SourceName}） / Dynamic business column (source: {c.SourceName})";
+            }
+
+            cols.Add(new DatasetDictionaryColumnDto(c.Name, c.SourceName, c.DataType, "business", true, desc, c.Label, c.ValueMap));
         }
 
         return new DatasetDictionaryTableDto(
@@ -618,7 +648,8 @@ internal static class MaguireDatasetAndTraceEndpoints
             e.LatestRunId?.ToString(CultureInfo.InvariantCulture),
             e.LatestCollectedAtUtc,
             e.UpdatedAtUtc,
-            cols);
+            cols,
+            e.Description);
     }
 
     private static string BuildDictionaryScopeSlug(string? schemaId, string? spiderId, string? packageId)
@@ -683,6 +714,12 @@ internal static class MaguireDatasetAndTraceEndpoints
         {
             sb.AppendLine($"## `{MdEscape(t.TableName)}` — {MdEscape(t.DisplayName)}");
             sb.AppendLine();
+            if (!string.IsNullOrWhiteSpace(t.Description))
+            {
+                sb.AppendLine(MdEscape(t.Description));
+                sb.AppendLine();
+            }
+
             sb.AppendLine("| 元数据 / Metadata | 值 / Value |");
             sb.AppendLine("| --- | --- |");
             sb.AppendLine($"| Schema ID | `{MdEscape(t.SchemaId)}` |");
@@ -695,11 +732,12 @@ internal static class MaguireDatasetAndTraceEndpoints
             sb.AppendLine($"| 最近采集时间 / Latest Collected At | {MdEscape(t.LatestCollectedAtUtc?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture) ?? "-")} |");
             sb.AppendLine();
 
-            sb.AppendLine("| 列名 / Column | 来源字段 / Source Field | 类型 / Type | 分类 / Category | 可空 / Nullable | 说明 / Description |");
-            sb.AppendLine("| --- | --- | --- | --- | :---: | --- |");
+            sb.AppendLine("| 列名 / Column | 中文名 / Label | 来源字段 / Source Field | 类型 / Type | 分类 / Category | 可空 / Nullable | 字段说明 / Description | 码值映射 / ValueMap |");
+            sb.AppendLine("| --- | --- | --- | --- | --- | :---: | --- | --- |");
             foreach (DatasetDictionaryColumnDto c in t.Columns)
             {
-                sb.AppendLine($"| `{MdEscape(c.Name)}` | `{MdEscape(c.SourceName)}` | `{MdEscape(c.DataType)}` | {MdEscape(c.Category)} | {(c.Nullable ? "YES" : "NO")} | {MdEscape(c.Description)} |");
+                string valueMapText = SpiderPackageMetadataProvider.FormatValueMap(c.ValueMap);
+                sb.AppendLine($"| `{MdEscape(c.Name)}` | {MdEscape(c.Label ?? "-")} | `{MdEscape(c.SourceName)}` | `{MdEscape(c.DataType)}` | {MdEscape(c.Category)} | {(c.Nullable ? "YES" : "NO")} | {MdEscape(c.Description)} | {MdEscape(string.IsNullOrEmpty(valueMapText) ? "-" : valueMapText)} |");
             }
 
             sb.AppendLine();
@@ -794,14 +832,30 @@ internal static class MaguireDatasetAndTraceEndpoints
             return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Not Found", $"Dataset '{decodedSchema}' was not found.");
         }
 
+        DatasetRegistryEntry? meta = await datasetStore.GetDatasetAsync(resolvedTenant!, decodedSchema, ct).ConfigureAwait(false);
+        string? displayName = page.DisplayName ?? meta?.DisplayName;
+        string? description = page.Description ?? meta?.Description;
+        IReadOnlyList<DatasetColumnInfo> enrichedCols = page.Columns;
+
+        if (meta is not null)
+        {
+            IReadOnlyList<DatasetRegistryEntry> enrichedList = await EnrichDatasetsAsync(ctx, datasetStore, [meta], ct).ConfigureAwait(false);
+            DatasetRegistryEntry enrichedMeta = enrichedList[0];
+            displayName = enrichedMeta.DisplayName;
+            description = enrichedMeta.Description;
+            enrichedCols = enrichedMeta.Columns;
+        }
+
         DatasetRecordItemDto[] items = page.Items.Select(ToRecordItemDto).ToArray();
         return Results.Ok(new DatasetRecordsPageDto(
             page.SchemaId,
             page.TableName,
             page.SpiderId,
-            page.Columns.Select(static c => new DatasetColumnDto(c.Name, c.SourceName, c.DataType)).ToArray(),
+            enrichedCols.Select(static c => new DatasetColumnDto(c.Name, c.SourceName, c.DataType, c.Label, c.Description, c.ValueMap)).ToArray(),
             page.TotalCount,
-            items));
+            items,
+            displayName,
+            description));
     }
 
     private static async Task ExportDatasetAsync(
@@ -1111,7 +1165,7 @@ internal static class MaguireDatasetAndTraceEndpoints
         e.TableName,
         e.SpiderId,
         e.DisplayName,
-        e.Columns.Select(static c => new DatasetColumnDto(c.Name, c.SourceName, c.DataType)).ToArray(),
+        e.Columns.Select(static c => new DatasetColumnDto(c.Name, c.SourceName, c.DataType, c.Label, c.Description, c.ValueMap)).ToArray(),
         e.RowCount,
         e.LatestRunId?.ToString(CultureInfo.InvariantCulture),
         e.LatestCollectedAtUtc,
@@ -1120,7 +1174,287 @@ internal static class MaguireDatasetAndTraceEndpoints
         e.TotalSizeBytes,
         e.TableSizeBytes,
         e.IndexSizeBytes,
-        e.Columns.Count);
+        e.Columns.Count,
+        e.Description);
+
+    private static async Task<IResult> GetSpiderVersionDocsAsync(
+        HttpContext ctx,
+        string packageId,
+        string version,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!HasDocsReadScope(caller))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks spiders:read or runs:read permission.");
+        }
+
+        IPluginRegistryStore? registryStore = ctx.RequestServices.GetService<IPluginRegistryStore>();
+        if (registryStore is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status501NotImplemented, "Not Available", "Plugin registry store is not configured.");
+        }
+
+        string decodedPackageId = Uri.UnescapeDataString(packageId);
+        string decodedVersion = Uri.UnescapeDataString(version);
+        PluginVersionRecord? record = await FindPackageVersionAsync(registryStore, decodedPackageId, decodedVersion, ct).ConfigureAwait(false);
+        if (record is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Not Found", $"Package version '{decodedPackageId}@{decodedVersion}' was not found.");
+        }
+
+        MaguireServerOptions? serverOptions = ctx.RequestServices.GetService<MaguireServerOptions>();
+        SpiderPackageDocsResponse docs = SpiderPackageMetadataProvider.GetDocumentationIndex(serverOptions?.PackagesRoot, record);
+        return Results.Ok(docs);
+    }
+
+    private static async Task<IResult> GetSpiderVersionDocFileAsync(
+        HttpContext ctx,
+        string packageId,
+        string version,
+        string? path,
+        CancellationToken ct)
+    {
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!HasDocsReadScope(caller))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks spiders:read or runs:read permission.");
+        }
+
+        IPluginRegistryStore? registryStore = ctx.RequestServices.GetService<IPluginRegistryStore>();
+        if (registryStore is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status501NotImplemented, "Not Available", "Plugin registry store is not configured.");
+        }
+
+        string decodedPackageId = Uri.UnescapeDataString(packageId);
+        string decodedVersion = Uri.UnescapeDataString(version);
+        PluginVersionRecord? record = await FindPackageVersionAsync(registryStore, decodedPackageId, decodedVersion, ct).ConfigureAwait(false);
+        if (record is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Not Found", $"Package version '{decodedPackageId}@{decodedVersion}' was not found.");
+        }
+
+        MaguireServerOptions? serverOptions = ctx.RequestServices.GetService<MaguireServerOptions>();
+        if (!SpiderPackageMetadataProvider.TryResolveDocFile(
+            serverOptions?.PackagesRoot,
+            record,
+            path,
+            out ResolvedSpiderDocFile? resolved,
+            out SpiderDocResolveErrorKind errorKind,
+            out string? errorMessage) || resolved is null)
+        {
+            int statusCode = errorKind switch
+            {
+                SpiderDocResolveErrorKind.NotFound => StatusCodes.Status404NotFound,
+                SpiderDocResolveErrorKind.PayloadTooLarge => StatusCodes.Status413PayloadTooLarge,
+                _ => StatusCodes.Status400BadRequest,
+            };
+            string title = errorKind switch
+            {
+                SpiderDocResolveErrorKind.NotFound => "Not Found",
+                SpiderDocResolveErrorKind.PayloadTooLarge => "Payload Too Large",
+                _ => "Invalid Path",
+            };
+            return MaguireAuthHttpContextExtensions.Problem(statusCode, title, errorMessage ?? "Invalid documentation file path.");
+        }
+
+        ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        ctx.Response.Headers.CacheControl = "private, max-age=86400, immutable";
+        return Results.File(resolved.FullPath, resolved.ContentType);
+    }
+
+    private static bool HasDocsReadScope(CallerPrincipal caller) =>
+        caller.HasScope("spiders:read") || caller.HasScope("spiders:write") || caller.HasScope("runs:read");
+
+    private static async ValueTask<PluginVersionRecord?> FindPackageVersionAsync(
+        IPluginRegistryStore registryStore,
+        string packageId,
+        string version,
+        CancellationToken ct)
+    {
+        IReadOnlyList<PluginVersionRecord> versions = await registryStore
+            .ListVersionsAsync(packageId, includeDevSessions: true, ct)
+            .ConfigureAwait(false);
+
+        return versions
+            .Where(v => string.Equals(v.VersionId.Version, version, StringComparison.Ordinal))
+            .OrderBy(static v => v.IsDevSession)
+            .ThenByDescending(static v => v.IsDefaultActive)
+            .ThenByDescending(static v => v.Revision)
+            .FirstOrDefault();
+    }
+
+    private static async ValueTask<IReadOnlyList<DatasetRegistryEntry>> EnrichDatasetsAsync(
+        HttpContext ctx,
+        IDatasetStore datasetStore,
+        IReadOnlyList<DatasetRegistryEntry> entries,
+        CancellationToken ct)
+    {
+        if (entries.Count == 0)
+        {
+            return entries;
+        }
+
+        IPluginRegistryStore? registryStore = ctx.RequestServices.GetService<IPluginRegistryStore>();
+        if (registryStore is null)
+        {
+            return entries;
+        }
+
+        IReadOnlyList<PluginVersionRecord> versions;
+        try
+        {
+            versions = await registryStore.ListVersionsAsync(packageId: null, includeDevSessions: false, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            return entries;
+        }
+
+        if (versions.Count == 0)
+        {
+            return entries;
+        }
+
+        Dictionary<string, PluginVersionRecord> byPackage = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, PluginVersionRecord> bySpider = new(StringComparer.OrdinalIgnoreCase);
+        foreach (PluginVersionRecord v in versions
+            .OrderByDescending(static r => r.IsDefaultActive)
+            .ThenByDescending(static r => r.Revision)
+            .ThenByDescending(static r => r.UpdatedAtUtc))
+        {
+            byPackage.TryAdd(v.VersionId.PackageId, v);
+            foreach (SpiderId sid in v.SpiderIds)
+            {
+                if (!string.IsNullOrWhiteSpace(sid.Value))
+                {
+                    bySpider.TryAdd(sid.Value, v);
+                }
+            }
+        }
+
+        MaguireServerOptions? serverOptions = ctx.RequestServices.GetService<MaguireServerOptions>();
+        string? packagesRoot = serverOptions?.PackagesRoot;
+
+        DatasetRegistryEntry[] result = new DatasetRegistryEntry[entries.Count];
+        for (int i = 0; i < entries.Count; i++)
+        {
+            DatasetRegistryEntry entry = entries[i];
+            PluginVersionRecord? version = null;
+            if (!string.IsNullOrWhiteSpace(entry.PackageId))
+            {
+                byPackage.TryGetValue(entry.PackageId, out version);
+            }
+
+            if (version is null && !string.IsNullOrWhiteSpace(entry.SpiderId))
+            {
+                bySpider.TryGetValue(entry.SpiderId, out version);
+            }
+
+            if (version is null)
+            {
+                result[i] = entry;
+                continue;
+            }
+
+            DatasetSchemaCatalog? catalog = SpiderPackageMetadataProvider.GetDatasetSchemaCatalog(packagesRoot, version);
+            DatasetRegistryEntry enriched = SpiderPackageMetadataProvider.EnrichDatasetEntry(entry, catalog);
+            result[i] = enriched;
+
+            if (catalog is not null)
+            {
+                await TryApplyCommentsOnceAsync(datasetStore, enriched, version.VersionId.ContentHash, ct).ConfigureAwait(false);
+            }
+        }
+
+        return result;
+    }
+
+    private static async ValueTask TryApplyCommentsOnceAsync(
+        IDatasetStore datasetStore,
+        DatasetRegistryEntry entry,
+        string contentHash,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(entry.TableName))
+        {
+            return;
+        }
+
+        string cacheKey = $"{entry.TableName}|{contentHash}";
+        if (AppliedCommentVersions.TryGetValue(entry.TableName, out string? existingHash) &&
+            string.Equals(existingHash, cacheKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        string? tableComment = BuildTableComment(entry.DisplayName, entry.Description);
+        Dictionary<string, string> columnComments = new(StringComparer.Ordinal);
+        foreach (DatasetColumnInfo col in entry.Columns)
+        {
+            string? comment = BuildColumnComment(col);
+            if (!string.IsNullOrWhiteSpace(comment))
+            {
+                columnComments[col.Name] = comment;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(tableComment) && columnComments.Count == 0)
+        {
+            AppliedCommentVersions[entry.TableName] = cacheKey;
+            return;
+        }
+
+        try
+        {
+            await datasetStore.ApplyCommentsAsync(entry.TableName, tableComment, columnComments, ct).ConfigureAwait(false);
+            AppliedCommentVersions[entry.TableName] = cacheKey;
+        }
+        catch
+        {
+            // Non-fatal: comment sync is best-effort for database GUI ergonomics.
+        }
+    }
+
+    private static string? BuildTableComment(string? displayName, string? description)
+    {
+        bool hasDisplay = !string.IsNullOrWhiteSpace(displayName);
+        bool hasDesc = !string.IsNullOrWhiteSpace(description);
+        if (!hasDisplay && !hasDesc)
+        {
+            return null;
+        }
+
+        if (hasDisplay && hasDesc)
+        {
+            return $"{displayName!.Trim()} — {description!.Trim()}";
+        }
+
+        return (displayName ?? description)!.Trim();
+    }
+
+    private static string? BuildColumnComment(DatasetColumnInfo col)
+    {
+        List<string> parts = [];
+        if (!string.IsNullOrWhiteSpace(col.Label))
+        {
+            parts.Add(col.Label.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(col.Description))
+        {
+            parts.Add(col.Description.Trim());
+        }
+
+        string valueMap = SpiderPackageMetadataProvider.FormatValueMap(col.ValueMap);
+        if (!string.IsNullOrEmpty(valueMap))
+        {
+            parts.Add($"[{valueMap}]");
+        }
+
+        return parts.Count == 0 ? null : string.Join(" - ", parts);
+    }
 
     private static DatasetRecordItemDto ToRecordItemDto(DatasetRecordItem item) => new(
         item.ResultId,

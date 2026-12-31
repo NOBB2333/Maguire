@@ -618,8 +618,8 @@ public sealed class HostMultiPartitionTransferIntegrationTests
     {
         public bool RejectPartitionRenew { get; set; }
 
-        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default) =>
-            inner.RegisterWorkerAsync(worker, pluginVersions, ct);
+        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default, string? zone = null) =>
+            inner.RegisterWorkerAsync(worker, pluginVersions, ct, zone);
 
         public ValueTask<bool> HeartbeatAsync(WorkerIdentity worker, long telemetrySequence, CancellationToken ct = default) =>
             inner.HeartbeatAsync(worker, telemetrySequence, ct);

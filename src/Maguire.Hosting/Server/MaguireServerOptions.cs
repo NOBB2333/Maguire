@@ -78,6 +78,11 @@ public sealed class MaguireServerOptions
     public string WorkerId { get; init; } = "host-worker-1";
 
     /// <summary>
+    /// Gets or sets the optional Worker zone/rack label reported during cluster registration.
+    /// </summary>
+    public string? WorkerZone { get; init; }
+
+    /// <summary>
     /// Gets or sets the monotonic Worker process incarnation.
     /// </summary>
     public long WorkerIncarnation { get; init; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -134,9 +139,19 @@ public sealed class MaguireServerOptions
     public TimeSpan IdlePollInterval { get; init; } = TimeSpan.FromMilliseconds(15);
 
     /// <summary>
+    /// Gets or sets the maximum worker idle poll interval under adaptive exponential backoff (defaults to 500 milliseconds).
+    /// </summary>
+    public TimeSpan MaxIdlePollInterval { get; init; } = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>
     /// Gets or sets the coordinator sweep interval (defaults to 50 milliseconds).
     /// </summary>
     public TimeSpan CoordinatorSweepInterval { get; init; } = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>
+    /// Gets or sets the maximum coordinator idle sweep interval under adaptive exponential backoff (defaults to 1000 milliseconds).
+    /// </summary>
+    public TimeSpan MaxCoordinatorIdleSweepInterval { get; init; } = TimeSpan.FromMilliseconds(1000);
 
     /// <summary>
     /// Gets or sets the optional Base64-encoded 256-bit AES-GCM master key used to encrypt tenant secrets at rest.

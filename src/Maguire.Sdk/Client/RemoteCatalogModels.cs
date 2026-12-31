@@ -875,3 +875,30 @@ public sealed record RemoteDevInvokeResult(
     JsonElement? Output,
     string? ErrorCategory,
     string? ErrorMessage);
+
+/// <summary>
+/// Run-level distributed worker routing policy returned and submitted via Open Control API.
+/// </summary>
+public sealed record RemoteRunRoutingPolicy(
+    string Strategy,
+    IReadOnlyList<string>? TargetZones = null,
+    IReadOnlyList<string>? TargetWorkerIds = null);
+
+/// <summary>
+/// Result returned by <c>PATCH /v1/runs/{id}/routing</c>.
+/// </summary>
+public sealed record RemoteUpdateRunRoutingResult(
+    string RunId,
+    RemoteRunRoutingPolicy RoutingPolicy,
+    int ReassignedTaskCount,
+    IReadOnlyList<int> EligiblePartitions,
+    RemoteRunRecord? Run = null);
+
+/// <summary>
+/// Result returned by <c>POST /v1/cluster/rebalance</c>.
+/// </summary>
+public sealed record RemoteClusterRebalanceResult(
+    int RebalancedCount,
+    int ActiveWorkerCount,
+    int PartitionCount,
+    IReadOnlyList<RemotePartitionOwnership> Partitions);

@@ -10,7 +10,7 @@ public static class SqliteDatabaseMigrator
     /// <summary>
     /// Current schema migration version applied by this migrator.
     /// </summary>
-    public const int CurrentSchemaVersion = 13;
+    public const int CurrentSchemaVersion = 14;
 
     /// <summary>
     /// Normalizes file-backed SQLite WAL connection strings away from <c>Cache=Shared</c> (which degrades WAL MVCC
@@ -774,7 +774,8 @@ public static class SqliteDatabaseMigrator
                    (10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (11, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                    (12, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                   (13, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+                   (13, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                   (14, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
             """;
 
         await using SqliteCommand cmd = connection.CreateCommand();
@@ -808,6 +809,7 @@ public static class SqliteDatabaseMigrator
         await EnsureColumnExistsAsync(connection, "runtime_run", "terminal_at", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "runtime_run", "source_kind", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "runtime_run", "plan_id", "TEXT NULL", ct).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, "runtime_run", "routing_policy_json", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "runtime_plan_occurrence", "fire_id", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "runtime_plan_occurrence", "reason", "TEXT NULL", ct).ConfigureAwait(false);
         await EnsureColumnExistsAsync(connection, "cluster_worker", "activity_json", "BLOB NULL", ct).ConfigureAwait(false);

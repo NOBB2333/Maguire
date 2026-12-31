@@ -52,6 +52,22 @@ public sealed record SubmitTaskItemRequest(
     int MaxAttempts = 3);
 
 /// <summary>
+/// Distributed worker routing policy DTO for Runs (<c>AutoBalanced</c>, <c>Zone</c>, or <c>PinnedWorkers</c>).
+/// </summary>
+public sealed record RunRoutingPolicyDto(
+    string Strategy,
+    IReadOnlyList<string>? TargetZones = null,
+    IReadOnlyList<string>? TargetWorkerIds = null);
+
+/// <summary>
+/// Request payload for <c>PATCH /v1/runs/{id}/routing</c>.
+/// </summary>
+public sealed record UpdateRunRoutingHttpRequest(
+    string Strategy,
+    IReadOnlyList<string>? TargetZones = null,
+    IReadOnlyList<string>? TargetWorkerIds = null);
+
+/// <summary>
 /// Request payload for <c>POST /v1/runs</c>.
 /// </summary>
 public sealed record CreateRunHttpRequest(
@@ -64,7 +80,8 @@ public sealed record CreateRunHttpRequest(
     string? IdempotencyKey = null,
     IReadOnlyList<SubmitTaskItemRequest>? Tasks = null,
     string? SourceKind = null,
-    string? PlanId = null);
+    string? PlanId = null,
+    RunRoutingPolicyDto? RoutingPolicy = null);
 
 /// <summary>
 /// Request payload for <c>POST /v1/runs/{id}/tasks</c>.
@@ -207,7 +224,8 @@ public sealed record SpiderOperationsResponseDto(
     string ActiveVersion,
     string ContentHash,
     IReadOnlyList<SpiderOperationDto> Operations,
-    IReadOnlyList<string> HandlerIds);
+    IReadOnlyList<string> HandlerIds,
+    JsonElement? ConfigurationSchema = null);
 
 /// <summary>
 /// Response payload for <c>POST .../invoke</c> and <c>GET /v1/invocations/{id}</c>.
@@ -250,7 +268,8 @@ public sealed record RunRecordDto(
     DateTimeOffset? StartedAtUtc = null,
     DateTimeOffset? TerminalAtUtc = null,
     string? SourceKind = null,
-    string? PlanId = null);
+    string? PlanId = null,
+    RunRoutingPolicyDto? RoutingPolicy = null);
 
 /// <summary>
 /// Response payload for <c>GET /v1/runs/{id}/progress</c>.

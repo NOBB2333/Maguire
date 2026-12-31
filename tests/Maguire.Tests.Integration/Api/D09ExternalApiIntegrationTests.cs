@@ -398,7 +398,7 @@ public sealed class D09ExternalApiIntegrationTests
 
             JsonElement caps = await remote.GetCapabilitiesAsync(ct);
             Assert.Equal("Maguire.Framework", caps.GetProperty("product").GetString());
-            Assert.Equal(13, caps.GetProperty("schemaVersion").GetInt32());
+            Assert.Equal(14, caps.GetProperty("schemaVersion").GetInt32());
 
             RemoteSpiderOperationsResponse ops = await remote.GetSpiderOperationsAsync("cli-demo", ct: ct);
             Assert.Contains(ops.Operations, static o => o.OperationId == "ping");
@@ -2518,7 +2518,7 @@ public sealed class D09ExternalApiIntegrationTests
 
     private sealed class TestClusterCoordinator : IClusterCoordinator
     {
-        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default) =>
+        public ValueTask<WorkerState> RegisterWorkerAsync(WorkerIdentity worker, IReadOnlyList<SpiderVersionId> pluginVersions, CancellationToken ct = default, string? zone = null) =>
             ValueTask.FromResult(WorkerState.Active);
 
         public ValueTask<bool> HeartbeatAsync(WorkerIdentity worker, long telemetrySequence, CancellationToken ct = default) =>

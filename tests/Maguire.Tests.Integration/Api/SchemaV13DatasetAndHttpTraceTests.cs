@@ -9,6 +9,7 @@ using Maguire.Abstractions.Ports;
 using Maguire.Cluster;
 using Maguire.Hosting.Api;
 using Maguire.Hosting.Plugins.Loading;
+using Maguire.Hosting.Plugins.Packaging;
 using Maguire.Hosting.Plugins.Registry;
 using Maguire.Hosting.Server;
 using Maguire.Persistence.PostgreSql;
@@ -61,7 +62,7 @@ public sealed class SchemaV13DatasetAndHttpTraceTests
 
         // 1. Capabilities check
         JsonElement caps = await fixture.AdminClient.GetCapabilitiesAsync(ct);
-        Assert.Equal(13, caps.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(14, caps.GetProperty("schemaVersion").GetInt32());
         string[] features = caps.GetProperty("features").EnumerateArray().Select(static e => e.GetString()!).ToArray();
         Assert.Contains("http-trace", features);
         Assert.Contains("datasets", features);
@@ -387,6 +388,204 @@ public sealed class SchemaV13DatasetAndHttpTraceTests
         Assert.DoesNotContain(await fixture.TenantAClient.ListDatasetsAsync(ct: ct), d => d.SchemaId == SchoolSummarySchema);
     }
 
+    [Theory]
+    [InlineData(BackendKind.Sqlite)]
+    [InlineData(BackendKind.PostgreSql)]
+    public async Task PackageDocs_And_DatasetSchemaDictionaryEnrichment_And_PostgresComments(BackendKind backend)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using V13Fixture fixture = await V13Fixture.CreateAsync(backend, ct);
+
+        TenantId tenantA = new("tenant-a");
+        SolutionId sol = new("sol-gaokao");
+        SpiderId spider = new("gaokao-schools");
+        string contentHash = "sha256:abcdef0123456789000000000000000000000000000000000000000000000099";
+        SpiderVersionId version = new("gaokao.docs.pkg", "2.0.0", contentHash);
+
+        // Stage a package with docs/ and schemas/datasets.json using the exact installer path convention.
+        string stagedDir = SpiderPackageMetadataProvider.ResolveStagedDirectory(
+            fixture.PackagesRoot,
+            version.PackageId,
+            version.Version,
+            contentHash);
+        Directory.CreateDirectory(Path.Combine(stagedDir, "docs"));
+        Directory.CreateDirectory(Path.Combine(stagedDir, "schemas"));
+
+        SpiderPackageManifest manifest = new()
+        {
+            PackageId = version.PackageId,
+            Version = version.Version,
+            SdkVersion = "1.0.0",
+            EntryAssembly = "Gaokao.Spider.dll",
+            EntryType = "Gaokao.Spider.Registration",
+            Spiders = [new SpiderManifestEntry(spider.Value, ["fetch_school"])],
+            Documentation = new SpiderDocumentationManifest("docs", "docs/README.md"),
+            DatasetSchema = "schemas/datasets.json",
+        };
+        await File.WriteAllTextAsync(Path.Combine(stagedDir, "spider.json"), manifest.ToJson(), ct);
+        await File.WriteAllTextAsync(Path.Combine(stagedDir, "docs", "README.md"), "# 高校采集说明\n\n详细说明文档", ct);
+        await File.WriteAllBytesAsync(Path.Combine(stagedDir, "docs", "arch.png"), [0x89, 0x50, 0x4E, 0x47], ct);
+        await File.WriteAllTextAsync(Path.Combine(stagedDir, "docs", "evil.svg"), "<svg onload='alert(1)'/>", ct);
+        await File.WriteAllTextAsync(Path.Combine(stagedDir, "docs", "page.html"), "<html>bad</html>", ct);
+        await File.WriteAllTextAsync(Path.Combine(stagedDir, "schemas", "datasets.json"), """
+            {
+              "datasets": {
+                "Maguire.Spiders.Gaokao.GaokaoSchoolDetailDto": {
+                  "displayName": "高校详情表",
+                  "description": "全国高校基础信息与标签",
+                  "fields": {
+                    "f985": {
+                      "label": "是否985",
+                      "description": "985工程院校标识",
+                      "valueMap": { "1": "是", "2": "否" }
+                    },
+                    "schoolName": {
+                      "label": "院校名称",
+                      "description": "教育部标准院校全称"
+                    }
+                  }
+                }
+              }
+            }
+            """, ct);
+
+        await fixture.PluginRegistryStore.RegisterVersionAsync(
+            new PluginVersionRegistration(
+                version,
+                manifest.SdkVersion,
+                manifest.EntryAssembly,
+                manifest.EntryType,
+                manifest.ToJson(),
+                stagedDir,
+                [spider],
+                InitialState: PluginLifecycleState.Loaded),
+            ct);
+        await fixture.PluginRegistryStore.ActivateVersionAsync(version, PluginActivationMode.GracefulDrain, ct);
+
+        // Seed 1 dataset row with f985 & schoolName fields.
+        RunRecord runA = await fixture.RunStore.CreateRunAsync(
+            new CreateRunRequest(tenantA, sol, spider, version, SourceKind: "Api"),
+            ct);
+        IReadOnlyList<TaskSubmissionReceipt> receipts = await fixture.FrontierStore.SubmitAsync(
+            runA.RunId,
+            [new TaskSubmissionItem(MakeTaskSpec(tenantA, sol, spider, version, "school-1001"), MakeDedupKey(tenantA, runA.RunId, "docs-k1"))],
+            ct);
+        WorkerIdentity worker = new(new WorkerId("worker-v13"), 1);
+        await fixture.Coordinator.RegisterWorkerAsync(worker, [version], ct);
+        await fixture.Coordinator.AcquirePartitionAsync(new PartitionId(0), worker, TimeSpan.FromSeconds(30), ct);
+        IReadOnlyList<LeasedTask> claimed = await fixture.FrontierStore.ClaimAsync(
+            new TaskClaimRequest(new PartitionId(0), worker, 1, RunId: runA.RunId),
+            TimeSpan.FromSeconds(30),
+            ct);
+        byte[] payload = Encoding.UTF8.GetBytes("""{"schoolName":"清华大学","f985":"1"}""");
+        await fixture.FrontierStore.CommitBatchAsync(
+            [
+                new CommitBatchItem(
+                    claimed[0].TaskId,
+                    claimed[0].AttemptEpoch,
+                    runA.Generation,
+                    new AttemptOutcome(
+                        AttemptOutcomeKind.Succeeded,
+                        new TaskEffects(
+                            [new ResultEffect(SchoolDetailSchema, payload, BusinessKey: "school:1001", IdempotencyKey: "docs-r1")],
+                            [], [], [], [], []))),
+            ],
+            ct);
+
+        // 1. Documentation index endpoint (runs:read is allowed).
+        RemotePackageDocsResponse? docs = await fixture.TenantARunsOnlyClient.GetPackageDocsAsync(version.PackageId, version.Version, ct);
+        Assert.NotNull(docs);
+        Assert.True(docs.HasDocumentation);
+        Assert.Equal("docs", docs.Root);
+        Assert.Equal("docs/README.md", docs.Entry);
+        Assert.Equal(2, docs.Files.Count);
+        Assert.Contains(docs.Files, f => f.Path == "docs/README.md" && f.Title == "高校采集说明" && f.Kind == "markdown");
+        Assert.Contains(docs.Files, f => f.Path == "docs/arch.png" && f.Kind == "image");
+        Assert.DoesNotContain(docs.Files, f => f.Path.Contains(".svg", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(docs.Files, f => f.Path.Contains(".html", StringComparison.OrdinalIgnoreCase));
+
+        // 2. Documentation file download + security headers.
+        using HttpClient rawHttp = new() { BaseAddress = new Uri(fixture.BaseUrl) };
+        rawHttp.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", TenantARunsOnlyToken);
+        using HttpResponseMessage mdResp = await rawHttp.GetAsync($"/v1/spiders/{version.PackageId}/versions/{version.Version}/docs/file?path=docs/README.md", ct);
+        Assert.Equal(HttpStatusCode.OK, mdResp.StatusCode);
+        Assert.Equal("text/markdown; charset=utf-8", mdResp.Content.Headers.ContentType?.ToString());
+        Assert.Equal("nosniff", mdResp.Headers.GetValues("X-Content-Type-Options").Single());
+        Assert.Contains("immutable", mdResp.Headers.CacheControl?.ToString());
+        Assert.Contains("高校采集说明", await mdResp.Content.ReadAsStringAsync(ct));
+
+        // Reject .svg and traversal via HTTP API.
+        using HttpResponseMessage svgResp = await rawHttp.GetAsync($"/v1/spiders/{version.PackageId}/versions/{version.Version}/docs/file?path=docs/evil.svg", ct);
+        Assert.Equal(HttpStatusCode.BadRequest, svgResp.StatusCode);
+        using HttpResponseMessage travResp = await rawHttp.GetAsync($"/v1/spiders/{version.PackageId}/versions/{version.Version}/docs/file?path=../spider.json", ct);
+        Assert.Equal(HttpStatusCode.BadRequest, travResp.StatusCode);
+
+        // SDK file download helper works cleanly.
+        RemotePackageDocFileContent? pngContent = await fixture.TenantARunsOnlyClient.GetPackageDocFileAsync(version.PackageId, version.Version, "docs/arch.png", ct);
+        Assert.NotNull(pngContent);
+        Assert.Equal("image/png", pngContent.ContentType);
+        Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47 }, pngContent.Bytes);
+
+        // 3. Enriched datasets overview, records page, and dictionary exports (markdown, csv, json).
+        IReadOnlyList<RemoteDatasetRegistryEntry> datasets = await fixture.TenantAClient.ListDatasetsAsync(ct: ct);
+        RemoteDatasetRegistryEntry entry = Assert.Single(datasets, d => d.SchemaId == SchoolDetailSchema);
+        Assert.Equal("高校详情表", entry.DisplayName);
+        Assert.Equal("全国高校基础信息与标签", entry.Description);
+        RemoteDatasetColumn f985Col = Assert.Single(entry.Columns, c => c.Name == "f985");
+        Assert.Equal("是否985", f985Col.Label);
+        Assert.Equal("985工程院校标识", f985Col.Description);
+        Assert.Equal("是", f985Col.ValueMap?["1"]);
+        Assert.Equal("否", f985Col.ValueMap?["2"]);
+        RemoteDatasetColumn nameCol = Assert.Single(entry.Columns, c => c.Name == "school_name");
+        Assert.Equal("院校名称", nameCol.Label);
+
+        RemoteDatasetRecordsPage? records = await fixture.TenantAClient.GetDatasetRecordsAsync(SchoolDetailSchema, ct: ct);
+        Assert.NotNull(records);
+        Assert.Equal("高校详情表", records.DisplayName);
+        Assert.Equal("全国高校基础信息与标签", records.Description);
+        Assert.Contains(records.Columns, c => c.Name == "f985" && c.Label == "是否985");
+
+        string dictMd = await fixture.TenantAClient.ExportDatasetDictionaryAsync(schemaId: SchoolDetailSchema, format: "markdown", ct: ct);
+        Assert.Contains("中文名 / Label", dictMd);
+        Assert.Contains("码值映射 / ValueMap", dictMd);
+        Assert.Contains("是否985", dictMd);
+        Assert.Contains("1=是, 2=否", dictMd);
+
+        string dictCsv = await fixture.TenantAClient.ExportDatasetDictionaryAsync(schemaId: SchoolDetailSchema, format: "csv", ct: ct);
+        Assert.Contains("description,label,value_map", dictCsv);
+        Assert.Contains("是否985", dictCsv);
+        Assert.Contains("1=是, 2=否", dictCsv);
+
+        string dictJsonRaw = await fixture.TenantAClient.ExportDatasetDictionaryAsync(schemaId: SchoolDetailSchema, format: "json", ct: ct);
+        RemoteDatasetDictionaryResponse? dictJson = JsonSerializer.Deserialize<RemoteDatasetDictionaryResponse>(dictJsonRaw, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.NotNull(dictJson);
+        RemoteDatasetDictionaryTable dictTable = Assert.Single(dictJson.Tables);
+        Assert.Equal("高校详情表", dictTable.DisplayName);
+        Assert.Equal("全国高校基础信息与标签", dictTable.Description);
+        Assert.Contains(dictTable.Columns, c => c.Name == "f985" && c.Label == "是否985" && c.ValueMap?["1"] == "是");
+
+        // 4. On PostgreSQL, confirm COMMENT ON TABLE & COMMENT ON COLUMN were synced!
+        if (backend == BackendKind.PostgreSql)
+        {
+            string? tableComment = await fixture.QuerySqlScalarStringAsync(
+                "SELECT obj_description('datasets.tbl_gaokao_school_detail'::regclass);",
+                ct);
+            Assert.NotNull(tableComment);
+            Assert.Contains("高校详情表", tableComment);
+
+            string? colComment = await fixture.QuerySqlScalarStringAsync("""
+                SELECT col_description(c.oid, a.attnum)
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_attribute a ON a.attrelid = c.oid
+                WHERE n.nspname = 'datasets' AND c.relname = 'tbl_gaokao_school_detail' AND a.attname = 'f985';
+                """, ct);
+            Assert.NotNull(colComment);
+            Assert.Contains("是否985", colComment);
+            Assert.Contains("1=是, 2=否", colComment);
+        }
+    }
+
     private static TaskSpec MakeTaskSpec(TenantId tenant, SolutionId sol, SpiderId spider, SpiderVersionId version, string businessKey) => new(
         TaskKind.Operation,
         spider,
@@ -455,9 +654,12 @@ public sealed class SchemaV13DatasetAndHttpTraceTests
         public IRunStore RunStore { get; }
         public IFrontierStore FrontierStore { get; }
         public IClusterCoordinator Coordinator { get; }
+        public IPluginRegistryStore PluginRegistryStore { get; }
         public IDatasetStore DatasetStore { get; }
         public IHttpExchangeStore HttpExchangeStore { get; }
         public RequestExecutor RequestExecutor { get; }
+        public string PackagesRoot { get; }
+        public string BaseUrl { get; }
         public RemoteMaguireClient AdminClient { get; }
         public RemoteMaguireClient TenantAClient { get; }
         public RemoteMaguireClient TenantARunsOnlyClient { get; }
@@ -475,9 +677,11 @@ public sealed class SchemaV13DatasetAndHttpTraceTests
             IRunStore runStore,
             IFrontierStore frontierStore,
             IClusterCoordinator coordinator,
+            IPluginRegistryStore pluginRegistryStore,
             IDatasetStore datasetStore,
             IHttpExchangeStore httpExchangeStore,
             RequestExecutor requestExecutor,
+            string packagesRoot,
             string baseUrl)
         {
             _backend = backend;
@@ -491,9 +695,12 @@ public sealed class SchemaV13DatasetAndHttpTraceTests
             RunStore = runStore;
             FrontierStore = frontierStore;
             Coordinator = coordinator;
+            PluginRegistryStore = pluginRegistryStore;
             DatasetStore = datasetStore;
             HttpExchangeStore = httpExchangeStore;
             RequestExecutor = requestExecutor;
+            PackagesRoot = packagesRoot;
+            BaseUrl = baseUrl;
 
             AdminClient = new RemoteMaguireClient(new RemoteMaguireClientOptions { BaseAddress = new Uri(baseUrl), BearerToken = AdminToken });
             TenantAClient = new RemoteMaguireClient(new RemoteMaguireClientOptions { BaseAddress = new Uri(baseUrl), BearerToken = TenantAReadResultsToken });
@@ -653,10 +860,30 @@ public sealed class SchemaV13DatasetAndHttpTraceTests
                 runStore,
                 frontierStore,
                 coordinator,
+                pluginRegistryStore,
                 datasetStore,
                 httpExchangeStore,
                 requestExecutor,
+                srvOpts.PackagesRoot,
                 baseUrl);
+        }
+
+        public async ValueTask<string?> QuerySqlScalarStringAsync(string sql, CancellationToken ct)
+        {
+            if (_backend == BackendKind.PostgreSql)
+            {
+                await using NpgsqlConnection conn = await _pgDataSource!.OpenConnectionAsync(ct).ConfigureAwait(false);
+                await using NpgsqlCommand cmd = new(sql, conn);
+                object? val = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                return val is DBNull or null ? null : Convert.ToString(val);
+            }
+
+            await using SqliteConnection sConn = new(_sqliteConn);
+            await sConn.OpenAsync(ct).ConfigureAwait(false);
+            await using SqliteCommand sCmd = sConn.CreateCommand();
+            sCmd.CommandText = sql;
+            object? sVal = await sCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            return sVal is DBNull or null ? null : Convert.ToString(sVal);
         }
 
         public async ValueTask<long> QuerySqlScalarLongAsync(string sql, CancellationToken ct)

@@ -520,6 +520,8 @@ public sealed class SpiderPackageInstaller
             }
         }
 
+        SpiderPackageMetadataProvider.ValidateDeclaredMetadata(directory, manifest);
+
         return manifest;
     }
 
@@ -559,7 +561,7 @@ public sealed class SpiderPackageInstaller
         return File.Exists(pdb) ? pdb : null;
     }
 
-    private static string ExtractShortHash(string contentHash)
+    internal static string ExtractShortHash(string contentHash)
     {
         string hex = contentHash.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
             ? contentHash["sha256:".Length..]
@@ -567,7 +569,7 @@ public sealed class SpiderPackageInstaller
         return hex.Length >= 12 ? hex[..12] : hex;
     }
 
-    private static string SanitizeSegment(string value)
+    internal static string SanitizeSegment(string value)
     {
         char[] chars = value.Trim().ToCharArray();
         for (int i = 0; i < chars.Length; i++)

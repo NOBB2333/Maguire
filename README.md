@@ -1,8 +1,42 @@
 # Maguire（马奎尔）Framework
 
-**2026-12-18 | 已实现 & 持续验证 | .NET 11 / C# 15**
+**2027-01-01 | 已实现 & 持续验证 | .NET 11 / C# 15 | Schema V14**
 
-本项目命名为 **Maguire（马奎尔）**（灵感源自蜘蛛侠托比·马奎尔），是一个面向分布式数据采集运行时系统的 **.NET 11 / C# 15** 框架仓库（`Maguire.Framework.slnx`，固定 `30` 个工程）。Platform 为独立 6 工程业务管理仓，按总体规范不并入本仓库。
+本项目命名为 **Maguire（马奎尔）**（灵感源自蜘蛛侠托比·马奎尔），是一个面向企业级统一运行时与分布式数据采集的 **.NET 11 / C# 15** 框架仓库（`Maguire.Framework.slnx`，固定 `30` 个工程）。配套管控台与 B2B 数据交付平台见独立仓库 [Maguire.Platform](https://github.com/NOBB2333/Maguire.Platform)。
+
+## 分布式多机执行实景（并行 vs 定向隔离）
+
+> 以下均为真实双节点（`worker-local-01` `cn-east` 负责分片 `#0, #3` + 纯 gRPC `worker-local-02` `cn-west` 负责分片 `#1, #2`）联调实拍截图，零 mock 数据。
+
+### 1. 两个节点一起跑（`AutoBalanced`） vs 分开跑（`PinnedWorkers`）
+
+<table>
+  <tr>
+    <th width="50%">两个一起跑 · 全集群自动均衡（Run #1478）</th>
+    <th width="50%">分开跑 · 指定节点定向隔离（Run #1479）</th>
+  </tr>
+  <tr>
+    <td align="center"><a href="./DOC-Maguire/assets/cluster-dual-parallel.png"><img src="./DOC-Maguire/assets/cluster-dual-parallel.png" alt="双节点并行执行 cluster-dual-parallel" /></a><br/><sub>两台 Worker 同时并行执行（<code>8/3</code> 与 <code>8/5</code>），底部实时连线同时指向两节点</sub></td>
+    <td align="center"><a href="./DOC-Maguire/assets/cluster-single-isolated.png"><img src="./DOC-Maguire/assets/cluster-single-isolated.png" alt="单节点定向隔离执行 cluster-single-isolated" /></a><br/><sub>仅 <code>worker-local-02</code>（<code>cn-west</code>）执行（<code>8/8</code>），<code>worker-local-01</code> 空闲待命（<code>0/0</code>）</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="./DOC-Maguire/assets/quota-dual-parallel.png"><img src="./DOC-Maguire/assets/quota-dual-parallel.png" alt="02-quota 双节点并行全景图" /></a><br/><sub><code>02-quota</code> 6 层实时配额全景图：<code>Run #1478 [全集群均衡]</code> 授权至双节点</sub></td>
+    <td align="center"><a href="./DOC-Maguire/assets/quota-single-isolated.png"><img src="./DOC-Maguire/assets/quota-single-isolated.png" alt="02-quota 单节点定向全景图" /></a><br/><sub><code>02-quota</code> 6 层实时配额全景图：<code>Run #1479 [指定 1 台]</code> 仅下发 <code>worker-local-02</code></sub></td>
+  </tr>
+</table>
+
+### 2. 横向扩容接入与运行中热切节点路由（Schema V14）
+
+<table>
+  <tr>
+    <th width="50%">纯 Worker 横向扩容向导（零 Platform 依赖）</th>
+    <th width="50%">运行中热调整分配策略（原子迁移待跑任务）</th>
+  </tr>
+  <tr>
+    <td align="center"><a href="./DOC-Maguire/assets/cluster-onboarding-wizard.png"><img src="./DOC-Maguire/assets/cluster-onboarding-wizard.png" alt="纯 Worker 横向扩容向导" /></a><br/><sub>填节点名/区域/并发/主控 gRPC 地址，一键复制 Linux/macOS 或 Docker 启动命令</sub></td>
+    <td align="center"><a href="./DOC-Maguire/assets/runs-hot-routing-modal.png"><img src="./DOC-Maguire/assets/runs-hot-routing-modal.png" alt="运行中热调整分布式路由策略" /></a><br/><sub>调用 <code>PATCH /v1/runs/{id}/routing</code> 不中断在途任务，迁移 <code>Ready/RetryWait</code> 队列</sub></td>
+  </tr>
+</table>
 
 ## 构建、测试与运行
 
@@ -20,12 +54,29 @@ dotnet test Maguire.Framework.slnx -c Release --no-build
 # 运行内嵌多步签名 + 子任务 + CAS 资产端到端示例
 dotnet run --project samples/Maguire.Samples/Maguire.Samples.csproj -c Release --no-build
 
-# 启动独立宿主（支持 all / api / coordinator / worker 角色与 sqlite / postgres 存储）
+# 单机模式（SQLite）
 dotnet run --project host/Maguire.Host/Maguire.Host.csproj -c Release -- doctor --storage sqlite --connection "Data Source=/tmp/maguire.db"
 dotnet run --project host/Maguire.Host/Maguire.Host.csproj -c Release -- serve --role all --storage sqlite --connection "Data Source=/tmp/maguire.db" --api-keys "dev-key=tenant-a:true:spiders:write,policies:write,cluster:write"
+
+# 分布式双节点模式（PostgreSQL 16 + 有界 HRW 自动均衡 + gRPC ListPartitions 自动发现分片）
+# 节点 1（主控 + 执行，cn-east，分片数 4）
+dotnet host/Maguire.Host/bin/Release/net11.0/Maguire.Host.dll --role All --storage Postgres \
+  --connection "Host=<PG>;Port=5432;Database=maguire_runtime;Username=postgres;Password=<PW>" \
+  --port 5080 --grpc-port 5081 --partitions 4 --worker-id worker-01 --zone cn-east --concurrency 8
+
+# 节点 2..N（远端纯 Worker，零 Platform 依赖，自动发现分片拓扑）
+dotnet host/Maguire.Host/bin/Release/net11.0/Maguire.Host.dll --role Worker --storage Postgres \
+  --connection "Host=<PG>;Port=5432;Database=maguire_runtime;Username=postgres;Password=<PW>" \
+  --worker-id worker-02 --zone cn-west --coordinator-grpc http://<MAIN_HOST>:5081 --coordinator-token "<TOKEN>" --concurrency 8
 ```
 
-> **当前已验范围与未验边界**：单机核心组件、SQLite WAL 与本地 PostgreSQL 16.14（含双库物理分片、3 进程拆分角色部署、`python3` 外部 API 客户端与 `Maguire.Samples`）已在本机实测通过；多节点 Linux 10GbE 集群规模（WP10 `W01–W18`）、72 小时连续稳定性（`P18`/`W10`）、外部 Docker 容器集群（Redis/RabbitMQ/Kafka/MinIO）、PG 同步备库切换（`R13`）、云端远程 SSH DevWorker（`D07` 云端部分）与独立 Platform 仓库（WP11）仍保持 `NOT_RUN` / `BLOCKED`，详见 [implementation-status](docs/implementation-status.md)。
+## 实战文档与 AI Agent 手册（`DOC-Maguire/`）
+
+- [DOC-Maguire 导航](DOC-Maguire/README.md)：中文快速上手、架构机制、SDK 开发、Host API 运维与 AI 手册
+- [05-AI-AGENT-PLAYBOOK.md](DOC-Maguire/05-AI-AGENT-PLAYBOOK.md)：面向 AI Agent / 研发的 `.spider` 开发打包、HTTP API (`5080`) 调度排障与多机部署标准流程
+- `.agents/skills/maguire-spider-dev/SKILL.md`：爬虫包开发与文档三件套（`schemas/config.json`、`schemas/datasets.json`、`docs/` 禁 SVG）Skill
+
+> **当前已验范围与未验边界**：单机核心组件、SQLite WAL、本地 PostgreSQL 16.14（含 Schema V14 有界 HRW 自动分片均衡、`ListPartitions` 拓扑发现、运行级 `AutoBalanced / Zone / PinnedWorkers` 路由及运行中热迁移实测 6:6 并行 / 0:12 隔离 / 24 任务热切迁移 6 条零失败、`datasets.tbl_*`、`runtime.http_exchange` 180 天抓包、`python3` 外部客户端与 `Maguire.Samples`）已在本机实测通过；跨机房多节点 Linux 10GbE 集群规模（WP10 `W01–W18`）、72 小时连续稳定性（`P18`/`W10`）、外部 Docker 容器集群（Redis/RabbitMQ/Kafka/MinIO）、PG 同步备库切换（`R13`）与云端远程 SSH DevWorker（`D07` 云端部分）仍保持 `NOT_RUN` / `BLOCKED`，详见 [implementation-status](docs/implementation-status.md)。
 
 ## 架构与设计文档索引
 

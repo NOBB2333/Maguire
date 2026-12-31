@@ -134,7 +134,8 @@ public sealed record RemoteRunRecord(
     DateTimeOffset? StartedAtUtc = null,
     DateTimeOffset? TerminalAtUtc = null,
     string? SourceKind = null,
-    string? PlanId = null);
+    string? PlanId = null,
+    RemoteRunRoutingPolicy? RoutingPolicy = null);
 
 /// <summary>
 /// Remote paged result slice returned by <c>GET /v1/runs/{id}/results</c>.
@@ -426,6 +427,19 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
     /// <summary>
     /// Creates a durable Run via <c>POST /v1/runs</c> with optional <paramref name="sourceKind"/> and <paramref name="planId"/> (<c>F02</c>).
     /// </summary>
+    public ValueTask<RemoteRunRecord> CreateRunAsync(
+        string spiderId,
+        bool sealInput,
+        string? solutionId,
+        string? idempotencyKey,
+        string? sourceKind,
+        string? planId,
+        CancellationToken ct = default) =>
+        CreateRunAsync(spiderId, sealInput, solutionId, idempotencyKey, sourceKind, planId, routingPolicy: null, ct);
+
+    /// <summary>
+    /// Creates a durable Run via <c>POST /v1/runs</c> with optional <paramref name="sourceKind"/>, <paramref name="planId"/>, and <paramref name="routingPolicy"/>.
+    /// </summary>
     public async ValueTask<RemoteRunRecord> CreateRunAsync(
         string spiderId,
         bool sealInput,
@@ -433,6 +447,7 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
         string? idempotencyKey,
         string? sourceKind,
         string? planId,
+        RemoteRunRoutingPolicy? routingPolicy,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(spiderId);
@@ -444,12 +459,31 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
             idempotencyKey,
             sourceKind,
             planId,
+            routingPolicy,
         };
 
         using HttpRequestMessage req = CreateJsonRequest(HttpMethod.Post, "/v1/runs", payload, idempotencyKey);
         using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
         return (await ReadJsonAsync<RemoteRunRecord>(resp, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// Dynamically updates a Run's distributed worker routing policy via <c>PATCH /v1/runs/{id}/routing</c>.
+    /// </summary>
+    public async ValueTask<RemoteUpdateRunRoutingResult> UpdateRunRoutingAsync(
+        RunId runId,
+        RemoteRunRoutingPolicy policy,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        using HttpRequestMessage req = CreateJsonRequest(
+            HttpMethod.Patch,
+            $"/v1/runs/{runId}/routing",
+            policy);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteUpdateRunRoutingResult>(resp, ct).ConfigureAwait(false))!;
     }
 
     /// <summary>
@@ -1212,6 +1246,56 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
     }
 
     /// <summary>
+    /// Lists embedded documentation files for a specific Spider package version via
+    /// <c>GET /v1/spiders/{packageId}/versions/{version}/docs</c>.
+    /// </summary>
+    public async ValueTask<RemotePackageDocsResponse?> GetPackageDocsAsync(
+        string packageId,
+        string version,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(packageId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        string path = $"/v1/spiders/{Uri.EscapeDataString(packageId)}/versions/{Uri.EscapeDataString(version)}/docs";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return await ReadJsonAsync<RemotePackageDocsResponse>(resp, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Downloads an embedded documentation file for a specific Spider package version via
+    /// <c>GET /v1/spiders/{packageId}/versions/{version}/docs/file?path=...</c>.
+    /// </summary>
+    public async ValueTask<RemotePackageDocFileContent?> GetPackageDocFileAsync(
+        string packageId,
+        string version,
+        string docPath,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(packageId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        ArgumentException.ThrowIfNullOrWhiteSpace(docPath);
+        string path = $"/v1/spiders/{Uri.EscapeDataString(packageId)}/versions/{Uri.EscapeDataString(version)}/docs/file?path={Uri.EscapeDataString(docPath)}";
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Get, path);
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        string contentType = resp.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
+        return new RemotePackageDocFileContent(docPath, contentType, bytes);
+    }
+
+    /// <summary>
     /// Streams a dataset export in CSV or JSONL format via <c>GET /v1/datasets/{schemaId}/export</c> (Schema V13).
     /// </summary>
     public async ValueTask<string> ExportDatasetAsync(
@@ -1517,6 +1601,17 @@ public sealed class RemoteMaguireClient : IRuntimeClient, IDisposable
         return JsonSerializer.Deserialize<RemotePartitionOwnership[]>(
             doc.RootElement.GetProperty("items").GetRawText(),
             JsonOptions) ?? [];
+    }
+
+    /// <summary>
+    /// Triggers an immediate cluster partition rebalance via <c>POST /v1/cluster/rebalance</c>.
+    /// </summary>
+    public async ValueTask<RemoteClusterRebalanceResult> RebalanceClusterAsync(CancellationToken ct = default)
+    {
+        using HttpRequestMessage req = CreateRequest(HttpMethod.Post, "/v1/cluster/rebalance");
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, ct).ConfigureAwait(false);
+        return (await ReadJsonAsync<RemoteClusterRebalanceResult>(resp, ct).ConfigureAwait(false))!;
     }
 
     /// <summary>
