@@ -115,7 +115,8 @@ public sealed class SqliteDatasetStore : IDatasetStore
         SqliteConnection conn,
         SqliteTransaction tx,
         IReadOnlyList<ExtractedRow> rows,
-        CancellationToken ct)
+        CancellationToken ct,
+        List<Action>? onCommitted = null)
     {
         if (rows.Count == 0)
         {
@@ -142,16 +143,19 @@ public sealed class SqliteDatasetStore : IDatasetStore
             }
         }
 
+        Dictionary<(string TenantId, string SchemaId), CachedSchemaInfo> txSchemas = [];
         foreach (((string tenantId, string schemaId), (string? spiderId, Dictionary<string, DatasetColumnInfo> needed)) in grouped)
         {
-            await EnsureTableAndColumnsAsync(conn, tx, tenantId, schemaId, spiderId, needed, ct).ConfigureAwait(false);
+            CachedSchemaInfo schemaInfo = await EnsureTableAndColumnsAsync(conn, tx, tenantId, schemaId, spiderId, needed, ct, onCommitted).ConfigureAwait(false);
+            txSchemas[(tenantId, schemaId)] = schemaInfo;
         }
 
         Dictionary<(string TenantId, string SchemaId), (long MaxRunId, DateTimeOffset MaxCollected, string? SpiderId)> regUpdates = [];
 
         foreach (ExtractedRow row in rows)
         {
-            if (!_cache.TryGetValue((row.TenantId, row.SchemaId), out CachedSchemaInfo? info))
+            if (!txSchemas.TryGetValue((row.TenantId, row.SchemaId), out CachedSchemaInfo? info) &&
+                !_cache.TryGetValue((row.TenantId, row.SchemaId), out info))
             {
                 continue;
             }
@@ -222,7 +226,8 @@ public sealed class SqliteDatasetStore : IDatasetStore
         string nowIso = FormatUtc(DateTimeOffset.UtcNow);
         foreach (((string tenantId, string schemaId), var agg) in regUpdates)
         {
-            if (!_cache.TryGetValue((tenantId, schemaId), out CachedSchemaInfo? info))
+            if (!txSchemas.TryGetValue((tenantId, schemaId), out CachedSchemaInfo? info) &&
+                !_cache.TryGetValue((tenantId, schemaId), out info))
             {
                 continue;
             }
@@ -266,14 +271,15 @@ public sealed class SqliteDatasetStore : IDatasetStore
         }
     }
 
-    private async ValueTask EnsureTableAndColumnsAsync(
+    private async ValueTask<CachedSchemaInfo> EnsureTableAndColumnsAsync(
         SqliteConnection conn,
         SqliteTransaction tx,
         string tenantId,
         string schemaId,
         string? spiderId,
         Dictionary<string, DatasetColumnInfo> needed,
-        CancellationToken ct)
+        CancellationToken ct,
+        List<Action>? onCommitted)
     {
         if (_cache.TryGetValue((tenantId, schemaId), out CachedSchemaInfo? existing))
         {
@@ -292,7 +298,7 @@ public sealed class SqliteDatasetStore : IDatasetStore
 
             if (allPresent)
             {
-                return;
+                return existing;
             }
         }
 
@@ -439,11 +445,24 @@ public sealed class SqliteDatasetStore : IDatasetStore
             await regUpsert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        _cache[(tenantId, schemaId)] = new CachedSchemaInfo
+        CachedSchemaInfo schemaInfo = new()
         {
             TableName = tableName,
             Columns = actualCols,
         };
+        // Publish SQLite DDL cache ONLY after the enclosing transaction commits (SQLite DDL is transactional;
+        // caching before CommitAsync leaves phantom table entries if a mid-transaction crash rolls back).
+        if (onCommitted is not null)
+        {
+            (string TenantId, string SchemaId) cacheKey = (tenantId, schemaId);
+            onCommitted.Add(() => _cache[cacheKey] = schemaInfo);
+        }
+        else
+        {
+            _cache[(tenantId, schemaId)] = schemaInfo;
+        }
+
+        return schemaInfo;
     }
 
     /// <inheritdoc />
@@ -1048,13 +1067,19 @@ public sealed class SqliteDatasetStore : IDatasetStore
                 break;
             }
 
+            List<Action> postCommit = [];
             await using (SqliteConnection writeConn = new(_connectionString))
             {
                 await writeConn.OpenAsync(ct).ConfigureAwait(false);
                 await SqliteDatabaseMigrator.ConfigureConnectionPragmasAsync(writeConn, ct).ConfigureAwait(false);
                 await using SqliteTransaction tx = (SqliteTransaction)await writeConn.BeginTransactionAsync(ct).ConfigureAwait(false);
-                await UpsertRowsInTransactionAsync(writeConn, tx, batchRows, ct).ConfigureAwait(false);
+                await UpsertRowsInTransactionAsync(writeConn, tx, batchRows, ct, postCommit).ConfigureAwait(false);
                 await tx.CommitAsync(ct).ConfigureAwait(false);
+            }
+
+            foreach (Action action in postCommit)
+            {
+                action();
             }
 
             totalProcessed += batchRows.Count;

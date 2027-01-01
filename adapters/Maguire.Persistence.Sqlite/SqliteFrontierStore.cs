@@ -1279,10 +1279,11 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             DateTimeOffset now = _options.TimeProvider.GetUtcNow();
             string nowIso = FormatIso(now);
             List<CommitItemResult> results = new(items.Count);
+            List<Action> postCommit = [];
 
             foreach (CommitBatchItem item in items)
             {
-                CommitItemResult result = await CommitSingleItemInTxAsync(conn, tx, item, now, nowIso, ct).ConfigureAwait(false);
+                CommitItemResult result = await CommitSingleItemInTxAsync(conn, tx, item, now, nowIso, ct, postCommit).ConfigureAwait(false);
                 results.Add(result);
             }
 
@@ -1292,6 +1293,11 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
+            foreach (Action action in postCommit)
+            {
+                action();
+            }
+
             return results;
         }
         finally
@@ -1689,7 +1695,8 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
         CommitBatchItem item,
         DateTimeOffset now,
         string nowIso,
-        CancellationToken ct)
+        CancellationToken ct,
+        List<Action>? onCommitted = null)
     {
         long commitStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
         TaskRow? task = await ReadTaskRowAsync(conn, tx, item.TaskId, ct).ConfigureAwait(false);
@@ -1859,7 +1866,7 @@ public sealed partial class SqliteFrontierStore : IFrontierStore, IRunStore, IId
 
             if (datasetRows.Count > 0)
             {
-                await _datasetStore.UpsertRowsInTransactionAsync(conn, tx, datasetRows, ct).ConfigureAwait(false);
+                await _datasetStore.UpsertRowsInTransactionAsync(conn, tx, datasetRows, ct, onCommitted).ConfigureAwait(false);
             }
 
             foreach (StagedAssetCommitRecord staged in outcome.Effects.StagedAssets)
