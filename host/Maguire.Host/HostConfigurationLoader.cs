@@ -457,6 +457,11 @@ internal static partial class HostConfigurationLoader
             jsMaxMemoryMb,
             jsEnablePermission);
 
+        string? playwrightExecutablePath = ResolveValue(
+            p.Get("playwright-executable"),
+            "MAGUIRE_PLAYWRIGHT_EXECUTABLE",
+            "Playwright:ExecutablePath");
+
         return new HostLaunchConfig(
             role,
             storage,
@@ -487,7 +492,8 @@ internal static partial class HostConfigurationLoader
             requirePersistentMasterKey,
             httpTraceOptions,
             workerZone,
-            jsSandboxConfig);
+            jsSandboxConfig,
+            playwrightExecutablePath);
     }
 
     internal static string ExpandPlaceholders(string raw, Func<string, string?> getEnv)

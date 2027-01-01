@@ -81,7 +81,8 @@ internal sealed record HostLaunchConfig(
     bool RequirePersistentMasterKey = false,
     HttpTraceOptions? HttpTrace = null,
     string? WorkerZone = null,
-    HostJsSandboxConfig? JsSandbox = null);
+    HostJsSandboxConfig? JsSandbox = null,
+    string? PlaywrightExecutablePath = null);
 
 internal static class HostWiring
 {
@@ -603,6 +604,9 @@ internal static class HostWiring
                 sp.GetRequiredService<IResourceGovernor>(),
                 new PlaywrightTransportOptions
                 {
+                    ExecutablePath = string.IsNullOrWhiteSpace(config.PlaywrightExecutablePath)
+                        ? null
+                        : config.PlaywrightExecutablePath.Trim(),
                     AllowedLoopbackAuthorities = new HashSet<string>(
                         serverOptions.AllowedLoopbackAuthorities,
                         StringComparer.OrdinalIgnoreCase),
