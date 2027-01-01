@@ -132,6 +132,18 @@ flowchart LR
 | `3` | `FileTransfer` | 流式大文件下载传输槽位（`MeteredMultipartDownloaderTransport`） |
 | `4` | `Browser` | 隔离无头浏览器槽位（`PlaywrightBrowserTransport`） |
 
+### 3. Playwright 单浏览器多上下文共享架构（`ChromiumPlaywrightBrowserProvider`）
+
+位置：`adapters/Maguire.Transport.Playwright/IPlaywrightBrowserProvider.cs`
+
+- **单 Host 共享 1 个 `IBrowser` 主进程**：`ChromiumPlaywrightBrowserProvider` 在首个浏览器任务到来时懒启动唯一的 `IBrowser` Chromium 进程（`_browser`，由 `_initGate` 并发互斥保护，`BrowserProcessCount` 恒为 `0` 或 `1`），无需为每个爬虫或每次运行启动多个浏览器实例。
+- **多任务/多爬虫隔离 `IBrowserContext`**：每个并发任务、租户或会话通过 `browser.NewContextAsync(...)` 创建轻量的隔离上下文（Cookie/LocalStorage/缓存完全隔离，强制 `IgnoreHTTPSErrors = false`、`AcceptDownloads = false`、`ServiceWorkers = Block`、`ChromiumSandbox = true`），并通过 `RouteWebSocketAsync("**/*")` 默认阻断所有 WebSocket 握手。
+- **逐上下文出口代理与自动重启**：启动时固定使用 `Proxy = { Server = "per-context" }`，为每个上下文注入独立 `PlaywrightEgressProxy` 鉴权凭据；若浏览器主进程异常断开，`EnsureBrowserAsync` 自动递增 `_crashRestartCount` 并重建唯一主进程。
+- **实测观测指标（`GET /v1/resources/snapshot`）**：可实时查看 `totalBrowserProcessCount`、`browserSessions`（`activeSessionCount`、`totalCreatedCount`、`totalCreateFailures`、`totalCloseFailures`）及各节点的 `browserProcessCount` / `browserActiveSessions` / `browserCrashRestartCount`。
+  - **本机 macOS 实测**：`--playwright-executable` 指向 `chromium-1254` 的 `Google Chrome for Testing`，`worker-local-01`（跨 `browser-snapshot` 与 `browser-dynamic-probe` 共创建 8 个隔离上下文，0 失败）与 `worker-local-02` 均维持 `browserProcessCount = 1`。
+  - **NucBox Linux 实测**：`--playwright-executable /usr/bin/google-chrome`，`nucbox-01` 并发运行两个 Playwright 爬虫（共创建 3 个隔离上下文，0 失败）同样维持 `browserProcessCount = 1`。
+- **多节点路由与子任务跨分片转移一致性（已修复）**：在 `PinnedWorkers` / `Zone` 路由策略下，`PostgresFrontierStore.ClusterSharding.cs` 在 `CommitBatchFencedAsync` 暂存 `outgoingTransfers` 与 `AcceptIncomingTransferAsync` 落库两个阶段均按最新权威 `runtime.run.routing_policy_json` 重映射至合格分片（即使运行中热切换了路由，子任务也不会卡在非目标 Worker 的 `Ready` 队列）。
+
 ---
 
 ## 六、CAS 安全资产与脱敏流式读取

@@ -183,6 +183,160 @@ public sealed class ClusterRebalanceAndRoutingIntegrationTests
         Assert.Contains("run-routing", features);
     }
 
+    [Fact]
+    public async Task Postgres_PinnedWorkers_ChildTransfer_Remaps_On_Commit_And_Accept()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using RoutingFixture fixture = await RoutingFixture.CreateAsync(BackendKind.PostgreSql, partitionCount: 4, ct);
+
+        SpiderVersionId version = new("routing.transfer", "1.0.0", "sha256:0000000000000000000000000000000000000000000000000000000000000015");
+        WorkerIdentity w1 = new(new WorkerId("worker-pin-01"), 1);
+        WorkerIdentity w2 = new(new WorkerId("worker-pin-02"), 1);
+
+        Assert.Equal(WorkerState.Active, await fixture.Coordinator.RegisterWorkerAsync(w1, [version], ct, zone: "zone-a"));
+        Assert.Equal(WorkerState.Active, await fixture.Coordinator.RegisterWorkerAsync(w2, [version], ct, zone: "zone-b"));
+
+        for (int p = 0; p < 4; p++)
+        {
+            Assert.NotNull(await fixture.Coordinator.AcquirePartitionAsync(new PartitionId(p), w1, TimeSpan.FromMinutes(2), ct));
+        }
+
+        RemoteClusterRebalanceResult rebalanced = await fixture.AdminClient.RebalanceClusterAsync(ct);
+        int[] w1Parts = rebalanced.Partitions.Where(p => p.OwnerWorkerId == w1.WorkerId.Value).Select(p => p.PartitionId).Order().ToArray();
+        int[] w2Parts = rebalanced.Partitions.Where(p => p.OwnerWorkerId == w2.WorkerId.Value).Select(p => p.PartitionId).Order().ToArray();
+        Assert.Equal(2, w1Parts.Length);
+        Assert.Equal(2, w2Parts.Length);
+
+        TenantId tenant = new("tenant-xfer");
+        SolutionId sol = new("sol-xfer");
+        SpiderId spider = new("spider-xfer");
+        RunRecord run = await fixture.RunStore.CreateRunAsync(
+            new CreateRunRequest(
+                tenant,
+                sol,
+                spider,
+                version,
+                RoutingPolicyJson: new RunRoutingPolicy(RunRoutingStrategy.PinnedWorkers, TargetWorkerIds: [w1.WorkerId.Value]).Serialize()),
+            ct);
+
+        TaskSubmissionItem parentItem = MakeTaskItem(tenant, sol, spider, version, run.RunId, "parent-task");
+        await fixture.FrontierStore.SubmitAsync(run.RunId, [parentItem], ct);
+
+        PostgresFrontierStore pgFrontier = (PostgresFrontierStore)fixture.FrontierStore;
+        LeasedTask? leasedParent = null;
+        PartitionOwnership? parentOwnership = null;
+        foreach (int pid in w1Parts)
+        {
+            PartitionOwnership? owned = await fixture.Coordinator.AcquirePartitionAsync(new PartitionId(pid), w1, TimeSpan.FromMinutes(2), ct);
+            Assert.NotNull(owned);
+            IReadOnlyList<LeasedTask> claimed = await pgFrontier.ClaimFencedAsync(
+                new TaskClaimRequest(new PartitionId(pid), w1, 1, RunId: run.RunId),
+                w1.WorkerId,
+                owned!.OwnerEpoch,
+                TimeSpan.FromSeconds(30),
+                ct);
+            if (claimed.Count == 1)
+            {
+                leasedParent = claimed[0];
+                parentOwnership = owned;
+                break;
+            }
+        }
+
+        Assert.NotNull(leasedParent);
+        Assert.NotNull(parentOwnership);
+
+        // Pick a child task whose raw fingerprint % 4 intentionally lands on w2's partition.
+        TaskSubmissionItem childItem = Enumerable.Range(1, 200)
+            .Select(i => MakeTaskItem(tenant, sol, spider, version, run.RunId, $"child-xfer-{i}"))
+            .First(item => w2Parts.Contains((int)((ulong)item.DedupKey.Fingerprint % 4u)));
+        int rawWrongPartition = (int)((ulong)childItem.DedupKey.Fingerprint % 4u);
+
+        ShardTransferRecord outgoing = new(
+            TransferId: 0,
+            run.RunId,
+            leasedParent!.TaskId,
+            SourceShardId: $"partition-{parentOwnership!.PartitionId.Value}",
+            TargetShardId: $"partition-{rawWrongPartition}",
+            TargetPartitionId: new PartitionId(rawWrongPartition),
+            Task: childItem.Task,
+            DedupKey: childItem.DedupKey,
+            Status: ShardTransferStatus.Pending,
+            CreatedAtUtc: DateTimeOffset.UtcNow);
+
+        CommitItemResult commit = Assert.Single(await pgFrontier.CommitBatchFencedAsync(
+            parentOwnership.PartitionId,
+            w1.WorkerId,
+            parentOwnership.OwnerEpoch,
+            [new CommitBatchItem(leasedParent.TaskId, leasedParent.AttemptEpoch, run.Generation, new AttemptOutcome(AttemptOutcomeKind.Succeeded, TaskEffects.Empty))],
+            [outgoing],
+            ct));
+        Assert.True(commit.Committed);
+
+        // 1. Verify CommitBatchFencedAsync remapped the staged transfer onto one of w1's eligible partitions.
+        IReadOnlyList<ShardTransferRecord> staged = await pgFrontier.ClaimPendingTransfersAsync(10, ct);
+        ShardTransferRecord stagedTransfer = Assert.Single(staged);
+        Assert.Contains(stagedTransfer.TargetPartitionId.Value, w1Parts);
+        Assert.Equal($"partition-{stagedTransfer.TargetPartitionId.Value}", stagedTransfer.TargetShardId);
+
+        // 2. Hot-patch routing policy to w2 BEFORE AcceptIncomingTransferAsync drains the staged transfer.
+        await fixture.AdminClient.UpdateRunRoutingAsync(
+            run.RunId,
+            new RemoteRunRoutingPolicy(RunRoutingStrategy.PinnedWorkers, TargetWorkerIds: [w2.WorkerId.Value]),
+            ct);
+
+        TaskSubmissionReceipt accepted = await pgFrontier.AcceptIncomingTransferAsync(stagedTransfer, ct);
+        Assert.True(accepted.AcceptedAsNew);
+        await pgFrontier.AcknowledgeTransfersAsync([stagedTransfer.TransferId], ct);
+
+        // w1 must NOT be able to claim the accepted child task; w2 MUST claim it immediately.
+        int w1Claimed = 0;
+        foreach (int pid in w1Parts)
+        {
+            w1Claimed += (await fixture.FrontierStore.ClaimAsync(
+                new TaskClaimRequest(new PartitionId(pid), w1, 10, RunId: run.RunId),
+                TimeSpan.FromSeconds(30),
+                ct)).Count;
+        }
+
+        Assert.Equal(0, w1Claimed);
+
+        int w2Claimed = 0;
+        foreach (int pid in w2Parts)
+        {
+            w2Claimed += (await fixture.FrontierStore.ClaimAsync(
+                new TaskClaimRequest(new PartitionId(pid), w2, 10, RunId: run.RunId),
+                TimeSpan.FromSeconds(30),
+                ct)).Count;
+        }
+
+        Assert.Equal(1, w2Claimed);
+    }
+
+    [Fact]
+    public async Task SubmitRunTasks_Returns_400_When_Tasks_Missing_Or_Empty_Without_Seal()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using RoutingFixture fixture = await RoutingFixture.CreateAsync(BackendKind.Sqlite, partitionCount: 1, ct);
+
+        SpiderVersionId version = new("routing.validation", "1.0.0", "sha256:0000000000000000000000000000000000000000000000000000000000000016");
+        RunRecord run = await fixture.RunStore.CreateRunAsync(
+            new CreateRunRequest(new TenantId("default"), new SolutionId("default"), new SpiderId("validation-spider"), version),
+            ct);
+
+        using HttpResponseMessage missingTasksResp = await fixture.AdminHttp.PostAsJsonAsync(
+            $"/v1/runs/{run.RunId}/tasks",
+            new { operationId = "op.echo", sealInput = true },
+            ct);
+        Assert.Equal(HttpStatusCode.BadRequest, missingTasksResp.StatusCode);
+
+        using HttpResponseMessage emptyTasksResp = await fixture.AdminHttp.PostAsJsonAsync(
+            $"/v1/runs/{run.RunId}/tasks",
+            new { tasks = Array.Empty<object>(), seal = false },
+            ct);
+        Assert.Equal(HttpStatusCode.BadRequest, emptyTasksResp.StatusCode);
+    }
+
     private static TaskSubmissionItem MakeTaskItem(
         TenantId tenant,
         SolutionId sol,
@@ -223,6 +377,7 @@ public sealed class ClusterRebalanceAndRoutingIntegrationTests
         public IRunStore RunStore { get; }
         public IOpenControlStore OpenControlStore { get; }
         public RemoteMaguireClient AdminClient { get; }
+        public HttpClient AdminHttp => _http;
 
         private RoutingFixture(
             WebApplication app,

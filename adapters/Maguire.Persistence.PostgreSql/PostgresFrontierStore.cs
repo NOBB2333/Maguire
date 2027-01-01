@@ -2066,7 +2066,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         PartitionId? expectedPartitionId = null,
         WorkerId? expectedLeaseOwner = null,
         long? expectedLeaseOwnerIncarnation = null,
-        Dictionary<long, (RunId RunId, TenantId TenantId, AttemptOutcomeKind OutcomeKind)>? committedParents = null,
+        Dictionary<long, (RunId RunId, TenantId TenantId, AttemptOutcomeKind OutcomeKind, string? RoutingPolicyJson)>? committedParents = null,
         List<PostgresDatasetStore.ExtractedRow>? deferredDatasetRows = null)
     {
         long[] distinctTaskIds = items.Select(static i => i.TaskId.Value).Distinct().OrderBy(static id => id).ToArray();
@@ -2790,7 +2790,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
 
             if (committedParents is not null)
             {
-                committedParents[item.TaskId.Value] = (task.RunId, run.TenantId, outcome.Kind);
+                committedParents[item.TaskId.Value] = (task.RunId, run.TenantId, outcome.Kind, run.RoutingPolicyJson);
             }
 
             results.Add(new CommitItemResult(item.TaskId, item.AttemptEpoch, true));

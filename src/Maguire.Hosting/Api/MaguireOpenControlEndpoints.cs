@@ -1651,6 +1651,14 @@ public static class MaguireOpenControlExtensions
                 $"Run '{id}' is in state '{run.State}' and cannot accept external tasks.");
         }
 
+        if (request?.Tasks is null || (request.Tasks.Count == 0 && !request.Seal))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status400BadRequest,
+                "Invalid Task Specification",
+                "Request body must contain a non-empty 'tasks' array (or set 'seal': true to seal without adding tasks).");
+        }
+
         string[] requiredOpTargets = ExtractOperationTargets(request.Tasks);
         (AdmittedExternalSpiderTarget? admitted, IResult? admissionError) = await TryAdmitExternalSpiderAsync(
             pluginStore,
@@ -1659,7 +1667,7 @@ public static class MaguireOpenControlExtensions
             requestedVersion: null,
             pinnedVersion: run.SpiderVersion,
             requireActive: true,
-            requireMetadata: true,
+            requireMetadata: requiredOpTargets.Length > 0,
             requiredOpenApiOperations: requiredOpTargets,
             ct).ConfigureAwait(false);
         if (admissionError is not null || admitted is null)
@@ -1685,7 +1693,9 @@ public static class MaguireOpenControlExtensions
         }
         try
         {
-            IReadOnlyList<TaskSubmissionReceipt> receipts = await frontierStore.SubmitAsync(runId, items, ct).ConfigureAwait(false);
+            IReadOnlyList<TaskSubmissionReceipt> receipts = items.Length > 0
+                ? await frontierStore.SubmitAsync(runId, items, ct).ConfigureAwait(false)
+                : [];
             if (request.Seal)
             {
                 run = await runStore.SealInputAsync(runId, ct).ConfigureAwait(false);

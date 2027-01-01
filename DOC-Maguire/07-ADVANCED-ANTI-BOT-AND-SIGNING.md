@@ -62,11 +62,11 @@ Worker 领到任务 (Task + 初始入参)
 - **现阶段继续使用 `Microsoft.Playwright`（已显式开启 `ChromiumSandbox = true`）**，仅维护 Chromium，不必装 Firefox / WebKit。
 - **未来需要切换时成本极低**：业务 `.spider` 包只依赖 `transportId = "playwright"` 和 `ISpiderClient`，底层替换只需新增一个实现 `IPlaywrightBrowserProvider` 的适配包（或在 `Maguire.Transport.Playwright` 中替换 NuGet 包），不会波及上层爬虫包与配额代理层。
 
-### 本地开发 vs 生产浏览器版本
+### 本地开发 vs 生产浏览器版本（及共享实例机制）
 
 - `Microsoft.Playwright` 默认绑定精确 Chromium revision（当前 `1.66.0` → `1259`）。
-- **不建议**做“自动模糊匹配任意旧 `chromium-*` 目录”，避免行为不可复现。
-- 本地开发优先考虑 `Channel = "chrome"`（直接用系统已安装的 Google Chrome）或显式 `--playwright-executable`；生产环境统一安装固定 Playwright-managed Chromium revision。
+- **已支持显式指定可执行文件**：`Maguire.Host` 提供 `--playwright-executable` / `MAGUIRE_PLAYWRIGHT_EXECUTABLE` / `Playwright:ExecutablePath`（在 `HostConfigurationLoader.cs` 与 `HostWiring.cs` 接入 `PlaywrightTransportOptions.ExecutablePath`）。本地开发可直接指向已安装的 `Google Chrome for Testing` 或系统 `/usr/bin/google-chrome`，无需为单个插件重复装全套浏览器；生产环境仍推荐固定单一 Chromium revision。
+- **单实例共享（不是每个任务开一个浏览器）**：每个 `Maguire.Host` 进程仅懒启动 **1 个共享 `IBrowser` 主进程**（`ChromiumPlaywrightBrowserProvider`），并发任务与不同爬虫包各自创建轻量的隔离 **`IBrowserContext`**（独立 Cookie/存储/出口代理凭据，阻断下载、ServiceWorker 与 WebSocket）。运行期间可通过 `/v1/resources/snapshot` 的 `totalBrowserProcessCount` 与 `browserSessions` 核实；本机 macOS（`chromium-1254`）与 NucBox Linux（`/usr/bin/google-chrome`）均已实测跨 `browser-snapshot` / `browser-dynamic-probe` 双包并发通过且每节点仅 1 个浏览器主进程。
 
 ---
 

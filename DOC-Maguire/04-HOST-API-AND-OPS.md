@@ -80,6 +80,8 @@
 | `--http-trace-max-body-bytes` | `MAGUIRE_HTTP_TRACE_MAX_BODY_BYTES`（`HttpTrace:MaxCapturedBodyBytes`） | 单侧请求/响应体捕获上限，默认 `2097152`（2 MiB） |
 | `--http-trace-retention-days` | `MAGUIRE_HTTP_TRACE_RETENTION_DAYS`（`HttpTrace:RetentionDays`） | 抓包记录保留天数（写入 `expires_at_utc`），默认 `180` 天 |
 | `--http-trace-auto-purge` | `MAGUIRE_HTTP_TRACE_AUTO_PURGE`（`HttpTrace:AutoPurgeEnabled`） | 是否开启过期抓包自动清理，默认 `false`（由运维可控清理） |
+| `--playwright-executable` | `MAGUIRE_PLAYWRIGHT_EXECUTABLE`（`Playwright:ExecutablePath`） | 显式指定本地 Chrome/Chromium 可执行文件路径（如 macOS `Google Chrome for Testing` 或 Linux `/usr/bin/google-chrome`），避免受限于 `Microsoft.Playwright` 默认期望的 Chromium revision |
+| `--enable-js-sandbox` | `MAGUIRE_JS_SANDBOX_ENABLED`（`JsSandbox:Enabled`） | 启用宿主托管的 Node.js 24+ 补环境沙箱（`js.node.v1`），默认关闭 |
 
 ---
 
@@ -198,3 +200,5 @@
 | `CommitBatch` 出现大量 `fenced_task_ids` | 常见于 Worker GC 暂停或网络抖动导致分区租约过期被其他节点接管；检查 cgroup 内存与 GC 指标、调低并发或扩容节点。 |
 | 某租户查不到/重放不了 `Plan` 或 `Outbox` | 核对 `runtime.plan_ownership` / `events.subscription_ownership`；无归属事件只有 `admin` 可重放，这是 Batch 3 的预期 fail-closed 保护。 |
 | `GET /v1/packages/uploads` 或上传返回 `404` | 检查服务端 `MaguireServerOptions.EnablePackageUploads` 是否开启，以及请求是否携带 `spiders:write` Scope。 |
+| `Playwright Chromium binary is not installed` / `transport.playwright.v1` 不可用 | 只需安装 Chrome/Chromium（无需 Firefox/WebKit）；可传入 `--playwright-executable`（或 `MAGUIRE_PLAYWRIGHT_EXECUTABLE`）复用已有的 `Google Chrome for Testing` 或 `/usr/bin/google-chrome`，并用 `GET /v1/capabilities` 验证 `playwright.available: true`。 |
+| `POST /v1/runs/{id}/tasks` 返回 `400`（`Invalid Task Specification`） | 确认请求体符合 `SubmitRunTasksHttpRequest` 契约：`{ "tasks": [...], "seal": true }`；当 `tasks` 缺失或空数组且 `seal: false` 时返回 RFC 7807 `400`（已修复早先的 `500 NullReferenceException`）。 |

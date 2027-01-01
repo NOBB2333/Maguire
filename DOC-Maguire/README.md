@@ -55,4 +55,4 @@
 - **`Maguire.Framework`**（本仓库）：纯运行时底座，提供分布式调度、任务 Frontier、插件热插拔、传输引擎、CAS 资产、Outbox/Inbox、空闲自适应退避与 `/v1` 控制面（REST + SSE + gRPC + OpenAPI + Prometheus）。
   - **分布式生产部署只需按角色拆分**：控制调度主节点运行 `Maguire.Host --role Coordinator`（或 `--role All`），**远端采集 Worker 服务器仅需部署 `Maguire.Host --role Worker`（无需部署 `Maguire.Platform`）**，通过 `--coordinator-grpc` 接入主节点即可横向扩容。
 - **`Maguire.Platform`**（独立平台仓库）：基于 `XiHan.BasicApp` 企业底座与 Tier-3 `XiHan.BasicApp.Maguire` 模块构建的可视化管控台与 B2B 数据商业交付平台，包含 **11 个精简页面**（顶层 `运行总览` + 数据采集 4 项 / 开放服务 3 项 / 系统运维 3 项），**全网只需集中部署 1 套**，通过 HTTP/SSE 联邦纳管 1 个或多个 `Maguire.Host` 集群。
-- 内置示例爬虫位于 `Maguire.Platform/samples/`（`weather-forecast@1.1.2`、`gold-quote@1.1.2`、`fx-rates@1.1.2` 及 1 分钟 24 城监控演示包 `global-pulse@1.0.1`）；独立高考爬虫包位于仓库外同级目录 `Maguire.Spiders.Gaokao/`（当前 `v1.1.1`，140 详情字段 + 46 摘要字段全量审计入库）。
+- 内置 **8 个默认示例爬虫**位于 `Maguire.Platform/samples/`（`weather-forecast@1.1.3`、`gold-quote@1.1.3`、`fx-rates@1.1.3`、`global-pulse@1.0.2`、Node 24+ 示例 `js-pure-sign@1.0.3` / `js-dom-challenge@1.0.3`，以及 Playwright 示例 `browser-snapshot@1.0.0` / `browser-dynamic-probe@1.0.0`）；独立高考爬虫包位于仓库外同级目录 `Maguire.Spiders.Gaokao/`（当前 `v1.1.1`，140 详情字段 + 46 摘要字段全量审计入库）。

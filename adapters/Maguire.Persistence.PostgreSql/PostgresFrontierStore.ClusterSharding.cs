@@ -165,15 +165,17 @@ public sealed partial class PostgresFrontierStore
         }
 
         // Canonical lock order: runtime.run (FOR SHARE) -> frontier.shard_transfer_inbox / runtime.task -> frontier.key_index.
+        string? routingPolicyJson;
         await using (NpgsqlCommand lockRunCmd = new("""
-            SELECT 1
+            SELECT routing_policy_json
             FROM runtime.run
             WHERE run_id = @run_id
             FOR SHARE;
             """, conn, tx))
         {
             lockRunCmd.Parameters.AddWithValue("@run_id", transfer.RunId.Value);
-            await lockRunCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            object? scalar = await lockRunCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            routingPolicyJson = scalar is string s ? s : null;
         }
 
         // Atomic inbox fence: INSERT ... ON CONFLICT DO NOTHING serializes concurrent coordinators
@@ -217,15 +219,26 @@ public sealed partial class PostgresFrontierStore
                 ExistingTaskId: existing);
         }
 
+        IReadOnlyList<int>? eligiblePartitions = string.IsNullOrWhiteSpace(routingPolicyJson) || _options.PartitionCount <= 1
+            ? null
+            : await ResolveEligiblePartitionsInTxAsync(conn, tx, routingPolicyJson, ct).ConfigureAwait(false);
+
         (List<TaskSubmissionReceipt> receipts, int dupCount) = await InsertTasksWithDedupAsync(
             conn,
             tx,
             transfer.RunId,
             [new TaskSubmissionItem(transfer.Task, transfer.DedupKey)],
             taskIdPool,
-            ct).ConfigureAwait(false);
+            blockIds: null,
+            blockOrdinals: null,
+            ct,
+            advisoryLocksAlreadyHeld: false,
+            eligiblePartitions: eligiblePartitions).ConfigureAwait(false);
 
-        int counterBucket = ComputeCounterShard(transfer.TargetPartitionId.Value, receipts[0].TaskId.Value);
+        int effectivePartition = eligiblePartitions is { Count: > 0 }
+            ? eligiblePartitions[(int)((ulong)transfer.DedupKey.Fingerprint % (uint)eligiblePartitions.Count)]
+            : transfer.TargetPartitionId.Value;
+        int counterBucket = ComputeCounterShard(effectivePartition, receipts[0].TaskId.Value);
         await IncrementRunCountersAsync(conn, tx, transfer.RunId, counterBucket, 1, dupCount, ct).ConfigureAwait(false);
 
         TaskSubmissionReceipt receipt = receipts[0];
@@ -349,7 +362,7 @@ public sealed partial class PostgresFrontierStore
                 .ToArray();
         }
 
-        Dictionary<long, (RunId RunId, TenantId TenantId, AttemptOutcomeKind OutcomeKind)> committedParents = [];
+        Dictionary<long, (RunId RunId, TenantId TenantId, AttemptOutcomeKind OutcomeKind, string? RoutingPolicyJson)> committedParents = [];
         List<PostgresDatasetStore.ExtractedRow> deferredDatasetRows = [];
         IReadOnlyList<CommitItemResult> commitResults = await CommitBatchCoreAsync(
             conn,
@@ -372,6 +385,7 @@ public sealed partial class PostgresFrontierStore
         if (outgoingTransfers is { Count: > 0 } && committedParents.Count > 0)
         {
             List<ShardTransferRecord> filtered = new(outgoingTransfers.Count);
+            Dictionary<long, IReadOnlyList<int>?> eligiblePartitionsByRun = [];
             foreach (ShardTransferRecord transfer in outgoingTransfers)
             {
                 if (committedParents.TryGetValue(transfer.SourceTaskId.Value, out var parent) &&
@@ -379,7 +393,28 @@ public sealed partial class PostgresFrontierStore
                     transfer.RunId == parent.RunId &&
                     transfer.Task.TenantId == parent.TenantId)
                 {
-                    filtered.Add(transfer);
+                    ShardTransferRecord effectiveTransfer = transfer;
+                    if (_options.PartitionCount > 1 && !string.IsNullOrWhiteSpace(parent.RoutingPolicyJson))
+                    {
+                        if (!eligiblePartitionsByRun.TryGetValue(parent.RunId.Value, out IReadOnlyList<int>? eligiblePartitions))
+                        {
+                            eligiblePartitions = await ResolveEligiblePartitionsInTxAsync(conn, tx, parent.RoutingPolicyJson, ct)
+                                .ConfigureAwait(false);
+                            eligiblePartitionsByRun[parent.RunId.Value] = eligiblePartitions;
+                        }
+
+                        if (eligiblePartitions is { Count: > 0 })
+                        {
+                            int remappedPartitionId = eligiblePartitions[(int)((ulong)transfer.DedupKey.Fingerprint % (uint)eligiblePartitions.Count)];
+                            effectiveTransfer = transfer with
+                            {
+                                TargetPartitionId = new PartitionId(remappedPartitionId),
+                                TargetShardId = $"partition-{remappedPartitionId}",
+                            };
+                        }
+                    }
+
+                    filtered.Add(effectiveTransfer);
                 }
             }
 
