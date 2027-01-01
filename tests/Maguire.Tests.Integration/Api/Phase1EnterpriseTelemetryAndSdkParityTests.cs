@@ -581,7 +581,7 @@ public sealed class Phase1EnterpriseTelemetryAndSdkParityTests
 
         // Register active spider version so plan creation & trigger succeed
         await fixture.PluginRegistryStore.RegisterVersionAsync(
-            new PluginVersionRegistration(version, "1.1.0", "Parity.dll", "Parity.Entry", "{}", "/staged/parity", [spider], InitialState: PluginLifecycleState.Loaded),
+            new PluginVersionRegistration(version, "1.1.0", "Parity.dll", "Parity.Entry", BuildMinimalManifest(version, "Parity.dll", "Parity.Entry", spider), "/staged/parity", [spider], InitialState: PluginLifecycleState.Loaded),
             ct);
         await fixture.PluginRegistryStore.ActivateVersionAsync(version, PluginActivationMode.GracefulDrain, ct);
 
@@ -867,7 +867,7 @@ public sealed class Phase1EnterpriseTelemetryAndSdkParityTests
         SpiderId spider = new("stale-tel-spider");
         SpiderVersionId v1 = new("stale.pkg", "1.0.0", "sha256:0000000000000000000000000000000000000000000000000000000000000099");
         await fixture.PluginRegistryStore.RegisterVersionAsync(
-            new PluginVersionRegistration(v1, "1.0.0", "Stale.dll", "Stale.Entry", "{}", "/staged/stale-v1", [spider], InitialState: PluginLifecycleState.Loaded),
+            new PluginVersionRegistration(v1, "1.0.0", "Stale.dll", "Stale.Entry", BuildMinimalManifest(v1, "Stale.dll", "Stale.Entry", spider), "/staged/stale-v1", [spider], InitialState: PluginLifecycleState.Loaded),
             ct);
         await fixture.PluginRegistryStore.ActivateVersionAsync(v1, PluginActivationMode.GracefulDrain, ct);
 
@@ -960,6 +960,22 @@ public sealed class Phase1EnterpriseTelemetryAndSdkParityTests
             fixture.TenantAClient.GetSubscriptionDeliveriesAsync("sub-orphan-1", ct: ct).AsTask());
         Assert.Equal(HttpStatusCode.NotFound, orphanSubEx.StatusCode);
     }
+
+    private static string BuildMinimalManifest(SpiderVersionId version, string entryAssembly, string entryType, SpiderId spider) =>
+        JsonSerializer.Serialize(new
+        {
+            manifestVersion = 1,
+            packageId = version.PackageId,
+            version = version.Version,
+            sdkVersion = "1.2.0",
+            runtime = "managed",
+            entryAssembly,
+            entryType,
+            spiders = new[]
+            {
+                new { id = spider.Value, operations = new[] { "default" } },
+            },
+        });
 
     private sealed class Phase1Fixture : IAsyncDisposable
     {
