@@ -151,7 +151,7 @@ jobs:
           dotnet exec "$HOST_DLL" migrate --storage sqlite --connection "Data Source=$TMP_HOST_DIR/smoke.db;Mode=ReadWriteCreate;Cache=Shared"
           dotnet exec "$HOST_DLL" doctor --storage sqlite --connection "Data Source=$TMP_HOST_DIR/smoke.db;Mode=ReadWriteCreate;Cache=Shared" --packages-root "$TMP_HOST_DIR/packages"
 
-      - name: Cross-Directory (no-.git) Byte-Identical Deterministic .nupkg Verification & Pack All 20 Packages
+      - name: Cross-Directory (no-.git) Byte-Identical Deterministic .nupkg Verification & Pack All 21 Packages
         run: |
           set -euo pipefail
           TMP_COLD_DIR="$(mktemp -d)"
@@ -181,7 +181,7 @@ jobs:
           ./scripts/pack-sdk.sh Release artifacts/nuget --all
           PKG_COUNT="$(find artifacts/nuget -maxdepth 1 -name 'Maguire.*.nupkg' | wc -l | tr -d ' ')"
           echo "Packed NuGet package count=$PKG_COUNT"
-          test "$PKG_COUNT" = "20"
+          test "$PKG_COUNT" = "21"
 
       - name: Verify Zero Leftover maguire_* PostgreSQL Databases
         run: |
