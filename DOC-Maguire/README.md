@@ -1,6 +1,6 @@
 # Maguire.Framework 中文文档导航（DOC-Maguire）
 
-> **适用版本**：`.NET 11`（`net11.0` / `C# 15.0`）｜**Schema 基线**：`V14`｜**SDK 版本**：`Maguire.Sdk 1.1.1`｜**工程规模**：`Maguire.Framework.slnx`（固定 30 个工程）  
+> **适用版本**：`.NET 11`（`net11.0` / `C# 15.0`）｜**Schema 基线**：`V14`｜**SDK 版本**：`Maguire.Sdk 1.2.0`｜**工程规模**：`Maguire.Framework.slnx`（31 个工程，含 `Maguire.JsSandbox.Node`）  
 > 本目录面向需要**快速上手运行、编写 `.spider` 爬虫包、二次开发框架内核、以及生产部署与排障**的工程师。原始规范与 ADR 档案仍保留在 `docs/` 下作为设计真值台账。
 
 ---
@@ -14,6 +14,7 @@
 | [03-SPIDER-SDK-GUIDE.md](./03-SPIDER-SDK-GUIDE.md) | 基于真实示例工程（`weather-forecast`、`gold-quote`、`fx-rates`）及独立爬虫工程（`Maguire.Spiders.Gaokao/`）编写爬虫包：工程结构、`Maguire.Sdk 1.1.1` 与源生成器、`schemas/config.json` 与在线运行入参、`[SpiderOperation]`、`Http`/`Playwright`/`FileDownload` 传输、错误处理与重试、打包 `.spider`（`Maguire.Host.dll pack`）、安装/激活/排空/卸载、Fake-IP TUN 与 `--allow-loopback` 常见坑 | 爬虫作者 / 业务研发 |
 | [04-HOST-API-AND-OPS.md](./04-HOST-API-AND-OPS.md) | `Maguire.Host` 完整 CLI 子命令与启动参数表（含 `HttpTrace` 抓包与空闲退避参数）、认证与 20 个 Scope（含 `results:read` 与 Schema V12 归属表保护）、控制面 REST/gRPC 路由速查表（含 `/v1/datasets`、物理数据字典导出、`/v1/runs/{runId}/requests`、包内 `docs/` 接口与 `WriteHttpExchanges`）、SSE 事件流与断点续传、Prometheus `_bucket` 指标、故障排查清单 | 运维 SRE / 平台接入方 |
 | **[05-AI-AGENT-PLAYBOOK.md](./05-AI-AGENT-PLAYBOOK.md)** | **AI Agent 标准化操作手册**：关键路径索引表、从零开发/注释/`schemas/config.json` + `schemas/datasets.json` + `docs/`（禁 `.svg`）/打包/激活 `.spider`、HTTP API (`5080`) 发现与抓包排障、分布式多机部署命令模板（Coordinator vs 远端纯 Worker）、常见踩坑红线 | AI Agent / 研发 / 运维 |
+| **[06-JS-SANDBOX-AND-NODE.md](./06-JS-SANDBOX-AND-NODE.md)** | **Node.js 24+ 补环境与 JS 沙箱实战指南**：当前落地进度与 V2 待办全景、为什么只用 Node 24 LTS+、零构建纯 JS 与 `js-src/` 打包单文件双模式示例、`Playwright` 统一能力标记方案、打包/调用/单测完整命令与安全边界 | 爬虫作者 / 架构师 / SRE |
 
 ### 调研与评审档案（`research/`）
 

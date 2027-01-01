@@ -309,7 +309,7 @@ public static class MaguireOpenControlExtensions
                 }
             });
 
-        v1.MapGet("/capabilities", (MaguireServerOptions opts) =>
+        v1.MapGet("/capabilities", (MaguireServerOptions opts, HttpContext httpContext) =>
         {
             List<string> features =
             [
@@ -352,6 +352,56 @@ public static class MaguireOpenControlExtensions
                 features.Add("package-uploads");
             }
 
+            IHostCapabilityProvider? capProvider = httpContext.RequestServices.GetService<IHostCapabilityProvider>();
+            IJsSandbox? jsSandbox = httpContext.RequestServices.GetService<IJsSandbox>();
+            JsSandboxPoolStats jsPool = capProvider is not null
+                ? capProvider.GetJsSandboxStatus()
+                : jsSandbox is IJsSandboxMetricsSource metricsSource
+                    ? metricsSource.GetPoolStats()
+                    : jsSandbox is { SupportedProfiles.Count: > 0 }
+                        ? new JsSandboxPoolStats(true, jsSandbox.SupportedProfiles, 0, 0, 0, 0, PermissionFlag: true)
+                        : new JsSandboxPoolStats(false, Array.Empty<string>(), 0, 0, 0, 0, PermissionFlag: true);
+            JsSandboxStatusDto jsStatus = new(
+                jsPool.Enabled,
+                jsPool.SupportedProfiles,
+                jsPool.ActiveProcesses,
+                jsPool.MaxProcesses,
+                jsPool.MaxTimeoutMs,
+                jsPool.MaxMemoryMb,
+                jsPool.PermissionFlag);
+            if (jsPool.Enabled)
+            {
+                features.Add("js-sandbox");
+            }
+
+            PlaywrightStatusDto? pwStatus = null;
+            List<string> runtimeCapabilities;
+            if (capProvider is not null)
+            {
+                HostPlaywrightCapability pw = capProvider.GetPlaywrightStatus();
+                pwStatus = new PlaywrightStatusDto(pw.Available, pw.Detail);
+                if (pw.Available)
+                {
+                    features.Add("playwright");
+                }
+
+                runtimeCapabilities = [.. capProvider.GetRuntimeCapabilities()];
+            }
+            else
+            {
+                runtimeCapabilities = [RuntimeCapabilityNames.Http, RuntimeCapabilityNames.Downloader];
+                if (jsPool.Enabled)
+                {
+                    foreach (string profile in jsPool.SupportedProfiles)
+                    {
+                        if (!runtimeCapabilities.Contains(profile, StringComparer.Ordinal))
+                        {
+                            runtimeCapabilities.Add(profile);
+                        }
+                    }
+                }
+            }
+
             return Results.Ok(new CapabilitiesDto(
                 MaguireFrameworkVersion.ProductName,
                 MaguireFrameworkVersion.TargetFramework,
@@ -359,7 +409,10 @@ public static class MaguireOpenControlExtensions
                 14,
                 opts.Role.ToString().ToLowerInvariant(),
                 ["http/1.1", "sse", "grpc", "openapi"],
-                features));
+                features,
+                runtimeCapabilities,
+                jsStatus,
+                pwStatus));
         });
 
         MaguireOpenControlCatalogEndpoints.MapCatalogEndpoints(v1);
@@ -377,6 +430,7 @@ public static class MaguireOpenControlExtensions
         v1.MapGet("/invocations/{id}", GetInvocationAsync);
 
         v1.MapPost("/runs", CreateRunAsync);
+        v1.MapPost("/runs/{id}/rerun", RerunRunAsync);
         v1.MapPost("/runs/{id}/tasks", SubmitRunTasksAsync);
         v1.MapPatch("/runs/{id}/routing", UpdateRunRoutingAsync);
         v1.MapPost("/runs/{id}/pause", PauseRunAsync);
@@ -491,9 +545,11 @@ public static class MaguireOpenControlExtensions
             .ListVersionsAsync(packageId, includeDevSessions: false, ct)
             .ConfigureAwait(false);
 
+        ILogger? catalogLogger = ctx.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("Maguire.Hosting.Catalog");
+        CollectibleAlcPluginLoader? alcLoader = ctx.RequestServices.GetService<CollectibleAlcPluginLoader>();
         return Results.Ok(new
         {
-            items = records.Select(ToSpiderDto).ToArray(),
+            items = records.Select(r => ToSpiderDto(r, catalogLogger, alcLoader)).ToArray(),
         });
     }
 
@@ -887,6 +943,12 @@ public static class MaguireOpenControlExtensions
         }
 
         PluginVersionRecord versionRecord = admitted.Version;
+        IResult? capabilityError = ValidateRequiredCapabilities(versionRecord, spiderId, serverOptions, ctx);
+        if (capabilityError is not null)
+        {
+            return capabilityError;
+        }
+
         if (admitted.SpiderMeta is null)
         {
             return MaguireAuthHttpContextExtensions.Problem(
@@ -1234,6 +1296,12 @@ public static class MaguireOpenControlExtensions
         }
 
         PluginVersionRecord versionRecord = admitted.Version;
+        IResult? capabilityError = ValidateRequiredCapabilities(versionRecord, spiderId, serverOptions, ctx);
+        if (capabilityError is not null)
+        {
+            return capabilityError;
+        }
+
         TaskSubmissionItem[]? initialTasks = null;
         if (request.Tasks is { Count: > 0 })
         {
@@ -1295,6 +1363,231 @@ public static class MaguireOpenControlExtensions
 
                 notifier.NotifyRunUpdated(atomic.Run.RunId);
                 return Results.Created($"/v1/runs/{atomic.Run.RunId}", ToRunDto(atomic.Run));
+            }
+
+            return Results.Ok(ToRunDto(atomic.Run));
+        }
+        catch (IdempotencyConflictException ex)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status409Conflict, "Idempotency Conflict", ex.Message);
+        }
+        catch (PluginVersionConflictException ex)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status409Conflict, "Plugin Version Not Active", ex.Message);
+        }
+    }
+
+    private static async Task<IResult> RerunRunAsync(
+        HttpContext ctx,
+        string id,
+        RerunRunHttpRequest? request,
+        IPluginRegistryStore pluginStore,
+        AuthoritativePluginRegistry registry,
+        IRunStore runStore,
+        IOpenControlStore openControlStore,
+        MaguireServerOptions serverOptions,
+        RunCompletionNotifier notifier,
+        CancellationToken ct)
+    {
+        const int maxRerunRootTasks = 5_000;
+
+        CallerPrincipal caller = ctx.GetCallerPrincipal()!;
+        if (!caller.HasScope("runs:write"))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Caller lacks runs:write permission.");
+        }
+
+        if (!RunId.TryParse(id, CultureInfo.InvariantCulture, out RunId sourceRunId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status400BadRequest, "Invalid Run ID", "Run ID must be a positive decimal integer.");
+        }
+
+        RunRecord? sourceRun = await runStore.GetRunAsync(sourceRunId, ct).ConfigureAwait(false);
+        if (sourceRun is null)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status404NotFound, "Run Not Found", $"Run '{id}' was not found.");
+        }
+
+        if (!caller.CanAccessTenant(sourceRun.TenantId))
+        {
+            return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status403Forbidden, "Forbidden", "Rerunning another tenant's Run is forbidden.");
+        }
+
+        bool scrubSecrets = request?.ScrubSecrets ?? true;
+        string normalizedReason = string.IsNullOrWhiteSpace(request?.Reason)
+            ? string.Empty
+            : LogRedactor.Sanitize(request.Reason.Trim(), 256);
+        string? idemKey = ExtractIdempotencyKey(ctx, request?.IdempotencyKey);
+        string bodyHash = ComputeCanonicalSha256Hex(
+            "rerun",
+            sourceRun.TenantId.Value,
+            sourceRun.RunId.ToString(),
+            scrubSecrets ? "1" : "0",
+            normalizedReason);
+
+        if (idemKey is not null)
+        {
+            try
+            {
+                RunRecord? existing = await openControlStore
+                    .TryGetRunIdempotencyAsync(sourceRun.TenantId, idemKey, bodyHash, ct)
+                    .ConfigureAwait(false);
+                if (existing is not null)
+                {
+                    return Results.Ok(ToRunDto(existing));
+                }
+            }
+            catch (IdempotencyConflictException ex)
+            {
+                return MaguireAuthHttpContextExtensions.Problem(StatusCodes.Status409Conflict, "Idempotency Conflict", ex.Message);
+            }
+        }
+
+        (AdmittedExternalSpiderTarget? admitted, IResult? admissionError) = await TryAdmitExternalSpiderAsync(
+            pluginStore,
+            registry,
+            sourceRun.SpiderId,
+            requestedVersion: sourceRun.SpiderVersion.Version,
+            pinnedVersion: null,
+            requireActive: true,
+            requireMetadata: false,
+            requiredOpenApiOperations: [],
+            ct).ConfigureAwait(false);
+
+        if (admissionError is not null || admitted is null)
+        {
+            return admissionError!;
+        }
+
+        PluginVersionRecord versionRecord = admitted.Version;
+        IResult? capabilityError = ValidateRequiredCapabilities(versionRecord, sourceRun.SpiderId, serverOptions, ctx);
+        if (capabilityError is not null)
+        {
+            return capabilityError;
+        }
+
+        IReadOnlyList<TaskQueryRecord> rootTasks = await openControlStore
+            .QueryRunRootTasksAsync(sourceRunId, maxRerunRootTasks + 1, ct)
+            .ConfigureAwait(false);
+
+        if (rootTasks.Count == 0)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status400BadRequest,
+                "No Root Tasks",
+                $"Source run '{id}' has no durable root tasks to rerun.");
+        }
+
+        if (rootTasks.Count > maxRerunRootTasks)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status400BadRequest,
+                "Rerun Limit Exceeded",
+                $"Source run '{id}' exceeds the maximum supported rerun root task count ({maxRerunRootTasks}).");
+        }
+
+        TaskSubmissionItem[] clonedItems = new TaskSubmissionItem[rootTasks.Count];
+        int totalScrubbedFields = 0;
+        for (int i = 0; i < rootTasks.Count; i++)
+        {
+            if (!RunRerunSanitizer.TryCloneTaskSpec(
+                rootTasks[i].Spec,
+                versionRecord.VersionId,
+                scrubSecrets,
+                out TaskSpec? clonedSpec,
+                out int removedFields,
+                out string? scrubError) || clonedSpec is null)
+            {
+                return MaguireAuthHttpContextExtensions.Problem(
+                    StatusCodes.Status400BadRequest,
+                    "Rerun Payload Unsupported",
+                    scrubError ?? "Failed to clone source task specification.");
+            }
+
+            totalScrubbedFields += removedFields;
+            DedupKey placeholderKey = DedupKeyFactory.CreateForTask(new RunId(1), clonedSpec);
+            clonedItems[i] = new TaskSubmissionItem(clonedSpec, placeholderKey);
+        }
+
+        try
+        {
+            AtomicRunResult atomic = await openControlStore.GetOrCreateAtomicRunAsync(
+                new AtomicRunRequest(
+                    sourceRun.TenantId,
+                    sourceRun.SolutionId,
+                    sourceRun.SpiderId,
+                    versionRecord.VersionId,
+                    RunState.Running,
+                    sourceRun.IsInputSealed,
+                    idemKey,
+                    bodyHash,
+                    clonedItems,
+                    Math.Max(1, serverOptions.PartitionCount),
+                    SourceKind: scrubSecrets ? "RerunScrubbed" : "Rerun",
+                    PlanId: null,
+                    RoutingPolicyJson: sourceRun.RoutingPolicyJson),
+                ct).ConfigureAwait(false);
+
+            if (atomic.CreatedNew)
+            {
+                byte[] auditBytes = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    sourceRunId = sourceRun.RunId.ToString(),
+                    scrubSecrets,
+                    scrubbedFieldCount = totalScrubbedFields,
+                    clonedTaskCount = clonedItems.Length,
+                    actor = caller.TenantId.Value,
+                    reason = string.IsNullOrEmpty(normalizedReason) ? null : normalizedReason,
+                }, JsonOptions);
+                await openControlStore
+                    .AppendRunEventAsync(atomic.Run.RunId, sourceRun.TenantId, "run.rerun", auditBytes, ct)
+                    .ConfigureAwait(false);
+
+                if (ctx.RequestServices.GetService<IExecutionObserver>() is IExecutionObserver observer)
+                {
+                    ExecutionInfo runStarted = new(
+                        ExecutionStage.Run,
+                        atomic.Run.CreatedAtUtc,
+                        sourceRun.TenantId,
+                        sourceRun.SolutionId,
+                        sourceRun.SpiderId,
+                        versionRecord.VersionId,
+                        atomic.Run.RunId,
+                        traceId: Activity.Current?.TraceId.ToString(),
+                        spanId: Activity.Current?.SpanId.ToString());
+                    observer.OnStarted(in runStarted);
+                }
+
+                notifier.NotifyRunUpdated(atomic.Run.RunId);
+                RunRecordDto dto = ToRunDto(atomic.Run);
+                return Results.Created($"/v1/runs/{atomic.Run.RunId}", new
+                {
+                    runId = dto.RunId,
+                    tenantId = dto.TenantId,
+                    solutionId = dto.SolutionId,
+                    spiderId = dto.SpiderId,
+                    packageId = dto.PackageId,
+                    spiderVersion = dto.SpiderVersion,
+                    contentHash = dto.ContentHash,
+                    state = dto.State,
+                    pauseMode = dto.PauseMode,
+                    generation = dto.Generation,
+                    commandRevision = dto.CommandRevision,
+                    isInputSealed = dto.IsInputSealed,
+                    discoveredCount = dto.DiscoveredCount,
+                    duplicateCount = dto.DuplicateCount,
+                    createdAtUtc = dto.CreatedAtUtc,
+                    updatedAtUtc = dto.UpdatedAtUtc,
+                    startedAtUtc = dto.StartedAtUtc,
+                    terminalAtUtc = dto.TerminalAtUtc,
+                    sourceKind = dto.SourceKind,
+                    planId = dto.PlanId,
+                    routingPolicy = dto.RoutingPolicy,
+                    sourceRunId = sourceRun.RunId.ToString(),
+                    scrubSecrets,
+                    scrubbedFieldCount = totalScrubbedFields,
+                    clonedTaskCount = clonedItems.Length,
+                });
             }
 
             return Results.Ok(ToRunDto(atomic.Run));
@@ -2519,6 +2812,7 @@ public static class MaguireOpenControlExtensions
         ITriggerStore triggerStore,
         IPluginRegistryStore pluginStore,
         AuthoritativePluginRegistry registry,
+        MaguireServerOptions serverOptions,
         CancellationToken ct)
     {
         CallerPrincipal caller = ctx.GetCallerPrincipal()!;
@@ -2557,6 +2851,12 @@ public static class MaguireOpenControlExtensions
         if (admissionError is not null || admitted is null)
         {
             return admissionError!;
+        }
+
+        IResult? planCapError = ValidateRequiredCapabilities(admitted.Version, spiderId, serverOptions, ctx);
+        if (planCapError is not null)
+        {
+            return planCapError;
         }
 
         MisfirePolicy misfire = Enum.TryParse<MisfirePolicy>(request.MisfirePolicy, ignoreCase: true, out MisfirePolicy m)
@@ -4060,8 +4360,153 @@ public static class MaguireOpenControlExtensions
         return trimmed;
     }
 
-    internal static SpiderVersionDto ToSpiderDto(PluginVersionRecord record) =>
-        new(
+    private static IResult? ValidateRequiredCapabilities(
+        PluginVersionRecord versionRecord,
+        SpiderId spiderId,
+        MaguireServerOptions serverOptions,
+        HttpContext ctx)
+    {
+        if (string.IsNullOrWhiteSpace(versionRecord.ManifestJson))
+        {
+            return null;
+        }
+
+        SpiderPackageManifest manifest;
+        try
+        {
+            manifest = SpiderPackageManifest.ParseAndValidate(Encoding.UTF8.GetBytes(versionRecord.ManifestJson));
+        }
+        catch (SpiderPackageValidationException ex)
+        {
+            return MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status409Conflict,
+                "Corrupt Package Manifest",
+                $"Spider '{spiderId.Value}' ({versionRecord.VersionId.Version}) has a corrupt stored manifest: {ex.Message}");
+        }
+
+        bool executesLocally = serverOptions.Role is MaguireHostRole.All or MaguireHostRole.Worker;
+        if (!executesLocally || manifest.RequiredCapabilities is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        IHostCapabilityProvider? capProvider = ctx.RequestServices.GetService<IHostCapabilityProvider>();
+        if (capProvider is null)
+        {
+            return null;
+        }
+
+        HashSet<string> hostCaps = capProvider.GetRuntimeCapabilities().ToHashSet(StringComparer.Ordinal);
+        string? missing = manifest.RequiredCapabilities.FirstOrDefault(cap => !hostCaps.Contains(cap.Trim()));
+        return missing is null
+            ? null
+            : MaguireAuthHttpContextExtensions.Problem(
+                StatusCodes.Status409Conflict,
+                "Required Capability Unavailable",
+                $"Spider '{spiderId.Value}' ({versionRecord.VersionId.Version}) requires capability '{missing}', which is not enabled on this Host.");
+    }
+
+    internal static SpiderVersionDto ToSpiderDto(
+        PluginVersionRecord record,
+        ILogger? logger = null,
+        CollectibleAlcPluginLoader? alcLoader = null)
+    {
+        int manifestVersion = 1;
+        IReadOnlyList<string>? requiredCapabilities = null;
+        IReadOnlyList<SpiderJsBundleSummaryDto>? jsBundles = null;
+        Dictionary<string, string>? spiderDisplayNames = null;
+
+        try
+        {
+            SpiderPackageManifest? manifest = null;
+            if (!string.IsNullOrWhiteSpace(record.ManifestJson))
+            {
+                manifest = SpiderPackageManifest.ParseAndValidate(Encoding.UTF8.GetBytes(record.ManifestJson));
+            }
+            else if (!string.IsNullOrWhiteSpace(record.ArtifactPath))
+            {
+                string manifestPath = Directory.Exists(record.ArtifactPath)
+                    ? Path.Combine(record.ArtifactPath, "spider.json")
+                    : record.ArtifactPath;
+                if (File.Exists(manifestPath) && string.Equals(Path.GetFileName(manifestPath), "spider.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    manifest = SpiderPackageManifest.ParseAndValidate(File.ReadAllBytes(manifestPath));
+                }
+            }
+
+            if (manifest is not null)
+            {
+                manifestVersion = manifest.ManifestVersion;
+                requiredCapabilities = manifest.RequiredCapabilities;
+                if (manifest.Spiders is { Count: > 0 })
+                {
+                    foreach (SpiderManifestEntry s in manifest.Spiders)
+                    {
+                        if (!string.IsNullOrWhiteSpace(s.Id) && !string.IsNullOrWhiteSpace(s.DisplayName))
+                        {
+                            spiderDisplayNames ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                            spiderDisplayNames[s.Id.Trim()] = s.DisplayName.Trim();
+                        }
+                    }
+                }
+
+                if (manifest.JsBundles is { Count: > 0 })
+                {
+                    jsBundles = manifest.JsBundles
+                        .Where(static b => b is not null)
+                        .Select(static b => new SpiderJsBundleSummaryDto(
+                            b.Id,
+                            b.Root,
+                            b.Entry,
+                            b.Export,
+                            b.Format,
+                            b.EnvProfile,
+                            b.TimeoutMs,
+                            b.MemoryLimitMb,
+                            b.Sha256))
+                        .ToArray();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(
+                "Failed to parse stored manifest for package '{PackageId}' version '{Version}': {Error}",
+                record.VersionId.PackageId,
+                record.VersionId.Version,
+                LogRedactor.SanitizeException(ex, 256));
+            requiredCapabilities = ["manifest:corrupt"];
+        }
+
+        if (alcLoader is not null)
+        {
+            try
+            {
+                IReadOnlyList<LoadedSpiderMetadata>? loadedSpiders = alcLoader.TryGetLoadedSpiderMetadata(record.VersionId);
+                if (loadedSpiders is { Count: > 0 })
+                {
+                    foreach (LoadedSpiderMetadata meta in loadedSpiders)
+                    {
+                        if (!string.IsNullOrWhiteSpace(meta.DisplayName) &&
+                            (spiderDisplayNames is null || !spiderDisplayNames.ContainsKey(meta.SpiderId)))
+                        {
+                            spiderDisplayNames ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                            spiderDisplayNames[meta.SpiderId] = meta.DisplayName.Trim();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger?.LogDebug(
+                    "Unable to read loaded spider metadata for '{PackageId}@{Version}': {Error}",
+                    record.VersionId.PackageId,
+                    record.VersionId.Version,
+                    LogRedactor.SanitizeException(ex, 256));
+            }
+        }
+
+        return new SpiderVersionDto(
             record.VersionId.PackageId,
             record.VersionId.Version,
             record.VersionId.ContentHash,
@@ -4070,7 +4515,12 @@ public static class MaguireOpenControlExtensions
             record.State.ToString(),
             record.IsDefaultActive,
             record.Revision,
-            record.UpdatedAtUtc);
+            record.UpdatedAtUtc,
+            manifestVersion,
+            requiredCapabilities,
+            jsBundles,
+            spiderDisplayNames);
+    }
 
     internal static RunRecordDto ToRunDto(RunRecord run) =>
         new(

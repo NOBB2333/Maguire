@@ -117,6 +117,7 @@ public sealed class IncrementalWatchReloader : IAsyncDisposable
         };
         _watcher.Changed += OnWatchedFileChanged;
         _watcher.Created += OnWatchedFileChanged;
+        _watcher.Deleted += OnWatchedFileChanged;
         _watcher.Renamed += OnWatchedFileChanged;
     }
 
@@ -181,58 +182,26 @@ public sealed class IncrementalWatchReloader : IAsyncDisposable
                 return failResult;
             }
 
-            // Stage + Load/Verify measured explicitly as separated phases.
-            long stageStart = Stopwatch.GetTimestamp();
-            (Packaging.InstalledSpiderPackage Package, string DevVersion) staged;
+            // Delegate staging, strict symlink/size validation, JS hash stamping, and ALC swap to DevelopmentSessionManager.
+            double stageMs = 0;
+            double loadMs = 0;
+            long phaseFallbackStart = Stopwatch.GetTimestamp();
             try
             {
-                staged = await StageDevBuildAsync(build.OutputDirectory, ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                double stageFailMs = Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds;
-                SpiderVersionId preserved = previousActive
-                    ?? new SpiderVersionId(_devHost.Session.PackageId, "dev.none", "none");
-                DevReloadResult stageFailResult = new(
-                    Succeeded: false,
-                    ActiveVersion: preserved,
-                    AttemptedVersion: null,
-                    CompileMs: compileMs,
-                    SyncStageMs: Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds,
-                    LoadVerifyMs: 0,
-                    TotalMs: stageFailMs,
-                    Diagnostics: $"{ex.GetType().Name}: {ex.Message}");
-                ReloadCompleted?.Invoke(stageFailResult);
-                return stageFailResult;
-            }
-            double stageMs = Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
-
-            long loadStart = Stopwatch.GetTimestamp();
-            try
-            {
-                await _devHost.Loader.LoadPackageAsync(staged.Package, ct).ConfigureAwait(false);
-                await _devHost.RegistryStore.TransitionStateAsync(staged.Package.VersionId, Abstractions.Lifecycle.PluginLifecycleState.Loaded, ct: ct).ConfigureAwait(false);
-                await _devHost.RegistryStore.TransitionStateAsync(staged.Package.VersionId, Abstractions.Lifecycle.PluginLifecycleState.Active, ct: ct).ConfigureAwait(false);
-
-                SpiderVersionId? superseded = _devHost.Session.SwapCurrentVersion(staged.Package.VersionId);
-                if (superseded is not null)
-                {
-                    await _devHost.RegistryStore.TransitionStateAsync(superseded, Abstractions.Lifecycle.PluginLifecycleState.Draining, ct: ct).ConfigureAwait(false);
-                    await _devHost.RegistryStore.TransitionStateAsync(superseded, Abstractions.Lifecycle.PluginLifecycleState.Unloading, ct: ct).ConfigureAwait(false);
-                    var unloadState = await _devHost.Loader.UnloadAsync(superseded, ct).ConfigureAwait(false);
-                    await _devHost.RegistryStore.TransitionStateAsync(superseded, unloadState, ct: ct).ConfigureAwait(false);
-                }
-
-                double loadMs = Stopwatch.GetElapsedTime(loadStart).TotalMilliseconds;
+                Packaging.InstalledSpiderPackage installed = await _devHost.SessionManager
+                    .DeployBuildOutputAsync(
+                        _devHost.Session,
+                        build.OutputDirectory,
+                        _devHost.DevPackagesRoot,
+                        ms => stageMs = ms,
+                        ms => loadMs = ms,
+                        ct)
+                    .ConfigureAwait(false);
                 double totalMs = Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds;
                 DevReloadResult okResult = new(
                     Succeeded: true,
-                    ActiveVersion: staged.Package.VersionId,
-                    AttemptedVersion: staged.Package.VersionId,
+                    ActiveVersion: installed.VersionId,
+                    AttemptedVersion: installed.VersionId,
                     CompileMs: compileMs,
                     SyncStageMs: stageMs,
                     LoadVerifyMs: loadMs,
@@ -241,20 +210,29 @@ public sealed class IncrementalWatchReloader : IAsyncDisposable
                 ReloadCompleted?.Invoke(okResult);
                 return okResult;
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                double loadMs = Stopwatch.GetElapsedTime(loadStart).TotalMilliseconds;
+                if (stageMs <= 0)
+                {
+                    stageMs = Stopwatch.GetElapsedTime(phaseFallbackStart).TotalMilliseconds;
+                }
+
                 double totalMs = Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds;
-                SpiderVersionId preserved = previousActive ?? staged.Package.VersionId;
+                SpiderVersionId preserved = previousActive
+                    ?? new SpiderVersionId(_devHost.Session.PackageId, "dev.none", "none");
                 DevReloadResult failResult = new(
                     Succeeded: false,
                     ActiveVersion: preserved,
-                    AttemptedVersion: staged.Package.VersionId,
+                    AttemptedVersion: null,
                     CompileMs: compileMs,
                     SyncStageMs: stageMs,
                     LoadVerifyMs: loadMs,
                     TotalMs: totalMs,
-                    Diagnostics: ex.Message);
+                    Diagnostics: $"{ex.GetType().Name}: {ex.Message}");
                 ReloadCompleted?.Invoke(failResult);
                 return failResult;
             }
@@ -262,81 +240,6 @@ public sealed class IncrementalWatchReloader : IAsyncDisposable
         finally
         {
             _reloadGate.Release();
-        }
-    }
-
-    private async ValueTask<(Packaging.InstalledSpiderPackage Package, string Version)> StageDevBuildAsync(
-        string outputDirectory,
-        CancellationToken ct)
-    {
-        long seq = _devHost.Session.NextSequence();
-        string devVersion = $"dev.{_devHost.Session.SessionId}.{seq}";
-        string prepDir = Path.Combine(_devHost.DevPackagesRoot, ".prep", $"{_devHost.Session.SessionId}-{seq}-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(prepDir);
-
-        try
-        {
-            string srcFull = Path.GetFullPath(outputDirectory);
-            foreach (string filePath in Directory.EnumerateFiles(srcFull, "*", SearchOption.AllDirectories))
-            {
-                string fileName = Path.GetFileName(filePath);
-                if (Packaging.SpiderPackagePathValidator.IsIncompleteMarker(fileName) ||
-                    Packaging.SpiderPackagePathValidator.IsIgnoredNoiseFile(fileName) ||
-                    string.Equals(fileName, "Maguire.Abstractions.dll", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fileName, "Maguire.Abstractions.pdb", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fileName, "Maguire.Abstractions.xml", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fileName, "Maguire.Sdk.dll", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fileName, "Maguire.Sdk.pdb", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fileName, "Maguire.Sdk.xml", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                string rel = Path.GetRelativePath(srcFull, filePath);
-                string dest = Path.Combine(prepDir, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.Copy(filePath, dest, overwrite: true);
-            }
-
-            string manifestPath = Path.Combine(prepDir, "spider.json");
-            if (!File.Exists(manifestPath))
-            {
-                throw new Packaging.SpiderPackageValidationException($"Build output '{outputDirectory}' is missing spider.json.");
-            }
-
-            var jsonNode = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllBytesAsync(manifestPath, ct).ConfigureAwait(false))
-                as System.Text.Json.Nodes.JsonObject
-                ?? throw new Packaging.SpiderPackageValidationException("spider.json must be a JSON object.");
-            jsonNode["packageId"] = _devHost.Session.PackageId;
-            jsonNode["version"] = devVersion;
-            await File.WriteAllTextAsync(
-                manifestPath,
-                jsonNode.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }),
-                ct).ConfigureAwait(false);
-
-            Packaging.SpiderPackageInstaller installer = new(registryStore: _devHost.RegistryStore);
-            Packaging.InstalledSpiderPackage installed = await installer.InstallFromDirectoryAsync(
-                prepDir,
-                _devHost.DevPackagesRoot,
-                isDevSession: true,
-                devSessionId: _devHost.Session.SessionId,
-                expiresAtUtc: _devHost.Session.ExpiresAtUtc,
-                ct).ConfigureAwait(false);
-
-            return (installed, devVersion);
-        }
-        finally
-        {
-            try
-            {
-                if (Directory.Exists(prepDir))
-                {
-                    Directory.Delete(prepDir, recursive: true);
-                }
-            }
-            catch
-            {
-            }
         }
     }
 
@@ -388,10 +291,27 @@ public sealed class IncrementalWatchReloader : IAsyncDisposable
 
     private void OnWatchedFileChanged(object sender, FileSystemEventArgs e)
     {
-        string ext = Path.GetExtension(e.Name ?? string.Empty);
-        if (ext.Equals(".cs", StringComparison.OrdinalIgnoreCase) ||
+        string rel = e.Name ?? string.Empty;
+        string[] segments = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (segments.Any(static s =>
+            string.Equals(s, "node_modules", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(s, "bin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(s, "obj", StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        string ext = Path.GetExtension(rel);
+        bool isJsUnderJsDir = segments.Any(static s => string.Equals(s, "js", StringComparison.OrdinalIgnoreCase)) &&
+            (ext.Equals(".js", StringComparison.OrdinalIgnoreCase) ||
+             ext.Equals(".cjs", StringComparison.OrdinalIgnoreCase) ||
+             ext.Equals(".mjs", StringComparison.OrdinalIgnoreCase) ||
+             ext.Equals(".json", StringComparison.OrdinalIgnoreCase));
+
+        if (isJsUnderJsDir ||
+            ext.Equals(".cs", StringComparison.OrdinalIgnoreCase) ||
             ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(Path.GetFileName(e.Name), "spider.json", StringComparison.OrdinalIgnoreCase))
+            string.Equals(Path.GetFileName(rel), "spider.json", StringComparison.OrdinalIgnoreCase))
         {
             _changeSignals.Writer.TryWrite(1);
         }

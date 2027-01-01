@@ -931,6 +931,44 @@ public sealed class SqliteOpenControlStore : IOpenControlStore, ITenantSecretSto
     }
 
     /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<TaskQueryRecord>> QueryRunRootTasksAsync(
+        RunId runId,
+        int limit = 5000,
+        CancellationToken ct = default)
+    {
+        int clampedLimit = Math.Clamp(limit, 1, 10_000);
+
+        await using SqliteConnection conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT task_id, run_id, state, lease_epoch, spec_json, created_at_utc, updated_at_utc
+            FROM runtime_task
+            WHERE run_id = @run_id
+              AND parent_task_id IS NULL
+            ORDER BY task_id ASC
+            LIMIT @limit;
+            """;
+        cmd.Parameters.AddWithValue("@run_id", runId.Value);
+        cmd.Parameters.AddWithValue("@limit", clampedLimit);
+
+        List<TaskQueryRecord> rows = [];
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            rows.Add(new TaskQueryRecord(
+                new GlobalTaskId(reader.GetInt64(0)),
+                new RunId(reader.GetInt64(1)),
+                (TaskState)reader.GetInt32(2),
+                new AttemptEpoch(reader.GetInt64(3)),
+                TaskSpecJsonCodec.Deserialize(reader.GetFieldValue<byte[]>(4)),
+                ParseIso(reader.GetString(5)),
+                ParseIso(reader.GetString(6))));
+        }
+
+        return rows;
+    }
+
+    /// <inheritdoc />
     public async ValueTask<PagedQueryResult<CommittedResultRecord>> QueryRunResultsPagedAsync(
         RunId runId,
         string? businessKey = null,

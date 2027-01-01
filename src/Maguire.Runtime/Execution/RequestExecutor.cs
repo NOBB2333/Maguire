@@ -78,7 +78,7 @@ public sealed class RequestExecutorOptions
 /// Enforces admission before post-admission signing, origin re-verification, isolated session cookies,
 /// per-hop redirect metering &amp; header stripping, body-tied permit release, and safe idempotent retries.
 /// </summary>
-public sealed class RequestExecutor : IRequestExecutor
+public sealed class RequestExecutor : IRequestExecutor, IAttemptStreamingHttpProbe
 {
     private const long MaxRetryAfterSeconds = 86_400L;
 
@@ -128,6 +128,15 @@ public sealed class RequestExecutor : IRequestExecutor
         _transports = new Dictionary<string, ITransport>(transports, StringComparer.OrdinalIgnoreCase);
         _observer = observer ?? new FaultIsolatedExecutionObserver();
         _options = options ?? new RequestExecutorOptions();
+    }
+
+    /// <inheritdoc />
+    public bool HasActiveStreamingHttpPermit(GlobalTaskId taskId, AttemptEpoch attemptEpoch)
+    {
+        using (_streamingGate.EnterScope())
+        {
+            return _activeStreamingByAttempt.TryGetValue((taskId.Value, attemptEpoch.Value), out int openStreams) && openStreams > 0;
+        }
     }
 
     /// <inheritdoc />
@@ -1935,8 +1944,10 @@ public sealed class RequestExecutor : IRequestExecutor
     private sealed class TrackedPermitStream : Stream
     {
         private readonly Stream _inner;
-        private readonly IResourcePermit? _permit;
+        private IResourcePermit? _permit;
         private readonly Action<StreamCompletionInfo> _onCompleted;
+        private readonly Lock _outcomeGate = new();
+        private StreamCompletionInfo? _recordedFailure;
         private int _completed;
         private int _disposed;
 
@@ -1972,20 +1983,21 @@ public sealed class RequestExecutor : IRequestExecutor
                 int read = _inner.Read(buffer, offset, count);
                 if (read == 0)
                 {
-                    _permit?.Dispose();
-                    CompleteOnce(ExecutionOutcomeKind.Succeeded, null);
+                    ReleasePermitAndCompleteOnce(ExecutionOutcomeKind.Succeeded, null);
                 }
 
                 return read;
             }
             catch (OperationCanceledException)
             {
-                CompleteOnce(ExecutionOutcomeKind.Cancelled, nameof(OperationCanceledException));
+                // Keep both _permit and _activeStreamingByAttempt held until Dispose/DisposeAsync closes _inner,
+                // so callers catching read errors never observe a false-released permit (Codex P1-02).
+                RecordFailureOnce(ExecutionOutcomeKind.Cancelled, nameof(OperationCanceledException));
                 throw;
             }
             catch (Exception ex)
             {
-                CompleteOnce(ExecutionOutcomeKind.Failed, ex.GetType().Name);
+                RecordFailureOnce(ExecutionOutcomeKind.Failed, ex.GetType().Name);
                 throw;
             }
         }
@@ -1997,20 +2009,19 @@ public sealed class RequestExecutor : IRequestExecutor
                 int read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
                 if (read == 0)
                 {
-                    _permit?.Dispose();
-                    CompleteOnce(ExecutionOutcomeKind.Succeeded, null);
+                    await ReleasePermitAndCompleteOnceAsync(ExecutionOutcomeKind.Succeeded, null).ConfigureAwait(false);
                 }
 
                 return read;
             }
             catch (OperationCanceledException)
             {
-                CompleteOnce(ExecutionOutcomeKind.Cancelled, nameof(OperationCanceledException));
+                RecordFailureOnce(ExecutionOutcomeKind.Cancelled, nameof(OperationCanceledException));
                 throw;
             }
             catch (Exception ex)
             {
-                CompleteOnce(ExecutionOutcomeKind.Failed, ex.GetType().Name);
+                RecordFailureOnce(ExecutionOutcomeKind.Failed, ex.GetType().Name);
                 throw;
             }
         }
@@ -2028,8 +2039,8 @@ public sealed class RequestExecutor : IRequestExecutor
                 }
                 finally
                 {
-                    _permit?.Dispose();
-                    CompleteOnce(ExecutionOutcomeKind.Cancelled, "DisposedBeforeEof");
+                    StreamCompletionInfo outcome = GetRecordedFailureOr(ExecutionOutcomeKind.Cancelled, "DisposedBeforeEof");
+                    ReleasePermitAndCompleteOnce(outcome.Kind, outcome.ErrorCategory);
                 }
             }
 
@@ -2046,16 +2057,57 @@ public sealed class RequestExecutor : IRequestExecutor
                 }
                 finally
                 {
-                    if (_permit is not null)
-                    {
-                        await _permit.DisposeAsync().ConfigureAwait(false);
-                    }
-
-                    CompleteOnce(ExecutionOutcomeKind.Cancelled, "DisposedBeforeEof");
+                    StreamCompletionInfo outcome = GetRecordedFailureOr(ExecutionOutcomeKind.Cancelled, "DisposedBeforeEof");
+                    await ReleasePermitAndCompleteOnceAsync(outcome.Kind, outcome.ErrorCategory).ConfigureAwait(false);
                 }
             }
 
             await base.DisposeAsync().ConfigureAwait(false);
+        }
+
+        private void RecordFailureOnce(ExecutionOutcomeKind kind, string errorCategory)
+        {
+            using (_outcomeGate.EnterScope())
+            {
+                _recordedFailure ??= new StreamCompletionInfo(kind, errorCategory);
+            }
+        }
+
+        private StreamCompletionInfo GetRecordedFailureOr(ExecutionOutcomeKind fallbackKind, string fallbackCategory)
+        {
+            using (_outcomeGate.EnterScope())
+            {
+                return _recordedFailure ?? new StreamCompletionInfo(fallbackKind, fallbackCategory);
+            }
+        }
+
+        private void ReleasePermitAndCompleteOnce(ExecutionOutcomeKind kind, string? errorCategory)
+        {
+            IResourcePermit? permit = Interlocked.Exchange(ref _permit, null);
+            try
+            {
+                permit?.Dispose();
+            }
+            finally
+            {
+                CompleteOnce(kind, errorCategory);
+            }
+        }
+
+        private async ValueTask ReleasePermitAndCompleteOnceAsync(ExecutionOutcomeKind kind, string? errorCategory)
+        {
+            IResourcePermit? permit = Interlocked.Exchange(ref _permit, null);
+            try
+            {
+                if (permit is not null)
+                {
+                    await permit.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                CompleteOnce(kind, errorCategory);
+            }
         }
 
         private void CompleteOnce(ExecutionOutcomeKind kind, string? errorCategory)

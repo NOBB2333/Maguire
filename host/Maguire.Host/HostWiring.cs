@@ -37,6 +37,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Maguire.JsSandbox.Node;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
@@ -79,7 +80,8 @@ internal sealed record HostLaunchConfig(
     IReadOnlyList<string>? AllowedArtifactRoots = null,
     bool RequirePersistentMasterKey = false,
     HttpTraceOptions? HttpTrace = null,
-    string? WorkerZone = null);
+    string? WorkerZone = null,
+    HostJsSandboxConfig? JsSandbox = null);
 
 internal static class HostWiring
 {
@@ -502,20 +504,64 @@ internal static class HostWiring
         HostLaunchConfig config,
         MaguireServerOptions serverOptions)
     {
-        services.AddSingleton<CollectibleAlcPluginLoader>();
+        services.AddSingleton<IJsSandbox>(sp =>
+        {
+            HostJsSandboxConfig? jsCfg = config.JsSandbox;
+            if (jsCfg is null || !jsCfg.Enabled)
+            {
+                return DisabledJsSandbox.Instance;
+            }
+
+            ILogger<NodeJsSandbox>? jsLogger = sp.GetService<ILogger<NodeJsSandbox>>();
+            return new NodeJsSandbox(
+                new NodeJsSandboxOptions
+                {
+                    Enabled = true,
+                    NodeExecutable = jsCfg.NodeExecutable,
+                    RunnerScriptPath = jsCfg.RunnerScriptPath,
+                    MaxProcesses = jsCfg.MaxProcesses,
+                    MaxTimeoutMs = jsCfg.MaxTimeoutMs,
+                    MaxMemoryMb = jsCfg.MaxMemoryMb,
+                    EnablePermissionFlag = jsCfg.EnablePermissionFlag,
+                },
+                jsLogger is null ? null : msg => jsLogger.LogInformation("{JsSandboxMessage}", msg));
+        });
+        services.AddSingleton<HostCapabilityProvider>(sp =>
+            new HostCapabilityProvider(
+                sp.GetRequiredService<PlaywrightBrowserTransport>(),
+                sp.GetRequiredService<IJsSandbox>()));
+        services.AddSingleton<IHostCapabilityProvider>(sp => sp.GetRequiredService<HostCapabilityProvider>());
+        services.AddHostedService(sp => sp.GetRequiredService<HostCapabilityProvider>());
+        services.AddSingleton<CollectibleAlcPluginLoader>(sp =>
+            new CollectibleAlcPluginLoader(
+                jsSandbox: sp.GetRequiredService<IJsSandbox>(),
+                hostCapabilitiesProvider: () =>
+                    sp.GetRequiredService<IHostCapabilityProvider>().GetRuntimeCapabilities()));
         services.AddSingleton<AuthoritativePluginRegistry>(sp =>
             new AuthoritativePluginRegistry(
                 sp.GetRequiredService<IPluginRegistryStore>(),
                 sp.GetRequiredService<CollectibleAlcPluginLoader>()));
 
         services.AddSingleton<IResourceGovernor>(sp =>
-            new ClusterResourceGovernor(
+        {
+            int jsSlots = config.JsSandbox is { Enabled: true, MaxProcesses: > 0 } cfg
+                ? cfg.MaxProcesses
+                : 4;
+            return new ClusterResourceGovernor(
                 new WorkerIdentity(new WorkerId(serverOptions.WorkerId), serverOptions.WorkerIncarnation),
                 sp.GetRequiredService<IQuotaGrantAuthority>(),
                 new ClusterResourceGovernorOptions
                 {
                     BrowserSessionTracker = sp.GetRequiredService<IBrowserSessionTracker>(),
-                }));
+                    ConcurrencyOptions = new MaguireConcurrencyOptions
+                    {
+                        Pipeline = new PipelineSlotOptions
+                        {
+                            JsSandboxSlots = jsSlots,
+                        },
+                    },
+                });
+        });
 
         services.AddSingleton<ISessionManager, InMemorySessionManager>();
         string assetsRoot = string.IsNullOrWhiteSpace(serverOptions.AssetsRoot)
@@ -588,8 +634,11 @@ internal static class HostWiring
 
         services.AddSingleton<ISpiderPackageExecutor>(sp =>
             sp.GetRequiredService<CollectibleAlcPluginLoader>()
-                .CreatePackageExecutor(sp.GetRequiredService<IRequestExecutor>()));
+                .CreatePackageExecutor(
+                    sp.GetRequiredService<IRequestExecutor>(),
+                    resourceGovernor: sp.GetRequiredService<IResourceGovernor>()));
 
+        // Dispose Playwright gracefully via DI; define lightweight cached capability probe below.
         HostObjectStorageConfig? objCfg = config.ObjectStorage;
         if (objCfg is not null && string.Equals(objCfg.Provider, "S3", StringComparison.OrdinalIgnoreCase))
         {
@@ -1169,6 +1218,139 @@ internal static class HostWiring
             }
 
             return ValueTask.FromResult(new ClusterRebalanceResult(rebalanced, active.Length, partitionCount, result));
+        }
+    }
+}
+
+internal sealed class HostCapabilityProvider(
+    PlaywrightBrowserTransport playwright,
+    IJsSandbox jsSandbox) : IHostCapabilityProvider, IHostedService
+{
+    private HostPlaywrightCapability _playwrightStatus = new(Available: false, Detail: "Pending startup probe.");
+    private long _nextProbeTicks;
+    private int _probing;
+    private CancellationTokenSource? _probeCts;
+    private Task? _probeTask;
+
+    public HostPlaywrightCapability GetPlaywrightStatus()
+    {
+        HostPlaywrightCapability current = Volatile.Read(ref _playwrightStatus);
+        if (!current.Available && _probeCts is not null && Environment.TickCount64 >= Interlocked.Read(ref _nextProbeTicks))
+        {
+            TriggerBackgroundProbe();
+        }
+
+        return current;
+    }
+
+    public JsSandboxPoolStats GetJsSandboxStatus()
+    {
+        if (jsSandbox is IJsSandboxMetricsSource metricsSource)
+        {
+            return metricsSource.GetPoolStats();
+        }
+
+        if (jsSandbox.SupportedProfiles.Count > 0)
+        {
+            return new JsSandboxPoolStats(true, jsSandbox.SupportedProfiles, 0, 0, 0, 0, PermissionFlag: true);
+        }
+
+        return new JsSandboxPoolStats(false, Array.Empty<string>(), 0, 0, 0, 0, PermissionFlag: true);
+    }
+
+    public IReadOnlyCollection<string> GetRuntimeCapabilities()
+    {
+        List<string> caps = [RuntimeCapabilityNames.Http, RuntimeCapabilityNames.Downloader];
+        JsSandboxPoolStats js = GetJsSandboxStatus();
+        if (js.Enabled)
+        {
+            foreach (string profile in js.SupportedProfiles)
+            {
+                if (!string.IsNullOrWhiteSpace(profile) && !caps.Contains(profile, StringComparer.Ordinal))
+                {
+                    caps.Add(profile.Trim());
+                }
+            }
+        }
+
+        if (GetPlaywrightStatus().Available && !caps.Contains(RuntimeCapabilityNames.PlaywrightV1, StringComparer.Ordinal))
+        {
+            caps.Add(RuntimeCapabilityNames.PlaywrightV1);
+        }
+
+        return caps;
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _probeCts = new CancellationTokenSource();
+        TriggerBackgroundProbe();
+        return Task.CompletedTask;
+    }
+
+    private void TriggerBackgroundProbe()
+    {
+        CancellationTokenSource? cts = _probeCts;
+        if (cts is null || cts.IsCancellationRequested || Interlocked.CompareExchange(ref _probing, 1, 0) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _nextProbeTicks, Environment.TickCount64 + 60_000);
+        CancellationToken ct = cts.Token;
+        // Start the underlying probe once and clear _probing ONLY when the underlying probe task actually completes,
+        // preventing overlapping hung Playwright.CreateAsync() calls after the 8s status deadline fires.
+        Task<BrowserAvailabilityProbeResult> underlyingProbe = Task.Run(async () =>
+        {
+            try
+            {
+                return await playwright.ProbeBrowserAvailabilityAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref _probing, 0);
+            }
+        }, CancellationToken.None);
+
+        _probeTask = Task.Run(async () =>
+        {
+            try
+            {
+                BrowserAvailabilityProbeResult probe = await underlyingProbe
+                    .WaitAsync(TimeSpan.FromSeconds(8), ct)
+                    .ConfigureAwait(false);
+                Volatile.Write(ref _playwrightStatus, new HostPlaywrightCapability(probe.IsAvailable, probe.Reason));
+            }
+            catch (TimeoutException)
+            {
+                Volatile.Write(ref _playwrightStatus, new HostPlaywrightCapability(false, "Playwright probe timed out after 8s; waiting for active probe to settle."));
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                Volatile.Write(ref _playwrightStatus, new HostPlaywrightCapability(false, ex.Message));
+            }
+        }, CancellationToken.None);
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (_probeCts is not null)
+        {
+            await _probeCts.CancelAsync().ConfigureAwait(false);
+            _probeCts.Dispose();
+            _probeCts = null;
+        }
+
+        if (_probeTask is not null)
+        {
+            try
+            {
+                await _probeTask.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore shutdown race.
+            }
         }
     }
 }

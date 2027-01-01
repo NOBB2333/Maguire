@@ -28,9 +28,10 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IResourceGovernor
     private readonly object _waiterLock = new();
     private readonly List<TaskCompletionSource<bool>> _waiters = [];
     private readonly IBrowserSessionTracker? _browserSessionTracker;
-    private readonly int[] _stageInUse = new int[5];
+    private readonly int[] _stageInUse = new int[6];
     private readonly LocalWaiterCounter[] _stageWaiters =
     [
+        new(),
         new(),
         new(),
         new(),
@@ -76,6 +77,66 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IResourceGovernor
             request.EstimatedResponseBytes,
             request.ConsumeRateToken,
             ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IResourcePermit> AcquireJsSandboxPermitAsync(
+        JsSandboxAdmissionRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ct.ThrowIfCancellationRequested();
+
+        List<ResourceScopeKey> candidateScopes = BuildJsScopes(request);
+        ResourceScopeKey stageScope = new(ResourceScopeKind.Worker, $"stage:{ResourceStageKind.JsSandbox}");
+        LocalWaiterCounter stageWaiter = _stageWaiters[(int)ResourceStageKind.JsSandbox];
+        ResourceWaitReason firstObservedWaitReason = ResourceWaitReason.None;
+        bool enteredWait = false;
+        long waitStart = 0;
+        KnownWaitCondition lastCondition = KnownWaitCondition.None;
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+                if (TryAcquireJsScopes(candidateScopes, stageScope, out LocalResourcePermit? permit, out ResourceWaitReason waitReason))
+                {
+                    if (firstObservedWaitReason != ResourceWaitReason.None && permit is not null)
+                    {
+                        permit = permit.WithObservedWaitReason(firstObservedWaitReason);
+                    }
+
+                    Interlocked.Increment(ref _stageInUse[(int)ResourceStageKind.JsSandbox]);
+                    return permit!;
+                }
+
+                if (firstObservedWaitReason == ResourceWaitReason.None)
+                {
+                    firstObservedWaitReason = waitReason;
+                }
+
+                lastCondition = waitReason == ResourceWaitReason.WorkerCapacity
+                    ? KnownWaitCondition.StageSlot
+                    : KnownWaitCondition.QuotaConcurrency;
+                if (!enteredWait)
+                {
+                    enteredWait = true;
+                    waitStart = stageWaiter.BeginWait(lastCondition);
+                }
+
+                await WaitForCapacitySignalAsync(TimeSpan.FromMilliseconds(20), ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (enteredWait)
+            {
+                stageWaiter.EndWait(waitStart, lastCondition);
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -316,6 +377,7 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IResourceGovernor
             BuildStageSnapshot(ResourceStageKind.Storage),
             BuildStageSnapshot(ResourceStageKind.FileTransfer),
             BuildStageSnapshot(ResourceStageKind.Browser),
+            BuildStageSnapshot(ResourceStageKind.JsSandbox),
         ];
 
         WaiterMetricsSnapshot httpWaiters = _httpWaiters.Snapshot();
@@ -774,6 +836,112 @@ public sealed class LocalResourceGovernor : IResourceGovernor, IResourceGovernor
         {
             waiter.TrySetResult(true);
         }
+    }
+
+    private bool TryAcquireJsScopes(
+        IReadOnlyList<ResourceScopeKey> candidateScopes,
+        ResourceScopeKey stageScope,
+        out LocalResourcePermit? permit,
+        out ResourceWaitReason waitReason)
+    {
+        permit = null;
+        waitReason = ResourceWaitReason.None;
+
+        using (_admissionGate.EnterScope())
+        {
+            List<ScopeState> activeStates = [];
+            foreach (ResourceScopeKey key in candidateScopes)
+            {
+                if (_scopes.TryGetValue(key, out ScopeState? state))
+                {
+                    activeStates.Add(state);
+                }
+            }
+
+            if (_stageScopes.TryGetValue((ResourceStageKind.JsSandbox, stageScope), out ScopeState? stageState))
+            {
+                activeStates.Add(stageState);
+            }
+
+            if (activeStates.Count == 0)
+            {
+                permit = new LocalResourcePermit(
+                    Interlocked.Increment(ref _nextPermitId),
+                    PolicyRevision.Zero,
+                    ResourceStageKind.JsSandbox,
+                    0,
+                    Array.Empty<AcquiredScopeReservation>(),
+                    ResourceWaitReason.None,
+                    NotifyWaiters,
+                    () => OnPermitConcurrencyReleased(ResourceStageKind.JsSandbox, isStageAcquisition: true));
+                return true;
+            }
+
+            activeStates.Sort(static (a, b) =>
+            {
+                int kindCmp = a.Scope.Kind.CompareTo(b.Scope.Kind);
+                return kindCmp != 0 ? kindCmp : StringComparer.Ordinal.Compare(a.Scope.ScopeId, b.Scope.ScopeId);
+            });
+
+            List<AcquiredScopeReservation> acquired = new(activeStates.Count);
+            PolicyRevision maxRevision = PolicyRevision.Zero;
+            try
+            {
+                foreach (ScopeState state in activeStates)
+                {
+                    if (state.Policy.Revision.Value > maxRevision.Value)
+                    {
+                        maxRevision = state.Policy.Revision;
+                    }
+
+                    if (!state.TryAcquireConcurrencyAndBytes(bytes: 0, out RateLimitLease? lease, out ResourceWaitReason scopeWait))
+                    {
+                        waitReason = scopeWait;
+                        RollbackAcquired(acquired);
+                        return false;
+                    }
+
+                    acquired.Add(new AcquiredScopeReservation(state, HasConcurrency: true, ReservedBytes: 0, Lease: lease));
+                }
+
+                permit = new LocalResourcePermit(
+                    Interlocked.Increment(ref _nextPermitId),
+                    maxRevision,
+                    ResourceStageKind.JsSandbox,
+                    0,
+                    acquired.ToArray(),
+                    ResourceWaitReason.None,
+                    NotifyWaiters,
+                    () => OnPermitConcurrencyReleased(ResourceStageKind.JsSandbox, isStageAcquisition: true));
+                return true;
+            }
+            catch
+            {
+                RollbackAcquired(acquired);
+                throw;
+            }
+        }
+    }
+
+    private static List<ResourceScopeKey> BuildJsScopes(JsSandboxAdmissionRequest request)
+    {
+        string tenantId = request.TenantId.Value;
+        string solutionId = request.SolutionId.Value;
+        string spiderId = request.SpiderId.Value;
+        string runIdStr = request.RunId.Value.ToString(CultureInfo.InvariantCulture);
+
+        return
+        [
+            new ResourceScopeKey(ResourceScopeKind.Global, "global"),
+            new ResourceScopeKey(ResourceScopeKind.Tenant, tenantId),
+            new ResourceScopeKey(ResourceScopeKind.Solution, solutionId),
+            new ResourceScopeKey(ResourceScopeKind.Solution, $"tenant:{tenantId}:{solutionId}"),
+            new ResourceScopeKey(ResourceScopeKind.Spider, spiderId),
+            new ResourceScopeKey(ResourceScopeKind.Spider, $"tenant:{tenantId}:{spiderId}"),
+            new ResourceScopeKey(ResourceScopeKind.Run, runIdStr),
+            new ResourceScopeKey(ResourceScopeKind.Run, $"tenant:{tenantId}:{runIdStr}"),
+            new ResourceScopeKey(ResourceScopeKind.Worker, request.Worker.WorkerId.Value),
+        ];
     }
 
     private static List<ResourceScopeKey> BuildHttpScopes(HttpAdmissionRequest request)

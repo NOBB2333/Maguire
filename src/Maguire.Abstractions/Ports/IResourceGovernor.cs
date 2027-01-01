@@ -84,6 +84,11 @@ public enum ResourceStageKind
     /// Isolated headless browser slot.
     /// </summary>
     Browser = 4,
+
+    /// <summary>
+    /// Isolated JavaScript sandbox execution slot (<c>ADR-0018</c>).
+    /// </summary>
+    JsSandbox = 5,
 }
 
 /// <summary>
@@ -169,6 +174,19 @@ public sealed record HttpAdmissionRequest(
     long EstimatedResponseBytes = 0,
     bool ConsumeRateToken = true,
     string? TargetIp = null);
+
+/// <summary>
+/// Hierarchical admission request evaluated before acquiring an isolated JS sandbox worker slot (<c>ADR-0018</c>).
+/// Separate from <see cref="HttpAdmissionRequest"/> so JS execution is governed by <c>Global/Tenant/Solution/Spider/Run/Worker</c>
+/// concurrency limits without consuming HTTP rate tokens.
+/// </summary>
+public sealed record JsSandboxAdmissionRequest(
+    TenantId TenantId,
+    SolutionId SolutionId,
+    SpiderId SpiderId,
+    RunId RunId,
+    WorkerIdentity Worker,
+    string BundleId);
 
 /// <summary>
 /// Optional metadata and early concurrency-release extension implemented by governor-issued permits.
@@ -269,6 +287,22 @@ public interface IResourceGovernor
         ResourceScopeKey scope,
         long estimatedBytes = 0,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Acquires a scoped <see cref="ResourceStageKind.JsSandbox"/> permit governed by hierarchical concurrency
+    /// ceilings (<c>Global/Tenant/Solution/Spider/Run/Worker</c>) and the worker's JS sandbox stage slot limit.
+    /// </summary>
+    ValueTask<IResourcePermit> AcquireJsSandboxPermitAsync(
+        JsSandboxAdmissionRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return AcquireStagePermitAsync(
+            ResourceStageKind.JsSandbox,
+            new ResourceScopeKey(ResourceScopeKind.Spider, request.SpiderId.Value),
+            estimatedBytes: 0,
+            ct);
+    }
 
     /// <summary>
     /// Attempts to synchronously reserve additional byte credits without waiting.

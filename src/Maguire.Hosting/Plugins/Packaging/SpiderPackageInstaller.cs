@@ -521,6 +521,7 @@ public sealed class SpiderPackageInstaller
         }
 
         SpiderPackageMetadataProvider.ValidateDeclaredMetadata(directory, manifest);
+        SpiderPackageJsValidator.ValidateAndResolve(directory, manifest, verifyDeclaredHashes: true, securityOptions: _options);
 
         return manifest;
     }
@@ -571,7 +572,13 @@ public sealed class SpiderPackageInstaller
 
     internal static string SanitizeSegment(string value)
     {
-        char[] chars = value.Trim().ToCharArray();
+        string trimmed = value.Trim();
+        if (string.IsNullOrEmpty(trimmed) || trimmed is "." or "..")
+        {
+            throw new SpiderPackageValidationException($"Illegal package identifier segment '{value}'.");
+        }
+
+        char[] chars = trimmed.ToCharArray();
         for (int i = 0; i < chars.Length; i++)
         {
             char c = chars[i];
@@ -581,7 +588,13 @@ public sealed class SpiderPackageInstaller
             }
         }
 
-        return new string(chars);
+        string sanitized = new string(chars).TrimEnd('.', ' ');
+        if (string.IsNullOrEmpty(sanitized) || sanitized is "." or "..")
+        {
+            throw new SpiderPackageValidationException($"Illegal sanitized package identifier segment '{value}'.");
+        }
+
+        return sanitized;
     }
 
     private static async ValueTask<FileStream> AcquireCrossProcessFileLockAsync(

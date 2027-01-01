@@ -527,14 +527,14 @@
       "maguire.assets": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "System.IO.Hashing": "[11.0.1, )"
         }
       },
       "maguire.benchmarks.workloadserver": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.cluster": {
@@ -542,27 +542,27 @@
         "dependencies": {
           "Google.Protobuf": "[3.37.0, )",
           "Grpc.Net.Client": "[2.85.0, )",
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "System.IO.Hashing": "[11.0.1, )"
         }
       },
       "maguire.coordination.redis": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "StackExchange.Redis": "[3.5.15, )"
         }
       },
       "maguire.delivery": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.frontier": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "System.IO.Hashing": "[11.0.1, )"
         }
       },
@@ -573,14 +573,15 @@
         "type": "Project",
         "dependencies": {
           "Hardware.Info": "[101.1.1.1, )",
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "Maguire.Coordination.Redis": "[1.0.0, )",
           "Maguire.Hosting": "[1.0.0, )",
+          "Maguire.JsSandbox.Node": "[1.0.0, )",
           "Maguire.Messaging.Kafka": "[1.0.0, )",
           "Maguire.Messaging.RabbitMq": "[1.0.0, )",
           "Maguire.Persistence.PostgreSql": "[1.0.0, )",
           "Maguire.Persistence.Sqlite": "[1.0.0, )",
-          "Maguire.Sdk": "[1.0.0, )",
+          "Maguire.Sdk": "[1.1.1, )",
           "Maguire.Storage.Local": "[1.0.0, )",
           "Maguire.Storage.S3": "[1.0.0, )",
           "Maguire.Transport.Downloader": "[1.0.0, )",
@@ -592,7 +593,7 @@
         "dependencies": {
           "Google.Protobuf": "[3.37.0, )",
           "Grpc.AspNetCore": "[2.85.0, )",
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "Maguire.Assets": "[1.0.0, )",
           "Maguire.Cluster": "[1.0.0, )",
           "Maguire.Delivery": "[1.0.0, )",
@@ -600,7 +601,7 @@
           "Maguire.Parsing": "[1.0.0, )",
           "Maguire.Runtime": "[1.0.0, )",
           "Maguire.Scheduling": "[1.0.0, )",
-          "Maguire.Sdk": "[1.0.0, )",
+          "Maguire.Sdk": "[1.1.1, )",
           "Maguire.Transport.Http": "[1.0.0, )",
           "Microsoft.AspNetCore.OpenApi": "[11.0.1, )",
           "OpenTelemetry": "[1.22.0, )",
@@ -616,17 +617,23 @@
           "Serilog.Sinks.File": "[8.0.0, )"
         }
       },
+      "maguire.jssandbox.node": {
+        "type": "Project",
+        "dependencies": {
+          "Maguire.Abstractions": "[1.1.1, )"
+        }
+      },
       "maguire.messaging.kafka": {
         "type": "Project",
         "dependencies": {
           "Confluent.Kafka": "[2.16.0, )",
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.messaging.rabbitmq": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "RabbitMQ.Client": "[7.3.1, )"
         }
       },
@@ -635,27 +642,27 @@
         "dependencies": {
           "AngleSharp": "[1.11.1, )",
           "CsvHelper": "[34.1.0, )",
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.persistence.postgresql": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "Npgsql": "[11.0.0, )"
         }
       },
       "maguire.persistence.sqlite": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "Microsoft.Data.Sqlite": "[11.0.1, )"
         }
       },
       "maguire.runtime": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "System.IO.Hashing": "[11.0.1, )"
         }
       },
@@ -663,45 +670,45 @@
         "type": "Project",
         "dependencies": {
           "Cronos": "[0.13.0, )",
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.sdk": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.storage.local": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.storage.s3": {
         "type": "Project",
         "dependencies": {
           "AWSSDK.S3": "[4.1.100, )",
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.transport.downloader": {
         "type": "Project",
         "dependencies": {
           "Downloader": "[7.1.0, )",
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.transport.http": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )"
+          "Maguire.Abstractions": "[1.1.1, )"
         }
       },
       "maguire.transport.playwright": {
         "type": "Project",
         "dependencies": {
-          "Maguire.Abstractions": "[1.0.0, )",
+          "Maguire.Abstractions": "[1.1.1, )",
           "Microsoft.Playwright": "[1.66.0, )"
         }
       },

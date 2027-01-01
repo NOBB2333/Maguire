@@ -139,9 +139,23 @@ public sealed class SdkSpiderPackageExecutor : ISpiderPackageExecutor
 {
     private readonly IRequestExecutor _requestExecutor;
     private readonly ISpiderAssetClient _assetClient;
+    private readonly IJsSandbox? _jsSandbox;
+    private readonly IResourceGovernor? _resourceGovernor;
     private readonly Func<long>? _nextEventId;
     private readonly ConcurrentDictionary<SpiderPackageKey, SpiderEntry> _spiders = new();
     private static long s_globalEventSequence = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() & 0x3FFFFFFFFFFL) << 16;
+
+    /// <summary>
+    /// Binary-compatible overload preserving the original 4-parameter public signature.
+    /// </summary>
+    public SdkSpiderPackageExecutor(
+        IRequestExecutor requestExecutor,
+        SpiderVersionId versionId,
+        ISpiderPackageRegistration registration,
+        ISpiderAssetClient? assetClient)
+        : this(requestExecutor, versionId, registration, assetClient, jsSandbox: null, resourceGovernor: null)
+    {
+    }
 
     /// <summary>
     /// Initializes a new <see cref="SdkSpiderPackageExecutor"/> with an initial registered package.
@@ -150,14 +164,29 @@ public sealed class SdkSpiderPackageExecutor : ISpiderPackageExecutor
     /// <param name="versionId">Pinned spider version identity.</param>
     /// <param name="registration">Compiled spider package registration.</param>
     /// <param name="assetClient">Optional spider asset helper client.</param>
+    /// <param name="jsSandbox">Optional isolated JavaScript sandbox (<c>ADR-0018</c>).</param>
+    /// <param name="resourceGovernor">Optional resource governor enforcing hierarchical JS sandbox quotas (<c>ADR-0018</c>).</param>
     public SdkSpiderPackageExecutor(
         IRequestExecutor requestExecutor,
         SpiderVersionId versionId,
         ISpiderPackageRegistration registration,
-        ISpiderAssetClient? assetClient = null)
-        : this(requestExecutor, assetClient)
+        ISpiderAssetClient? assetClient = null,
+        IJsSandbox? jsSandbox = null,
+        IResourceGovernor? resourceGovernor = null)
+        : this(requestExecutor, assetClient, jsSandbox: jsSandbox, resourceGovernor: resourceGovernor)
     {
         RegisterPackage(versionId, registration);
+    }
+
+    /// <summary>
+    /// Binary-compatible overload preserving the original 3-parameter public signature.
+    /// </summary>
+    public SdkSpiderPackageExecutor(
+        IRequestExecutor requestExecutor,
+        ISpiderAssetClient? assetClient,
+        Func<long>? nextEventId)
+        : this(requestExecutor, assetClient, nextEventId, jsSandbox: null, resourceGovernor: null)
+    {
     }
 
     /// <summary>
@@ -166,15 +195,21 @@ public sealed class SdkSpiderPackageExecutor : ISpiderPackageExecutor
     /// <param name="requestExecutor">The runtime request executor.</param>
     /// <param name="assetClient">Optional spider asset helper client.</param>
     /// <param name="nextEventId">Optional monotonic positive event ID allocator.</param>
+    /// <param name="jsSandbox">Optional isolated JavaScript sandbox (<c>ADR-0018</c>).</param>
+    /// <param name="resourceGovernor">Optional resource governor enforcing hierarchical JS sandbox quotas (<c>ADR-0018</c>).</param>
     public SdkSpiderPackageExecutor(
         IRequestExecutor requestExecutor,
         ISpiderAssetClient? assetClient = null,
-        Func<long>? nextEventId = null)
+        Func<long>? nextEventId = null,
+        IJsSandbox? jsSandbox = null,
+        IResourceGovernor? resourceGovernor = null)
     {
         ArgumentNullException.ThrowIfNull(requestExecutor);
         _requestExecutor = requestExecutor;
         _assetClient = assetClient ?? DefaultSpiderAssetClient.Instance;
         _nextEventId = nextEventId;
+        _jsSandbox = jsSandbox;
+        _resourceGovernor = resourceGovernor;
     }
 
     /// <summary>
@@ -337,6 +372,7 @@ public sealed class SdkSpiderPackageExecutor : ISpiderPackageExecutor
 
         ExecutorBackedSpiderClient client = new(_requestExecutor, reqContext);
         SessionHandleSpiderSession session = new(request.Session);
+        IAttemptStreamingHttpProbe? streamingProbe = _requestExecutor as IAttemptStreamingHttpProbe;
 
         return new SpiderContext(
             request.TenantId,
@@ -354,7 +390,23 @@ public sealed class SdkSpiderPackageExecutor : ISpiderPackageExecutor
             _nextEventId ?? (() => Interlocked.Increment(ref s_globalEventSequence)),
             ct,
             opId => IsOperationRetryable(request.SpiderVersion, request.SpiderId, opId),
-            request.SecretResolver);
+            request.SecretResolver,
+            _jsSandbox is null
+                ? null
+                : new SandboxBackedSpiderJsClient(
+                    _jsSandbox,
+                    request.TenantId,
+                    request.SpiderVersion,
+                    Guid.NewGuid(),
+                    ct,
+                    _resourceGovernor,
+                    request.SolutionId,
+                    request.SpiderId,
+                    request.RunId,
+                    request.WorkerIdentity,
+                    streamingProbe is null
+                        ? null
+                        : () => streamingProbe.HasActiveStreamingHttpPermit(request.TaskId, request.AttemptEpoch)));
     }
 
     private readonly record struct SpiderPackageKey(

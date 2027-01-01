@@ -52,7 +52,8 @@ public sealed record LoadedOperationMetadata(
 public sealed record LoadedSpiderMetadata(
     string SpiderId,
     IReadOnlyList<LoadedOperationMetadata> Operations,
-    IReadOnlyList<string> HandlerIds);
+    IReadOnlyList<string> HandlerIds,
+    string? DisplayName = null);
 
 /// <summary>
 /// Diagnostic status of the most recent unload attempt for a <see cref="SpiderVersionId"/>.
@@ -76,10 +77,14 @@ public sealed class PluginExecutionLease : IDisposable
         _slot = slot;
     }
 
-    internal SdkSpiderPackageExecutor CreateExecutor(IRequestExecutor requestExecutor, ISpiderAssetClient? assetClient = null)
+    internal SdkSpiderPackageExecutor CreateExecutor(
+        IRequestExecutor requestExecutor,
+        ISpiderAssetClient? assetClient = null,
+        IJsSandbox? jsSandbox = null,
+        IResourceGovernor? resourceGovernor = null)
     {
         LoadedPluginSlot slot = _slot ?? throw new ObjectDisposedException(nameof(PluginExecutionLease));
-        return slot.CreateExecutor(requestExecutor, assetClient);
+        return slot.CreateExecutor(requestExecutor, assetClient, jsSandbox, resourceGovernor);
     }
 
     /// <inheritdoc />
@@ -102,13 +107,15 @@ internal sealed class LoadedPluginSlot
         PluginArtifactDescriptor artifact,
         CollectibleSpiderLoadContext context,
         ISpiderPackageRegistration registration,
-        PluginRegistrationRecord record)
+        PluginRegistrationRecord record,
+        IReadOnlyList<string>? requiredCapabilities = null)
     {
         Key = key;
         Artifact = artifact;
         _context = context;
         _registration = registration;
         Record = record;
+        RequiredCapabilities = requiredCapabilities ?? Array.Empty<string>();
         WeakReference = new WeakReference(context, trackResurrection: false);
     }
 
@@ -118,11 +125,16 @@ internal sealed class LoadedPluginSlot
 
     public PluginRegistrationRecord Record { get; }
 
+    public IReadOnlyList<string> RequiredCapabilities { get; }
+
     public WeakReference WeakReference { get; }
 
     public int ActiveLeases => Volatile.Read(ref _activeLeases);
 
     public bool IsUnloading => Volatile.Read(ref _unloading) != 0;
+
+    public TaskCompletionSource<PluginLifecycleState> UnloadCompletion { get; private set; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public bool TryAcquireLease()
     {
@@ -145,6 +157,14 @@ internal sealed class LoadedPluginSlot
 
     public void MarkUnloading() => Interlocked.Exchange(ref _unloading, 1);
 
+    public TaskCompletionSource<PluginLifecycleState> ResetUnloadingForRetry()
+    {
+        TaskCompletionSource<PluginLifecycleState> previous = UnloadCompletion;
+        UnloadCompletion = new TaskCompletionSource<PluginLifecycleState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _unloading, 0);
+        return previous;
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     public IReadOnlyList<LoadedSpiderMetadata> GetSpiderMetadataSnapshot()
     {
@@ -161,15 +181,22 @@ internal sealed class LoadedPluginSlot
                 o.IsOpenApi,
                 o.IsRetryable,
                 o.Description)).ToArray(),
-            s.Handlers.Select(static h => h.Id).ToArray())).ToArray();
+            s.Handlers.Select(static h => h.Id).ToArray(),
+            s.Metadata.TryGetValue("displayName", out string? displayName) && !string.IsNullOrWhiteSpace(displayName)
+                ? displayName.Trim()
+                : null)).ToArray();
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public SdkSpiderPackageExecutor CreateExecutor(IRequestExecutor requestExecutor, ISpiderAssetClient? assetClient)
+    public SdkSpiderPackageExecutor CreateExecutor(
+        IRequestExecutor requestExecutor,
+        ISpiderAssetClient? assetClient,
+        IJsSandbox? jsSandbox = null,
+        IResourceGovernor? resourceGovernor = null)
     {
         ISpiderPackageRegistration reg = _registration
             ?? throw new InvalidOperationException($"Plugin '{Artifact.VersionId}' has been detached for unload.");
-        return new SdkSpiderPackageExecutor(requestExecutor, Artifact.VersionId, reg, assetClient);
+        return new SdkSpiderPackageExecutor(requestExecutor, Artifact.VersionId, reg, assetClient, jsSandbox, resourceGovernor);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -215,19 +242,55 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
 {
     private readonly CollectibleAlcPluginLoaderOptions _options;
     private readonly SpiderPackageSecurityOptions _securityOptions;
+    private readonly IJsSandbox _jsSandbox;
+    private readonly Func<IReadOnlyCollection<string>>? _hostCapabilitiesProvider;
     private readonly ConcurrentDictionary<PluginVersionKey, LoadedPluginSlot> _slots = new();
-    private readonly ConcurrentDictionary<PluginVersionKey, WeakReference> _pendingUnloadWeakRefs = new();
+    private readonly Dictionary<PluginVersionKey, List<WeakReference>> _pendingUnloadWeakRefs = new();
     private readonly ConcurrentDictionary<PluginVersionKey, PluginUnloadDiagnostic> _unloadDiagnostics = new();
+    private readonly Lock _lifecycleGate = new();
 
     /// <summary>
     /// Initializes a new <see cref="CollectibleAlcPluginLoader"/>.
     /// </summary>
     public CollectibleAlcPluginLoader(
         CollectibleAlcPluginLoaderOptions? options = null,
-        SpiderPackageSecurityOptions? securityOptions = null)
+        SpiderPackageSecurityOptions? securityOptions = null,
+        IJsSandbox? jsSandbox = null,
+        Func<IReadOnlyCollection<string>>? hostCapabilitiesProvider = null)
     {
         _options = options ?? new CollectibleAlcPluginLoaderOptions();
         _securityOptions = securityOptions ?? new SpiderPackageSecurityOptions();
+        _jsSandbox = jsSandbox ?? DisabledJsSandbox.Instance;
+        _hostCapabilitiesProvider = hostCapabilitiesProvider;
+    }
+
+    private HashSet<string> GetEffectiveHostCapabilities()
+    {
+        HashSet<string> caps = new(StringComparer.Ordinal);
+        if (_hostCapabilitiesProvider is not null)
+        {
+            foreach (string cap in _hostCapabilitiesProvider())
+            {
+                if (!string.IsNullOrWhiteSpace(cap))
+                {
+                    caps.Add(cap.Trim());
+                }
+            }
+
+            return caps;
+        }
+
+        caps.Add(RuntimeCapabilityNames.Http);
+        caps.Add(RuntimeCapabilityNames.Downloader);
+        foreach (string profile in _jsSandbox.SupportedProfiles)
+        {
+            if (!string.IsNullOrWhiteSpace(profile))
+            {
+                caps.Add(profile.Trim());
+            }
+        }
+
+        return caps;
     }
 
     /// <summary>
@@ -290,7 +353,9 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
     {
         ct.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(artifact);
-        PluginRegistrationRecord record = LoadCore(artifact, expectedManifest: null);
+        SpiderPackageManifest? siblingManifest = TryLoadSiblingManifest(artifact.EntryAssemblyPath);
+        string? stagedDir = Path.GetDirectoryName(Path.GetFullPath(artifact.EntryAssemblyPath));
+        PluginRegistrationRecord record = LoadCore(artifact, siblingManifest, stagedDir);
         return ValueTask.FromResult(record);
     }
 
@@ -302,7 +367,7 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
     {
         ct.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(package);
-        PluginRegistrationRecord record = LoadCore(package.ArtifactDescriptor, package.Manifest);
+        PluginRegistrationRecord record = LoadCore(package.ArtifactDescriptor, package.Manifest, package.StagedDirectoryPath);
         return ValueTask.FromResult(record);
     }
 
@@ -318,14 +383,28 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
             throw new InvalidOperationException($"Plugin version '{versionId}' is not currently loaded or is unloading.");
         }
 
+        HashSet<string> supported = GetEffectiveHostCapabilities();
+        foreach (string cap in slot.RequiredCapabilities)
+        {
+            if (!supported.Contains(cap))
+            {
+                slot.ReleaseLease();
+                throw new InvalidOperationException(
+                    $"Plugin version '{versionId}' requires capability '{cap}' which is not available on this Host.");
+            }
+        }
+
         return new PluginExecutionLease(slot);
     }
 
     /// <summary>
     /// Creates an <see cref="ISpiderPackageExecutor"/> backed by this loader's lease-tracked collectible ALCs.
     /// </summary>
-    public ISpiderPackageExecutor CreatePackageExecutor(IRequestExecutor requestExecutor, ISpiderAssetClient? assetClient = null) =>
-        new LoaderBackedSpiderPackageExecutor(this, requestExecutor, assetClient);
+    public ISpiderPackageExecutor CreatePackageExecutor(
+        IRequestExecutor requestExecutor,
+        ISpiderAssetClient? assetClient = null,
+        IResourceGovernor? resourceGovernor = null) =>
+        new LoaderBackedSpiderPackageExecutor(this, requestExecutor, assetClient, resourceGovernor);
 
     /// <inheritdoc />
     public async ValueTask<PluginLifecycleState> UnloadAsync(SpiderVersionId versionId, CancellationToken ct = default)
@@ -334,78 +413,230 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
         PluginVersionKey key = PluginVersionKey.From(versionId);
 
         WeakReference? alcWeakRef = null;
-        if (_slots.TryGetValue(key, out LoadedPluginSlot? slot))
-        {
-            slot.MarkUnloading();
+        LoadedPluginSlot? slot = null;
+        TaskCompletionSource<PluginLifecycleState>? unloadCompletion = null;
+        bool isUnloadOwner = false;
 
-            DateTimeOffset drainDeadline = DateTimeOffset.UtcNow + _options.UnloadDrainTimeout;
-            while (slot.ActiveLeases > 0)
+        lock (_lifecycleGate)
+        {
+            if (_slots.TryGetValue(key, out LoadedPluginSlot? existingSlot))
             {
-                if (DateTimeOffset.UtcNow >= drainDeadline)
+                slot = existingSlot;
+                unloadCompletion = existingSlot.UnloadCompletion;
+                if (!existingSlot.IsUnloading)
                 {
-                    int remainingLeases = slot.ActiveLeases;
-                    WeakReference timedOutRef = DetachAndUnloadSlot(key, slot);
-                    _pendingUnloadWeakRefs[key] = timedOutRef;
-                    slot = null;
-                    string timeoutReason = $"Timed out waiting for {remainingLeases} active execution lease(s) to drain.";
+                    existingSlot.MarkUnloading();
+                    isUnloadOwner = true;
+                }
+            }
+        }
+
+        if (slot is not null && !isUnloadOwner)
+        {
+            // A second concurrent UnloadAsync waits for the single owner instead of issuing a stale EvictVersionAsync
+            // that could delete a newly reloaded instance after the first unload finishes.
+            return await unloadCompletion!.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+
+        if (slot is not null)
+        {
+            bool evictStarted = false;
+            try
+            {
+                DateTimeOffset drainDeadline = DateTimeOffset.UtcNow + _options.UnloadDrainTimeout;
+                while (slot.ActiveLeases > 0)
+                {
+                    if (DateTimeOffset.UtcNow >= drainDeadline)
+                    {
+                        int remainingLeases = slot.ActiveLeases;
+                        evictStarted = true;
+                        using CancellationTokenSource evictCts = new(TimeSpan.FromSeconds(1));
+                        try
+                        {
+                            await _jsSandbox.EvictVersionAsync(versionId, evictCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            // Timeout path proceeds to unload diagnostics.
+                        }
+
+                        WeakReference timedOutRef;
+                        string timeoutReason = $"Timed out waiting for {remainingLeases} active execution lease(s) to drain.";
+                        lock (_lifecycleGate)
+                        {
+                            timedOutRef = DetachAndUnloadSlot(key, slot);
+                            TrackPendingUnloadWeakRefLocked(key, timedOutRef);
+                            _unloadDiagnostics[key] = new PluginUnloadDiagnostic(
+                                versionId,
+                                PluginLifecycleState.UnloadFailed,
+                                0,
+                                timeoutReason,
+                                DateTimeOffset.UtcNow);
+                        }
+
+                        slot = null;
+                        unloadCompletion!.TrySetResult(PluginLifecycleState.UnloadFailed);
+                        return PluginLifecycleState.UnloadFailed;
+                    }
+
+                    await Task.Delay(5, ct).ConfigureAwait(false);
+                }
+
+                // Evict JS bundles without caller cancellation mid-evict while slot remains IsUnloading so concurrent reloads cannot race.
+                evictStarted = true;
+                using (CancellationTokenSource evictTimeoutCts = new(TimeSpan.FromSeconds(5)))
+                {
+                    await _jsSandbox.EvictVersionAsync(versionId, evictTimeoutCts.Token).ConfigureAwait(false);
+                }
+
+                lock (_lifecycleGate)
+                {
+                    alcWeakRef = DetachAndUnloadSlot(key, slot);
+                    // Track this specific unload instance inside _lifecycleGate so reloads of the same VersionId
+                    // never overwrite or prematurely erase another generation's pending WeakReference (Codex P1-03).
+                    TrackPendingUnloadWeakRefLocked(key, alcWeakRef);
+                }
+
+                slot = null;
+            }
+            catch (Exception ex)
+            {
+                if (slot is not null && !evictStarted)
+                {
+                    // Roll back IsUnloading ONLY before JS bundle eviction starts so half-evicted versions can never re-enter execution.
+                    TaskCompletionSource<PluginLifecycleState> abortedCompletion;
+                    lock (_lifecycleGate)
+                    {
+                        abortedCompletion = slot.ResetUnloadingForRetry();
+                    }
+
+                    abortedCompletion.TrySetException(ex);
+                }
+                else
+                {
+                    if (slot is not null)
+                    {
+                        lock (_lifecycleGate)
+                        {
+                            TrackPendingUnloadWeakRefLocked(key, DetachAndUnloadSlot(key, slot));
+                        }
+
+                        slot = null;
+                    }
+
+                    unloadCompletion!.TrySetException(ex);
+                }
+
+                throw;
+            }
+        }
+        else
+        {
+            lock (_lifecycleGate)
+            {
+                if (!_pendingUnloadWeakRefs.TryGetValue(key, out List<WeakReference>? pendingList) || pendingList.Count == 0)
+                {
+                    return PluginLifecycleState.Unloaded;
+                }
+            }
+        }
+
+        PluginLifecycleState finalState = PluginLifecycleState.UnloadFailed;
+        int rounds = 0;
+        try
+        {
+            for (int i = 0; i < _options.MaxGcVerificationRounds; i++)
+            {
+                rounds++;
+                ForceBoundedGcPass();
+                bool allReclaimed;
+                lock (_lifecycleGate)
+                {
+                    allReclaimed = PruneReclaimedWeakRefsLocked(key, alcWeakRef);
+                    if (allReclaimed)
+                    {
+                        _unloadDiagnostics[key] = new PluginUnloadDiagnostic(
+                            versionId,
+                            PluginLifecycleState.Unloaded,
+                            rounds,
+                            "Collectible AssemblyLoadContext reclaimed cleanly.",
+                            DateTimeOffset.UtcNow);
+                    }
+                }
+
+                if (allReclaimed)
+                {
+                    finalState = PluginLifecycleState.Unloaded;
+                    return finalState;
+                }
+
+                if (i + 1 < _options.MaxGcVerificationRounds && _options.GcVerificationInterval > TimeSpan.Zero)
+                {
+                    await Task.Delay(_options.GcVerificationInterval, ct).ConfigureAwait(false);
+                }
+            }
+
+            string leakReason = $"Collectible AssemblyLoadContext remained alive after {rounds} GC verification rounds (retained strong reference).";
+            lock (_lifecycleGate)
+            {
+                if (PruneReclaimedWeakRefsLocked(key, alcWeakRef))
+                {
+                    finalState = PluginLifecycleState.Unloaded;
+                    _unloadDiagnostics[key] = new PluginUnloadDiagnostic(
+                        versionId,
+                        PluginLifecycleState.Unloaded,
+                        rounds,
+                        "Collectible AssemblyLoadContext reclaimed cleanly.",
+                        DateTimeOffset.UtcNow);
+                }
+                else
+                {
                     _unloadDiagnostics[key] = new PluginUnloadDiagnostic(
                         versionId,
                         PluginLifecycleState.UnloadFailed,
-                        0,
-                        timeoutReason,
+                        rounds,
+                        leakReason,
                         DateTimeOffset.UtcNow);
-                    return PluginLifecycleState.UnloadFailed;
                 }
-
-                await Task.Delay(5, ct).ConfigureAwait(false);
             }
 
-            alcWeakRef = DetachAndUnloadSlot(key, slot);
-            // Clear local variable reference in async method BEFORE GC check.
-            slot = null;
+            return finalState;
         }
-        else if (!_pendingUnloadWeakRefs.TryGetValue(key, out alcWeakRef))
+        finally
         {
-            return PluginLifecycleState.Unloaded;
+            unloadCompletion?.TrySetResult(finalState);
         }
+    }
 
-        if (alcWeakRef is null)
+    private void TrackPendingUnloadWeakRefLocked(PluginVersionKey key, WeakReference weakRef)
+    {
+        if (!_pendingUnloadWeakRefs.TryGetValue(key, out List<WeakReference>? list))
         {
-            return PluginLifecycleState.Unloaded;
+            list = [];
+            _pendingUnloadWeakRefs[key] = list;
         }
 
-        int rounds = 0;
-        for (int i = 0; i < _options.MaxGcVerificationRounds; i++)
+        if (!list.Contains(weakRef))
         {
-            rounds++;
-            ForceBoundedGcPass();
-            if (!alcWeakRef.IsAlive)
-            {
-                _pendingUnloadWeakRefs.TryRemove(key, out _);
-                _unloadDiagnostics[key] = new PluginUnloadDiagnostic(
-                    versionId,
-                    PluginLifecycleState.Unloaded,
-                    rounds,
-                    "Collectible AssemblyLoadContext reclaimed cleanly.",
-                    DateTimeOffset.UtcNow);
-                return PluginLifecycleState.Unloaded;
-            }
+            list.Add(weakRef);
+        }
+    }
 
-            if (i + 1 < _options.MaxGcVerificationRounds && _options.GcVerificationInterval > TimeSpan.Zero)
-            {
-                await Task.Delay(_options.GcVerificationInterval, ct).ConfigureAwait(false);
-            }
+    private bool PruneReclaimedWeakRefsLocked(PluginVersionKey key, WeakReference? ownWeakRef)
+    {
+        if (!_pendingUnloadWeakRefs.TryGetValue(key, out List<WeakReference>? list))
+        {
+            return ownWeakRef is null || !ownWeakRef.IsAlive;
         }
 
-        _pendingUnloadWeakRefs[key] = alcWeakRef;
-        string leakReason = $"Collectible AssemblyLoadContext remained alive after {rounds} GC verification rounds (retained strong reference).";
-        _unloadDiagnostics[key] = new PluginUnloadDiagnostic(
-            versionId,
-            PluginLifecycleState.UnloadFailed,
-            rounds,
-            leakReason,
-            DateTimeOffset.UtcNow);
-        return PluginLifecycleState.UnloadFailed;
+        list.RemoveAll(static wr => !wr.IsAlive);
+        if (list.Count == 0)
+        {
+            _pendingUnloadWeakRefs.Remove(key);
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -413,6 +644,21 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
     /// </summary>
     public IReadOnlyList<PluginRegistrationRecord> ListLoaded() =>
         _slots.Values.Select(static s => s.Record).ToArray();
+
+    /// <summary>
+    /// Lists loaded plugin registration records whose <c>requiredCapabilities</c> are all satisfied by this Host.
+    /// Used by Worker claim loops so Nodes without JS runtimes never claim V2 JS packages (<c>ADR-0018</c>).
+    /// </summary>
+    public IReadOnlyList<PluginRegistrationRecord> ListExecutableLoaded()
+    {
+        HashSet<string> supported = GetEffectiveHostCapabilities();
+        return _slots.Values
+            .Where(s => !s.IsUnloading &&
+                (s.RequiredCapabilities.Count == 0 ||
+                 s.RequiredCapabilities.All(cap => supported.Contains(cap))))
+            .Select(static s => s.Record)
+            .ToArray();
+    }
 
     /// <summary>
     /// Returns pure-data spider and operation metadata for a currently loaded <paramref name="versionId"/>
@@ -448,12 +694,20 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private PluginRegistrationRecord LoadCore(PluginArtifactDescriptor artifact, SpiderPackageManifest? expectedManifest)
+    private PluginRegistrationRecord LoadCore(
+        PluginArtifactDescriptor artifact,
+        SpiderPackageManifest? expectedManifest,
+        string? stagedDirectoryPath)
     {
         PluginVersionKey key = PluginVersionKey.From(artifact.VersionId);
-        if (_slots.TryGetValue(key, out LoadedPluginSlot? existing) && !existing.IsUnloading)
+        if (_slots.TryGetValue(key, out LoadedPluginSlot? existing))
         {
-            return existing.Record;
+            if (!existing.IsUnloading)
+            {
+                return existing.Record;
+            }
+
+            throw new InvalidOperationException($"Plugin version '{artifact.VersionId}' is currently unloading and cannot be reloaded yet.");
         }
 
         string entryFull = Path.GetFullPath(artifact.EntryAssemblyPath);
@@ -471,6 +725,26 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
 
         SpiderPackagePacker.ValidateManagedAssemblyPeHeader(entryFull, Path.GetFileName(entryFull));
 
+        IReadOnlyList<string> requiredCaps = DeriveRequiredCapabilities(expectedManifest);
+        string? effectivePackageRoot = !string.IsNullOrWhiteSpace(stagedDirectoryPath)
+            ? Path.GetFullPath(stagedDirectoryPath)
+            : Path.GetDirectoryName(entryFull);
+        IReadOnlyList<JsBundleDescriptor>? resolvedBundles = null;
+        if (!string.IsNullOrWhiteSpace(effectivePackageRoot) && expectedManifest?.JsBundles is { Count: > 0 })
+        {
+            HashSet<string> supported = GetEffectiveHostCapabilities();
+            bool capsSatisfied = expectedManifest.JsBundles.All(b =>
+                b is not null && supported.Contains(string.IsNullOrWhiteSpace(b.EnvProfile) ? JsSandboxCapabilities.NodeV1 : b.EnvProfile.Trim()));
+            if (capsSatisfied)
+            {
+                resolvedBundles = SpiderPackageJsValidator.ValidateAndResolve(
+                    effectivePackageRoot,
+                    expectedManifest,
+                    verifyDeclaredHashes: true,
+                    securityOptions: _securityOptions);
+            }
+        }
+
         CollectibleSpiderLoadContext alc = new(artifact.VersionId, entryFull);
         try
         {
@@ -484,27 +758,29 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
                 spiderIds,
                 DateTimeOffset.UtcNow);
 
-            LoadedPluginSlot slot = new(key, artifact, alc, registration, record);
-            while (true)
+            LoadedPluginSlot slot = new(key, artifact, alc, registration, record, requiredCaps);
+            lock (_lifecycleGate)
             {
-                if (_slots.TryAdd(key, slot))
-                {
-                    return record;
-                }
-
                 if (_slots.TryGetValue(key, out LoadedPluginSlot? raceExisting))
                 {
+                    alc.Unload();
                     if (!raceExisting.IsUnloading)
                     {
-                        alc.Unload();
                         return raceExisting.Record;
                     }
 
-                    if (_slots.TryUpdate(key, slot, raceExisting))
-                    {
-                        return record;
-                    }
+                    throw new InvalidOperationException($"Plugin version '{artifact.VersionId}' is currently unloading and cannot be reloaded yet.");
                 }
+
+                // Register JS bundles BEFORE publishing the ALC slot so no execution lease can observe an unregistered JS bundle,
+                // and under _lifecycleGate so concurrent unloads cannot interleave.
+                if (resolvedBundles is { Count: > 0 })
+                {
+                    _jsSandbox.RegisterBundles(artifact.VersionId, resolvedBundles);
+                }
+
+                _slots[key] = slot;
+                return record;
             }
         }
         catch
@@ -512,6 +788,60 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
             alc.Unload();
             throw;
         }
+    }
+
+    private static IReadOnlyList<string> DeriveRequiredCapabilities(SpiderPackageManifest? manifest)
+    {
+        if (manifest is null)
+        {
+            return Array.Empty<string>();
+        }
+
+        HashSet<string> caps = new(StringComparer.Ordinal);
+        if (manifest.RequiredCapabilities is { Count: > 0 })
+        {
+            foreach (string raw in manifest.RequiredCapabilities)
+            {
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    caps.Add(raw.Trim());
+                }
+            }
+        }
+
+        if (manifest.JsBundles is { Count: > 0 })
+        {
+            foreach (SpiderJsBundleManifest? bundle in manifest.JsBundles)
+            {
+                if (bundle is null)
+                {
+                    continue;
+                }
+
+                caps.Add(string.IsNullOrWhiteSpace(bundle.EnvProfile)
+                    ? JsSandboxCapabilities.NodeV1
+                    : bundle.EnvProfile.Trim());
+            }
+        }
+
+        return caps.Count == 0 ? Array.Empty<string>() : caps.ToArray();
+    }
+
+    private static SpiderPackageManifest? TryLoadSiblingManifest(string entryAssemblyPath)
+    {
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(entryAssemblyPath));
+        if (string.IsNullOrWhiteSpace(dir))
+        {
+            return null;
+        }
+
+        string manifestPath = Path.Combine(dir, "spider.json");
+        if (!File.Exists(manifestPath))
+        {
+            return null;
+        }
+
+        return SpiderPackageManifest.ParseAndValidate(File.ReadAllBytes(manifestPath));
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -728,14 +1058,15 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
     private sealed class LoaderBackedSpiderPackageExecutor(
         CollectibleAlcPluginLoader loader,
         IRequestExecutor requestExecutor,
-        ISpiderAssetClient? assetClient) : ISpiderPackageExecutor
+        ISpiderAssetClient? assetClient,
+        IResourceGovernor? resourceGovernor) : ISpiderPackageExecutor
     {
         public async IAsyncEnumerable<Abstractions.Models.RequestSpec> SeedAsync(
             SpiderSeedExecutionRequest request,
             [EnumeratorCancellation] CancellationToken ct = default)
         {
             using PluginExecutionLease lease = loader.AcquireExecutionLease(request.SpiderVersion);
-            SdkSpiderPackageExecutor executor = lease.CreateExecutor(requestExecutor, assetClient);
+            SdkSpiderPackageExecutor executor = lease.CreateExecutor(requestExecutor, assetClient, loader._jsSandbox, resourceGovernor);
             await foreach (Abstractions.Models.RequestSpec spec in executor.SeedAsync(request, ct).ConfigureAwait(false))
             {
                 yield return spec;
@@ -747,7 +1078,7 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
             CancellationToken ct = default)
         {
             using PluginExecutionLease lease = loader.AcquireExecutionLease(request.SpiderVersion);
-            SdkSpiderPackageExecutor executor = lease.CreateExecutor(requestExecutor, assetClient);
+            SdkSpiderPackageExecutor executor = lease.CreateExecutor(requestExecutor, assetClient, loader._jsSandbox, resourceGovernor);
             return await executor.ExecuteOperationAsync(request, ct).ConfigureAwait(false);
         }
 
@@ -757,7 +1088,7 @@ public sealed class CollectibleAlcPluginLoader : IPluginLoader, IDisposable
             CancellationToken ct = default)
         {
             using PluginExecutionLease lease = loader.AcquireExecutionLease(request.SpiderVersion);
-            SdkSpiderPackageExecutor executor = lease.CreateExecutor(requestExecutor, assetClient);
+            SdkSpiderPackageExecutor executor = lease.CreateExecutor(requestExecutor, assetClient, loader._jsSandbox, resourceGovernor);
             return await executor.ExecuteHandlerAsync(request, response, ct).ConfigureAwait(false);
         }
 

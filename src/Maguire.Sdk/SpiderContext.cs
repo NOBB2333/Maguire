@@ -113,7 +113,7 @@ public sealed class SpiderContext
     private readonly Func<string, CancellationToken, ValueTask<string?>>? _secretResolver;
 
     /// <summary>
-    /// Initializes a new <see cref="SpiderContext"/>.
+    /// Initializes a new <see cref="SpiderContext"/> (legacy 16-parameter overload preserved for binary compatibility).
     /// </summary>
     public SpiderContext(
         TenantId tenantId,
@@ -132,6 +132,48 @@ public sealed class SpiderContext
         CancellationToken cancellationToken = default,
         Func<string, bool>? isOperationRetryable = null,
         Func<string, CancellationToken, ValueTask<string?>>? secretResolver = null)
+        : this(
+            tenantId,
+            solutionId,
+            spiderId,
+            spiderVersion,
+            runId,
+            taskId,
+            attemptEpoch,
+            http,
+            session,
+            assets,
+            defaultSourceId,
+            defaultAuthorizationScope,
+            nextEventId,
+            cancellationToken,
+            isOperationRetryable,
+            secretResolver,
+            js: null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new <see cref="SpiderContext"/> with an optional JS sandbox helper client (<c>ADR-0018</c>).
+    /// </summary>
+    public SpiderContext(
+        TenantId tenantId,
+        SolutionId solutionId,
+        SpiderId spiderId,
+        SpiderVersionId spiderVersion,
+        RunId runId,
+        GlobalTaskId taskId,
+        AttemptEpoch attemptEpoch,
+        ISpiderClient http,
+        ISpiderSession session,
+        ISpiderAssetClient? assets,
+        string defaultSourceId,
+        string defaultAuthorizationScope,
+        Func<long>? nextEventId,
+        CancellationToken cancellationToken,
+        Func<string, bool>? isOperationRetryable,
+        Func<string, CancellationToken, ValueTask<string?>>? secretResolver,
+        ISpiderJsClient? js)
     {
         ArgumentNullException.ThrowIfNull(spiderVersion);
         ArgumentNullException.ThrowIfNull(http);
@@ -149,6 +191,7 @@ public sealed class SpiderContext
         Http = http;
         Session = session;
         Assets = assets ?? DefaultSpiderAssetClient.Instance;
+        Js = js ?? DisabledSpiderJsClient.Instance;
         DefaultSourceId = defaultSourceId.Trim();
         DefaultAuthorizationScope = defaultAuthorizationScope.Trim();
         _nextEventId = nextEventId ?? CreateDefaultEventIdGenerator();
@@ -206,6 +249,11 @@ public sealed class SpiderContext
     /// Gets the asset helper client.
     /// </summary>
     public ISpiderAssetClient Assets { get; }
+
+    /// <summary>
+    /// Gets the optional isolated JavaScript sandbox helper client (<c>ADR-0018</c>).
+    /// </summary>
+    public ISpiderJsClient Js { get; }
 
     /// <summary>
     /// Gets the default authorized source identifier for derived tasks.

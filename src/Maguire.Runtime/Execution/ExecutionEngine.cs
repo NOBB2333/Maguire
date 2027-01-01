@@ -353,6 +353,30 @@ public sealed class ExecutionEngine
                     CompletedAtUtc: DateTimeOffset.UtcNow,
                     PhaseTimings: telemetryScope.Snapshot());
             }
+            catch (JsSandboxException ex) when (ex.ErrorKind is JsSandboxErrorKind.Busy or JsSandboxErrorKind.Timeout or JsSandboxErrorKind.ProcessCrashed && allowAutoRetry)
+            {
+                observedOutcome = ExecutionOutcomeKind.Failed;
+                errorCategory = $"JsSandbox.{ex.ErrorKind}";
+                outcome = new AttemptOutcome(
+                    AttemptOutcomeKind.RetryableFailure,
+                    TaskEffects.Empty,
+                    ErrorCategory: errorCategory,
+                    ErrorMessage: LogRedactor.SanitizeException(ex, 512),
+                    CompletedAtUtc: DateTimeOffset.UtcNow,
+                    PhaseTimings: telemetryScope.Snapshot());
+            }
+            catch (QuotaAdmissionException ex) when (ex.WaitReason == ResourceWaitReason.GrantUnavailable && allowAutoRetry)
+            {
+                observedOutcome = ExecutionOutcomeKind.Failed;
+                errorCategory = $"Quota.{ex.WaitReason}";
+                outcome = new AttemptOutcome(
+                    AttemptOutcomeKind.RetryableFailure,
+                    TaskEffects.Empty,
+                    ErrorCategory: errorCategory,
+                    ErrorMessage: LogRedactor.SanitizeException(ex, 512),
+                    CompletedAtUtc: DateTimeOffset.UtcNow,
+                    PhaseTimings: telemetryScope.Snapshot());
+            }
             catch (Exception ex) when (ex is HttpRequestException or TimeoutException or IOException && allowAutoRetry)
             {
                 observedOutcome = ExecutionOutcomeKind.Failed;

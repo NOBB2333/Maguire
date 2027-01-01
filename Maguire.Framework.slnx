@@ -23,6 +23,7 @@
     <Project Path="adapters/Maguire.Messaging.Kafka/Maguire.Messaging.Kafka.csproj" />
     <Project Path="adapters/Maguire.Transport.Downloader/Maguire.Transport.Downloader.csproj" />
     <Project Path="adapters/Maguire.Transport.Playwright/Maguire.Transport.Playwright.csproj" />
+    <Project Path="adapters/Maguire.JsSandbox.Node/Maguire.JsSandbox.Node.csproj" />
   </Folder>
   <Folder Name="/host/">
     <Project Path="host/Maguire.Host/Maguire.Host.csproj" />

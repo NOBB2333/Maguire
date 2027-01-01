@@ -23,10 +23,10 @@ unset DOTNET_ROOT_X64 || true
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_ROOT"
 
-echo "=== [Framework 1/9] Strict 30-project Maguire.Framework invariant & git ignore check ==="
+echo "=== [Framework 1/9] Strict 31-project Maguire.Framework invariant & git ignore check ==="
 FW_CSPROJ_COUNT="$(find "$REPO_ROOT" -name '*.csproj' -not -path '*/benchmarks/baselines/*' | wc -l | tr -d ' ')"
-if [ "$FW_CSPROJ_COUNT" != "30" ]; then
-  echo "ERROR: Expected strictly 30 Framework .csproj files, found $FW_CSPROJ_COUNT"
+if [ "$FW_CSPROJ_COUNT" != "31" ]; then
+  echo "ERROR: Expected strictly 31 Framework .csproj files, found $FW_CSPROJ_COUNT"
   exit 1
 fi
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -37,8 +37,8 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     exit 1
   fi
   TRACKED_FW_CSPROJ_COUNT="$(git ls-files '*.csproj' | grep -v '^benchmarks/baselines/' | wc -l | tr -d ' ')"
-  if [ "$TRACKED_FW_CSPROJ_COUNT" != "30" ]; then
-    echo "ERROR: Expected strictly 30 git-tracked/staged Framework .csproj files, found $TRACKED_FW_CSPROJ_COUNT"
+  if [ "$TRACKED_FW_CSPROJ_COUNT" != "31" ]; then
+    echo "ERROR: Expected strictly 31 git-tracked/staged Framework .csproj files, found $TRACKED_FW_CSPROJ_COUNT"
     exit 1
   fi
 fi
@@ -88,7 +88,7 @@ for sdk_proj in Maguire.Abstractions Maguire.Generators Maguire.Sdk; do
   rm -rf "$TMP_COLD_DIR/repo-nogit/src/$sdk_proj/bin" "$TMP_COLD_DIR/repo-nogit/src/$sdk_proj/obj"
 done
 "$TMP_COLD_DIR/repo-nogit/scripts/pack-sdk.sh" Release "$TMP_COLD_DIR/out-nogit"
-for pkg_file in Maguire.Abstractions.1.1.0.nupkg Maguire.Sdk.1.1.0.nupkg; do
+for pkg_file in Maguire.Abstractions.1.2.0.nupkg Maguire.Sdk.1.2.0.nupkg; do
   if ! cmp -s "$TMP_COLD_DIR/out-repo/$pkg_file" "$TMP_COLD_DIR/out-nogit/$pkg_file"; then
     echo "ERROR: Cross-directory byte mismatch for $pkg_file (workspace vs isolated no-.git directory)"
     exit 1

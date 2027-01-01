@@ -190,6 +190,19 @@ public interface IRequestExecutor
 }
 
 /// <summary>
+/// Optional read-only probe implemented by <see cref="IRequestExecutor"/> implementations that track
+/// undisposed streaming HTTP response permits per Task attempt.
+/// </summary>
+public interface IAttemptStreamingHttpProbe
+{
+    /// <summary>
+    /// Returns <see langword="true"/> when the specified Task attempt currently holds at least one active
+    /// streaming HTTP response permit (released on EOF or stream disposal).
+    /// </summary>
+    bool HasActiveStreamingHttpPermit(GlobalTaskId taskId, AttemptEpoch attemptEpoch);
+}
+
+/// <summary>
 /// Isolated authorization session state scoped strictly to <c>(TenantId, AuthorizationScope, SessionId)</c>
 /// (<c>02-DOWNLOADER.md</c> §4, <c>03-EXECUTION-AND-STATE.md</c> §2).
 /// </summary>

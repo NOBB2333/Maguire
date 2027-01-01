@@ -53,6 +53,15 @@ internal sealed record HostKafkaConfig(
     string BootstrapServers = "127.0.0.1:9092",
     string ClientId = "maguire-host");
 
+internal sealed record HostJsSandboxConfig(
+    bool Enabled = false,
+    string NodeExecutable = "node",
+    string? RunnerScriptPath = null,
+    int MaxProcesses = 4,
+    int MaxTimeoutMs = 3000,
+    int MaxMemoryMb = 256,
+    bool EnablePermissionFlag = true);
+
 internal sealed record HostMessagingConfig(
     HostRabbitMqConfig RabbitMq,
     HostKafkaConfig Kafka)
@@ -432,6 +441,22 @@ internal static partial class HostConfigurationLoader
             AutoPurgeEnabled = traceAutoPurge,
         };
 
+        bool jsEnabled = ResolveBool("enable-js-sandbox", "MAGUIRE_JS_SANDBOX_ENABLED", "JsSandbox:Enabled", false);
+        string jsNodeExecutable = ResolveValue(p.Get("js-node-path"), "MAGUIRE_JS_NODE_PATH", "JsSandbox:NodeExecutable") ?? "node";
+        string? jsRunnerPath = ResolveValue(p.Get("js-runner-path"), "MAGUIRE_JS_RUNNER_PATH", "JsSandbox:RunnerScriptPath");
+        int jsMaxProcesses = Math.Max(1, ResolveInt("js-max-processes", "MAGUIRE_JS_MAX_PROCESSES", "JsSandbox:MaxProcesses", 4));
+        int jsMaxTimeoutMs = Math.Max(50, ResolveInt("js-max-timeout-ms", "MAGUIRE_JS_MAX_TIMEOUT_MS", "JsSandbox:MaxTimeoutMs", 3000));
+        int jsMaxMemoryMb = Math.Max(32, ResolveInt("js-max-memory-mb", "MAGUIRE_JS_MAX_MEMORY_MB", "JsSandbox:MaxMemoryMb", 256));
+        bool jsEnablePermission = ResolveBool("js-enable-permission", "MAGUIRE_JS_ENABLE_PERMISSION", "JsSandbox:EnablePermissionFlag", true);
+        HostJsSandboxConfig jsSandboxConfig = new(
+            jsEnabled,
+            jsNodeExecutable,
+            jsRunnerPath,
+            jsMaxProcesses,
+            jsMaxTimeoutMs,
+            jsMaxMemoryMb,
+            jsEnablePermission);
+
         return new HostLaunchConfig(
             role,
             storage,
@@ -461,7 +486,8 @@ internal static partial class HostConfigurationLoader
             allowedArtifactRoots,
             requirePersistentMasterKey,
             httpTraceOptions,
-            workerZone);
+            workerZone,
+            jsSandboxConfig);
     }
 
     internal static string ExpandPlaceholders(string raw, Func<string, string?> getEnv)

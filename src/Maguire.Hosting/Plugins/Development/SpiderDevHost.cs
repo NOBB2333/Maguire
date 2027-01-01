@@ -47,6 +47,12 @@ public sealed class SpiderDevHostOptions
     /// deleted automatically on disposal.
     /// </summary>
     public string? WorkingDirectory { get; init; }
+
+    /// <summary>
+    /// Gets an optional JS sandbox instance wired into the dev loader (<c>ADR-0018</c>).
+    /// Caller remains responsible for disposing an externally supplied sandbox after disposing <see cref="SpiderDevHost"/>.
+    /// </summary>
+    public IJsSandbox? JsSandbox { get; init; }
 }
 
 /// <summary>
@@ -118,7 +124,7 @@ public sealed class SpiderDevHost : IAsyncDisposable
         _frontierStore = frontierStore;
         _runStore = runStore;
         _registryStore = registryStore;
-        _loader = new CollectibleAlcPluginLoader();
+        _loader = new CollectibleAlcPluginLoader(jsSandbox: options.JsSandbox);
         _sessionManager = new DevelopmentSessionManager(_registryStore, _loader);
 
         Session = _sessionManager.CreateSession(new DevelopmentSessionOptions
@@ -149,7 +155,7 @@ public sealed class SpiderDevHost : IAsyncDisposable
         _requestExecutor = new DevTracingRequestExecutor(innerExecutor);
         _resultPipeline = new ResultPipeline(new NoOpResultSink(), _governor);
 
-        ISpiderPackageExecutor packageExecutor = _loader.CreatePackageExecutor(_requestExecutor);
+        ISpiderPackageExecutor packageExecutor = _loader.CreatePackageExecutor(_requestExecutor, resourceGovernor: _governor);
         _executionEngine = new ExecutionEngine(
             packageExecutor,
             _requestExecutor,
@@ -443,9 +449,12 @@ public sealed class SpiderDevHost : IAsyncDisposable
         public void OnCompleted(in ExecutionOutcome outcome) => stages.Enqueue(outcome);
     }
 
-    private sealed class DevTracingRequestExecutor(IRequestExecutor inner) : IRequestExecutor
+    internal sealed class DevTracingRequestExecutor(IRequestExecutor inner) : IRequestExecutor, IAttemptStreamingHttpProbe
     {
         private readonly ConcurrentQueue<DevRequestTrace> _traces = new();
+
+        public bool HasActiveStreamingHttpPermit(GlobalTaskId taskId, AttemptEpoch attemptEpoch) =>
+            inner is IAttemptStreamingHttpProbe probe && probe.HasActiveStreamingHttpPermit(taskId, attemptEpoch);
 
         public void ClearTraces()
         {

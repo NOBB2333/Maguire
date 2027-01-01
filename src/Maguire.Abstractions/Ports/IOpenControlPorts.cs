@@ -579,6 +579,15 @@ public interface IOpenControlStore
         CancellationToken ct = default);
 
     /// <summary>
+    /// Queries root tasks (<c>parent_task_id IS NULL</c>) belonging to <paramref name="runId"/> ordered ascending
+    /// by <c>task_id</c> up to <paramref name="limit"/> rows (used by <c>POST /v1/runs/{id}/rerun</c>).
+    /// </summary>
+    ValueTask<IReadOnlyList<TaskQueryRecord>> QueryRunRootTasksAsync(
+        RunId runId,
+        int limit = 5000,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// Queries committed results belonging to <paramref name="runId"/> using keyset pagination and optional businessKey filter.
     /// </summary>
     ValueTask<PagedQueryResult<CommittedResultRecord>> QueryRunResultsPagedAsync(

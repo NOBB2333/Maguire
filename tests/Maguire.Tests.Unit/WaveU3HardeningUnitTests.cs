@@ -568,6 +568,7 @@ public sealed class WaveU3HardeningUnitTests
         var launchOpts = ChromiumPlaywrightBrowserProvider.BuildChromiumLaunchOptions(new PlaywrightTransportOptions());
         Assert.NotNull(launchOpts.Proxy);
         Assert.Equal("per-context", launchOpts.Proxy!.Server);
+        Assert.True(launchOpts.ChromiumSandbox);
 
         await using ChromiumPlaywrightBrowserProvider probeProvider = new(new PlaywrightTransportOptions
         {

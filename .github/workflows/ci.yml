@@ -88,12 +88,17 @@ jobs:
         with:
           global-json-file: global.json
 
-      - name: Verify strictly 30 Framework .csproj files & git tracking invariant
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify strictly 31 Framework .csproj files & git tracking invariant
         run: |
           set -euo pipefail
           FW_COUNT="$(find . -name '*.csproj' -not -path '*/benchmarks/baselines/*' | wc -l | tr -d ' ')"
           echo "Found Framework .csproj on disk=$FW_COUNT"
-          test "$FW_COUNT" = "30"
+          test "$FW_COUNT" = "31"
           IGNORED_CSPROJ="$(git ls-files --others --ignored --exclude-standard '*.csproj' | grep -v '^benchmarks/baselines/' || true)"
           if [ -n "$IGNORED_CSPROJ" ]; then
             echo "ERROR: Ignored .csproj files detected by git:"
@@ -102,7 +107,7 @@ jobs:
           fi
           TRACKED_FW_COUNT="$(git ls-files '*.csproj' | grep -v '^benchmarks/baselines/' | wc -l | tr -d ' ')"
           echo "Tracked Framework .csproj in git=$TRACKED_FW_COUNT"
-          test "$TRACKED_FW_COUNT" = "30"
+          test "$TRACKED_FW_COUNT" = "31"
 
       - name: Secret & credential pattern scan
         run: |

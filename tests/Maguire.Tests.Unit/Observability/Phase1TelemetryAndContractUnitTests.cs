@@ -342,23 +342,24 @@ public sealed class Phase1TelemetryAndContractUnitTests
     }
 
     [Fact]
-    public void SdkVersion_Is1_1_1_AndCompatibilityPolicyAccepts1_0And1_1()
+    public void SdkVersion_Is1_2_0_AndCompatibilityPolicyAcceptsUpTo1_2()
     {
         Version? abstractionsVer = typeof(Maguire.Abstractions.MaguireFrameworkVersion).Assembly.GetName().Version;
         Version? sdkVer = typeof(RemoteMaguireClient).Assembly.GetName().Version;
 
         Assert.NotNull(abstractionsVer);
         Assert.NotNull(sdkVer);
-        Assert.Equal(new Version(1, 1, 1, 0), abstractionsVer);
-        Assert.Equal(new Version(1, 1, 1, 0), sdkVer);
+        Assert.Equal(new Version(1, 2, 0, 0), abstractionsVer);
+        Assert.Equal(new Version(1, 2, 0, 0), sdkVer);
 
         SdkCompatibilityPolicy policy = new();
-        Assert.Equal(new Version(1, 1, 1), policy.HostSdkVersion);
+        Assert.Equal(new Version(1, 2, 0), policy.HostSdkVersion);
         Assert.True(policy.IsCompatible("1.0.0", out _));
         Assert.True(policy.IsCompatible("1.0.9", out _));
         Assert.True(policy.IsCompatible("1.1.0", out _));
         Assert.True(policy.IsCompatible("1.1.1", out _));
-        Assert.False(policy.IsCompatible("1.2.0", out _));
+        Assert.True(policy.IsCompatible("1.2.0", out _));
+        Assert.False(policy.IsCompatible("1.3.0", out _));
         Assert.False(policy.IsCompatible("2.0.0", out _));
     }
 

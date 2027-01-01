@@ -22,5 +22,6 @@
     <ProjectReference Include="..\..\adapters\Maguire.Messaging.Kafka\Maguire.Messaging.Kafka.csproj" />
     <ProjectReference Include="..\..\adapters\Maguire.Transport.Downloader\Maguire.Transport.Downloader.csproj" />
     <ProjectReference Include="..\..\adapters\Maguire.Transport.Playwright\Maguire.Transport.Playwright.csproj" />
+    <ProjectReference Include="..\..\adapters\Maguire.JsSandbox.Node\Maguire.JsSandbox.Node.csproj" />
   </ItemGroup>
 </Project>

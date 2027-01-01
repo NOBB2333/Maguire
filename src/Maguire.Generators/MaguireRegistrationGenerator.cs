@@ -211,10 +211,24 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
         List<DiagnosticRecord> diagnostics = [];
 
         string? spiderId = null;
+        string? spiderDisplayName = null;
         AttributeData? spiderAttr = context.Attributes.FirstOrDefault();
-        if (spiderAttr is not null && spiderAttr.ConstructorArguments.Length > 0)
+        if (spiderAttr is not null)
         {
-            spiderId = spiderAttr.ConstructorArguments[0].Value as string;
+            if (spiderAttr.ConstructorArguments.Length > 0)
+            {
+                spiderId = spiderAttr.ConstructorArguments[0].Value as string;
+            }
+
+            spiderDisplayName = GetNamedStringArg(spiderAttr, "DisplayName");
+            if (string.IsNullOrWhiteSpace(spiderDisplayName))
+            {
+                spiderDisplayName = null;
+            }
+            else
+            {
+                spiderDisplayName = spiderDisplayName.Trim();
+            }
         }
 
         LocationInfo attrLocation = spiderAttr?.ApplicationSyntaxReference is not null
@@ -399,6 +413,7 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
         string fullyQualifiedType = typeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         SpiderCodegenModel codegen = new(
             spiderId ?? string.Empty,
+            spiderDisplayName,
             fullyQualifiedType,
             diagnostics.Count > 0,
             new EquatableArray<OperationModel>(operations.ToArray()),
@@ -600,6 +615,10 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
             }
 
             sb.AppendLine($"        var {metaVar} = new global::Maguire.Sdk.SpiderMetadataBuilder();");
+            if (!string.IsNullOrWhiteSpace(spider.DisplayName))
+            {
+                sb.AppendLine($"        {metaVar}.WithMetadata(\"displayName\", \"{EscapeStringLiteral(spider.DisplayName!)}\");");
+            }
             sb.AppendLine($"        var {spiderVar} = new {spider.FullyQualifiedTypeName}();");
             sb.AppendLine($"        {spiderVar}.Configure({metaVar});");
             sb.AppendLine($"        list.Add(new global::Maguire.Sdk.SpiderDefinition(");
@@ -1115,6 +1134,7 @@ public sealed class MaguireRegistrationGenerator : IIncrementalGenerator
 
     private sealed record SpiderCodegenModel(
         string SpiderId,
+        string? DisplayName,
         string FullyQualifiedTypeName,
         bool HasErrors,
         EquatableArray<OperationModel> Operations,

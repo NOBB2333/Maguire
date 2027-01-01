@@ -127,6 +127,25 @@ public static class SpiderPackagePacker
 
         SpiderPackageMetadataProvider.ValidateDeclaredMetadata(rootFull, manifest);
 
+        bool manifestUpdated = false;
+        if (manifest.JsBundles is { Count: > 0 })
+        {
+            manifest = SpiderPackageJsValidator.StampBundleHashes(rootFull, manifest, packOpts.Security);
+            manifestUpdated = true;
+        }
+        else
+        {
+            SpiderPackageJsValidator.EnsureNoNodeModules(rootFull);
+        }
+
+        if (manifestUpdated)
+        {
+            File.WriteAllText(
+                manifestPath,
+                manifest.ToJson(),
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        }
+
         foreach (string dir in Directory.EnumerateDirectories(rootFull, "*", SearchOption.AllDirectories))
         {
             SpiderPackagePathValidator.EnsureNoSymlinkEscape(rootFull, dir);

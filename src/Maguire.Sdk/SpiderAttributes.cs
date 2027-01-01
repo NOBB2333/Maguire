@@ -11,6 +11,11 @@ public sealed class SpiderAttribute(string id) : Attribute
     /// Gets the stable spider identifier.
     /// </summary>
     public string Id { get; } = id;
+
+    /// <summary>
+    /// Gets or sets an optional human-readable display name (e.g., Chinese label shown in control planes).
+    /// </summary>
+    public string? DisplayName { get; set; }
 }
 
 /// <summary>

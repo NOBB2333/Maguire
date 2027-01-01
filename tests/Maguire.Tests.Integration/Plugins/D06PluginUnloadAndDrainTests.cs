@@ -285,6 +285,114 @@ public sealed class D06PluginUnloadAndDrainTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public async Task SameVersionId_Reload_Tracks_Both_Pending_Alc_WeakReferences_Independently_P1_03()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"maguire_p1_03_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            string source = """
+                using Maguire.Sdk;
+
+                namespace ReloadLeakPkg;
+
+                [Spider("reload-leak-spider")]
+                public sealed class CycleSpider : Spider
+                {
+                    [SpiderOperation("ping")]
+                    public ValueTask<string> PingAsync(SpiderContext ctx, CancellationToken ct) =>
+                        ValueTask.FromResult("ok");
+                }
+                """;
+
+            string pkgDir = DynamicPluginBuildHelper.CompileSpiderPluginRoslyn(
+                Path.Combine(tempRoot, "src"),
+                "ReloadLeakPlugin",
+                "reload.leak.pkg",
+                "1.0.0",
+                "reload-leak-spider",
+                "ping",
+                source);
+
+            SpiderPackageInstaller installer = new();
+            InstalledSpiderPackage installed = await installer.InstallFromDirectoryAsync(
+                pkgDir,
+                Path.Combine(tempRoot, "staged"),
+                ct: ct);
+
+            using CollectibleAlcPluginLoader loader = new(
+                new CollectibleAlcPluginLoaderOptions
+                {
+                    MaxGcVerificationRounds = 4,
+                    GcVerificationInterval = TimeSpan.FromMilliseconds(2),
+                });
+
+            // Generation 1: load, retain strong reference, unload -> UnloadFailed (weakRef1 tracked)
+            await loader.LoadPackageAsync(installed, ct);
+            List<object> gen1Ref = [CaptureDistinctPluginInstance(installed.VersionId, excludeTypes: [])];
+            PluginLifecycleState gen1Unload = await loader.UnloadAsync(installed.VersionId, ct);
+            Assert.Equal(PluginLifecycleState.UnloadFailed, gen1Unload);
+
+            // Generation 2: reload SAME VersionId without retaining a ref -> MUST still report UnloadFailed (gen1 NOT overwritten!)
+            await loader.LoadPackageAsync(installed, ct);
+            PluginLifecycleState gen2CleanUnload = await loader.UnloadAsync(installed.VersionId, ct);
+            Assert.Equal(PluginLifecycleState.UnloadFailed, gen2CleanUnload);
+
+            // Generation 3: reload SAME VersionId, retain distinct strong reference, unload -> UnloadFailed (both gen1 & gen3 tracked)
+            await loader.LoadPackageAsync(installed, ct);
+            List<object> gen3Ref = [CaptureDistinctPluginInstance(installed.VersionId, excludeTypes: [gen1Ref[0].GetType()])];
+            Assert.NotSame(gen1Ref[0].GetType(), gen3Ref[0].GetType());
+            PluginLifecycleState gen3Unload = await loader.UnloadAsync(installed.VersionId, ct);
+            Assert.Equal(PluginLifecycleState.UnloadFailed, gen3Unload);
+
+            // Release gen1 ONLY -> gen3 MUST still keep UnloadAsync returning UnloadFailed
+            gen1Ref.Clear();
+            PluginLifecycleState afterGen1Released = await loader.UnloadAsync(installed.VersionId, ct);
+            Assert.Equal(PluginLifecycleState.UnloadFailed, afterGen1Released);
+
+            // Release gen3 as well -> now ALL generations reclaimed => Unloaded
+            gen3Ref.Clear();
+            PluginLifecycleState afterAllReleased = await loader.UnloadAsync(installed.VersionId, ct);
+            Assert.Equal(PluginLifecycleState.Unloaded, afterAllReleased);
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static object CaptureDistinctPluginInstance(SpiderVersionId versionId, IReadOnlyCollection<Type> excludeTypes)
+    {
+        string expectedAlcName = $"{versionId.PackageId}@{versionId.Version}#{versionId.ContentHash}";
+        foreach (System.Runtime.Loader.AssemblyLoadContext alc in System.Runtime.Loader.AssemblyLoadContext.All)
+        {
+            if (string.Equals(alc.Name, expectedAlcName, StringComparison.Ordinal))
+            {
+                Type? spiderType = alc.Assemblies
+                    .SelectMany(static a => a.GetTypes())
+                    .FirstOrDefault(t => t.Name == "CycleSpider" && !excludeTypes.Contains(t));
+                if (spiderType is not null)
+                {
+                    return Activator.CreateInstance(spiderType)!;
+                }
+            }
+        }
+
+        throw new InvalidOperationException($"Could not locate distinct CycleSpider ALC '{expectedAlcName}'.");
+    }
+
     [Theory]
     [InlineData(StoreBackend.Sqlite)]
     [InlineData(StoreBackend.PostgreSql)]

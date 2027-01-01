@@ -19,6 +19,7 @@ COPY src/Maguire.Scheduling/Maguire.Scheduling.csproj src/Maguire.Scheduling/pac
 COPY src/Maguire.Sdk/Maguire.Sdk.csproj src/Maguire.Sdk/packages.lock.json src/Maguire.Sdk/
 COPY src/Maguire.Transport.Http/Maguire.Transport.Http.csproj src/Maguire.Transport.Http/packages.lock.json src/Maguire.Transport.Http/
 COPY adapters/Maguire.Coordination.Redis/Maguire.Coordination.Redis.csproj adapters/Maguire.Coordination.Redis/packages.lock.json adapters/Maguire.Coordination.Redis/
+COPY adapters/Maguire.JsSandbox.Node/Maguire.JsSandbox.Node.csproj adapters/Maguire.JsSandbox.Node/packages.lock.json adapters/Maguire.JsSandbox.Node/
 COPY adapters/Maguire.Messaging.Kafka/Maguire.Messaging.Kafka.csproj adapters/Maguire.Messaging.Kafka/packages.lock.json adapters/Maguire.Messaging.Kafka/
 COPY adapters/Maguire.Messaging.RabbitMq/Maguire.Messaging.RabbitMq.csproj adapters/Maguire.Messaging.RabbitMq/packages.lock.json adapters/Maguire.Messaging.RabbitMq/
 COPY adapters/Maguire.Persistence.PostgreSql/Maguire.Persistence.PostgreSql.csproj adapters/Maguire.Persistence.PostgreSql/packages.lock.json adapters/Maguire.Persistence.PostgreSql/
@@ -70,17 +71,21 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
 ENTRYPOINT ["dotnet", "/app/Maguire.Benchmarks.WorkloadServer.dll"]
 CMD ["--urls", "http://0.0.0.0:5090"]
 
+# Provide official Node.js 24 LTS binary for the isolated JS sandbox adapter (ADR-0018).
+FROM node:24-bookworm-slim AS node-runtime
+
 # Default production runtime stage for Maguire.Host.
 FROM mcr.microsoft.com/dotnet/aspnet:11.0.1 AS runtime
 WORKDIR /app
 
 # Install curl for container HEALTHCHECK against /health/live and prepare non-root writable state directory.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/lib/maguire /var/lib/maguire/packages /var/log/maguire \
     && chown -R 1654:1654 /var/lib/maguire /var/log/maguire
 
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=build --chown=1654:1654 /app/publish-host ./
 
 ENV DOTNET_EnableDiagnostics=0 \

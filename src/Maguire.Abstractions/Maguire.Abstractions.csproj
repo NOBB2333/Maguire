@@ -2,7 +2,7 @@
   <!-- Pure BCL contracts assembly: zero ProjectReference and zero PackageReference per TECHNICAL-SPEC §2.2 -->
   <PropertyGroup>
     <PackageId>Maguire.Abstractions</PackageId>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <Authors>Maguire Contributors</Authors>
     <Description>Pure BCL contracts, identifiers, lifecycle state machines, and port interfaces for Maguire Runtime.</Description>
   </PropertyGroup>

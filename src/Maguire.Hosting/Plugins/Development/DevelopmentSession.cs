@@ -428,6 +428,19 @@ public sealed class DevelopmentSessionManager
         DevelopmentSession session,
         string buildOutputDirectory,
         string devPackagesRoot,
+        CancellationToken ct = default) =>
+        await DeployBuildOutputAsync(session, buildOutputDirectory, devPackagesRoot, onStageCompleted: null, onLoadCompleted: null, ct)
+            .ConfigureAwait(false);
+
+    /// <summary>
+    /// Stages and deploys a compiled build output directory while reporting separated stage and load/verify timings.
+    /// </summary>
+    public async ValueTask<InstalledSpiderPackage> DeployBuildOutputAsync(
+        DevelopmentSession session,
+        string buildOutputDirectory,
+        string devPackagesRoot,
+        Action<double>? onStageCompleted,
+        Action<double>? onLoadCompleted,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(session);
@@ -439,6 +452,7 @@ public sealed class DevelopmentSessionManager
             throw new ObjectDisposedException(nameof(DevelopmentSession), $"Development session '{session.SessionId}' has been closed.");
         }
 
+        long stageStart = System.Diagnostics.Stopwatch.GetTimestamp();
         if (!Directory.Exists(buildOutputDirectory))
         {
             throw new SpiderPackageValidationException($"Build output directory '{buildOutputDirectory}' does not exist.");
@@ -466,6 +480,13 @@ public sealed class DevelopmentSessionManager
         {
             CopyBuildOutputExcludingFrameworkAssemblies(buildOutputDirectory, tempPrepDir, _securityOptions);
             RewriteManifestVersion(Path.Combine(tempPrepDir, "spider.json"), session.PackageId, devVersion);
+            string prepManifestPath = Path.Combine(tempPrepDir, "spider.json");
+            SpiderPackageManifest devManifest = SpiderPackageManifest.ParseAndValidate(File.ReadAllBytes(prepManifestPath));
+            if (devManifest.JsBundles is { Count: > 0 })
+            {
+                SpiderPackageManifest stamped = SpiderPackageJsValidator.StampBundleHashes(tempPrepDir, devManifest, _securityOptions);
+                File.WriteAllText(prepManifestPath, stamped.ToJson(), new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            }
 
             await session.LifecycleGate.WaitAsync(ct).ConfigureAwait(false);
             try
@@ -485,7 +506,9 @@ public sealed class DevelopmentSessionManager
                     devSessionId: session.SessionId,
                     expiresAtUtc: session.ExpiresAtUtc,
                     ct).ConfigureAwait(false);
+                onStageCompleted?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds);
 
+                long loadStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 await _loader.LoadPackageAsync(installed, ct).ConfigureAwait(false);
                 try
                 {
@@ -507,10 +530,12 @@ public sealed class DevelopmentSessionManager
                         await _store.TransitionStateAsync(previous, unloadResult, ct: ct).ConfigureAwait(false);
                     }
 
+                    onLoadCompleted?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(loadStart).TotalMilliseconds);
                     return installed;
                 }
                 catch
                 {
+                    onLoadCompleted?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(loadStart).TotalMilliseconds);
                     if (_loader.IsLoaded(installed.VersionId) &&
                         !Equals(session.CurrentVersion, installed.VersionId))
                     {

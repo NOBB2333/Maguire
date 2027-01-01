@@ -12,7 +12,7 @@ description: 为 Maguire 开发、重构、打包、调试或补充配置 Schema
 
 ## 1. 工程定位与 `.NET 11` + `Maguire.Sdk` 约定
 
-- **仓库边界原则**：业务爬虫工程（如 `Maguire.Spiders.Gaokao/`）必须放在 `Maguire.Framework/` 仓库之外的同级独立目录，禁止在框架仓库内新增业务爬虫工程；只通过 NuGet 引用 `Maguire.Sdk`（当前基线 **`1.1.1`**）。
+- **仓库边界原则**：业务爬虫工程（如 `Maguire.Spiders.Gaokao/`）必须放在 `Maguire.Framework/` 仓库之外的同级独立目录，禁止在框架仓库内新增业务爬虫工程；只通过 NuGet 引用 `Maguire.Sdk`（当前基线 **`1.2.0`**）。
 - **单项目结构**：
 
 ```text
@@ -47,7 +47,7 @@ Maguire.Spiders.<Domain>/
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Maguire.Sdk" Version="1.1.1" />
+    <PackageReference Include="Maguire.Sdk" Version="1.2.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -62,7 +62,10 @@ Maguire.Spiders.<Domain>/
 
 - **编码与注解约定**：
   - 全程使用**中文注释**：类、公共 DTO、方法补充 XML 文档注释；核心流程（签名推导、分页扇出、回退、去重键设计）补简要行内注释。
-  - 继承 `Maguire.Sdk.Spider`（通常 `public sealed class`），类标注 `[Spider("逻辑ID")]`。
+  - 继承 `Maguire.Sdk.Spider`（通常 `public sealed class`），类标注 `[Spider("逻辑ID", DisplayName = "中文显示名")]`（可选 `DisplayName` 经源生成器写入元数据，控制台自动主显中文、副显等宽 `spiderId`）。
+  - **多跳队列扇出（严禁手动导 JSON 中转）**：依赖上游结果的采集（如高考「学校 → 分数 → 专业」）必须在父操作中边入库边调用 `context.EmitOperationAsync("scores.fetch", new { schoolId })` 直接将子任务扇出至 Frontier 队列，保持全异步、断点续传与单条失败重试。
+  - **Post-Admission 签名时机铁律**：时效性签名/nonce 优先写在 `context.Http.SendAsync(target, builder => { /* 拿到限速许可后才执行 */ }, ct)` 回调内，避免在限速队列排队期间签名过期。
+  - **HTTP 200 假成功 / 滑块判定**：不同站点返回结构各异，由各业务爬虫在解析层自行校验并决定是否抛错重试或丢弃。
   - 可调用入口标注 `[SpiderOperation("op.id", IsOpenApi = true, IsRetryable = true, Description = "...")]`；有副作用且非幂等的操作必须设 `IsRetryable = false`（框架会强制 `MaxAttempts = 1`）。
   - 输入/输出 DTO 使用 `public sealed record` 定义强类型契约；**禁止**在任务输入里塞 `HttpClient`、闭包、非序列化句柄或明文密钥。
   - 支持命令式 Operation 模型（`ValueTask<TOutput> MethodAsync(TInput input, SpiderContext context, CancellationToken ct)`）与声明式 `SeedAsync` + `[SpiderHandler("handler.id")]` 模型。
@@ -91,13 +94,14 @@ Maguire.Spiders.<Domain>/
   "manifestVersion": 1,
   "packageId": "maguire.<domain>",
   "version": "1.0.0",
-  "sdkVersion": "1.1.1",
+  "sdkVersion": "1.2.0",
   "runtime": "managed",
   "entryAssembly": "Maguire.Spiders.<Domain>.dll",
   "entryType": "Maguire.Sdk.Generated.GeneratedSpiderPackageRegistration_Maguire_Spiders_<Domain>",
   "spiders": [
     {
       "id": "<domain>-main",
+      "displayName": "<中文显示名>",
       "operations": ["items.crawl", "items.page"]
     }
   ],
@@ -112,6 +116,7 @@ Maguire.Spiders.<Domain>/
 ```
 
 > `entryType` 由 `Maguire.Generators` 自动生成，规则固定为 `Maguire.Sdk.Generated.GeneratedSpiderPackageRegistration_<程序集名非字母数字替换为下划线>`。
+> 若包内需要调用 **Node.js 24+ 补环境脚本**，必须将 `manifestVersion` 升为 **`2`**，声明 `"requiredCapabilities": ["js.node.v1"]` 与 `"jsBundles": [...]`，且严禁打包 `node_modules` 或在 C# 中直接 `Process.Start("node")`；若依赖真浏览器渲染，声明 `"requiredCapabilities": ["playwright.v1"]`。详情见 `maguire-anti-bot-and-js` 技能与 `DOC-Maguire/06-JS-SANDBOX-AND-NODE.md`。
 
 ## 2. 三件套必配清单
 

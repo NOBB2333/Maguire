@@ -71,9 +71,10 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
     private readonly AutoThrottleController? _autoThrottle;
     private readonly Dictionary<ResourceStageKind, ConcurrencyLimiter> _stageLimiters;
     private readonly Dictionary<ResourceStageKind, int> _stageLimits;
-    private readonly int[] _stageInUse = new int[5];
+    private readonly int[] _stageInUse = new int[6];
     private readonly WaiterCounter[] _stageWaiters =
     [
+        new(),
         new(),
         new(),
         new(),
@@ -135,6 +136,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             [ResourceStageKind.Storage] = Math.Max(1, pipeline.StorageSlots),
             [ResourceStageKind.FileTransfer] = Math.Max(1, pipeline.FileSlots),
             [ResourceStageKind.Browser] = Math.Max(1, pipeline.BrowserSlots),
+            [ResourceStageKind.JsSandbox] = Math.Max(1, pipeline.JsSandboxSlots),
         };
         _stageLimiters = new Dictionary<ResourceStageKind, ConcurrencyLimiter>
         {
@@ -142,6 +144,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             [ResourceStageKind.Storage] = CreateStageLimiter(_stageLimits[ResourceStageKind.Storage]),
             [ResourceStageKind.FileTransfer] = CreateStageLimiter(_stageLimits[ResourceStageKind.FileTransfer]),
             [ResourceStageKind.Browser] = CreateStageLimiter(_stageLimits[ResourceStageKind.Browser]),
+            [ResourceStageKind.JsSandbox] = CreateStageLimiter(_stageLimits[ResourceStageKind.JsSandbox]),
         };
 
         _settlementChannel = Channel.CreateBounded<SettlementCommand>(new BoundedChannelOptions(4096)
@@ -663,6 +666,232 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             if (enteredHttpWait)
             {
                 _httpWaiters.EndWait(httpWaitStartTicks, lastHttpWaitCondition);
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<IResourcePermit> AcquireJsSandboxPermitAsync(
+        JsSandboxAdmissionRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ct.ThrowIfCancellationRequested();
+
+        List<ResourceScopeKey> scopes = BuildCanonicalJsScopes(request);
+        string scopesKey = FormatScopesKey(scopes);
+        ConcurrencyLimiter stageLimiter = _stageLimiters[ResourceStageKind.JsSandbox];
+        WaiterCounter stageWaiter = _stageWaiters[(int)ResourceStageKind.JsSandbox];
+        bool enteredWait = false;
+        long waitStartTicks = 0;
+        KnownWaitCondition lastWaitCondition = KnownWaitCondition.None;
+        int concurrencyBackoffMs = 0;
+
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+                // Acquire local host safety slot first so a saturated worker never hoards a cluster-wide Spider/Run grant.
+                RateLimitLease stageLease = stageLimiter.AttemptAcquire(1);
+                if (!stageLease.IsAcquired)
+                {
+                    stageLease.Dispose();
+                    lastWaitCondition = KnownWaitCondition.StageSlot;
+                    if (!enteredWait)
+                    {
+                        enteredWait = true;
+                        waitStartTicks = stageWaiter.BeginWait(KnownWaitCondition.StageSlot);
+                    }
+
+                    await WaitForSignalAsync(TimeSpan.FromMilliseconds(15), ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                bool stageHeld = true;
+                try
+                {
+                    (string ScopesKey, bool ConsumeRate) gateKey = (scopesKey, false);
+                    RefCountedAcquireGate acquireGate = RentAcquireGate(gateKey);
+                    bool gateAcquired = false;
+                    QuotaGrantReceipt? receipt = null;
+                    Task capturedConcurrencySignal = Task.CompletedTask;
+                    try
+                    {
+                        await acquireGate.Semaphore.WaitAsync(ct).ConfigureAwait(false);
+                        gateAcquired = true;
+                        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+                        (_, _, capturedConcurrencySignal) = CaptureWaitSignals();
+
+                        try
+                        {
+                            await FlushSettlementsAsync(ct).ConfigureAwait(false);
+                            QuotaGrantRequest grantRequest = new(
+                                request.Worker,
+                                scopes,
+                                RequestedCount: 1,
+                                ConsumeRateTokens: false,
+                                _options.GrantTtl);
+                            receipt = await _authority.TryAcquireGrantAsync(grantRequest, ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastWaitCondition = KnownWaitCondition.GrantUnavailable;
+                            throw new QuotaAdmissionException(
+                                ResourceWaitReason.GrantUnavailable,
+                                "Cluster quota grant authority is unavailable for JS sandbox admission.",
+                                null,
+                                ex);
+                        }
+
+                        if (receipt.GrantedCount > 0)
+                        {
+                            if (Volatile.Read(ref _disposed) != 0)
+                            {
+                                LocalGrantBucket disposedBucket = new(
+                                    receipt.GrantId,
+                                    scopesKey,
+                                    scopes,
+                                    consumeRateTokens: false,
+                                    receipt.ExpiresAtUtc,
+                                    receipt.EffectiveMinPolicyRevision,
+                                    receipt.ScopeRevisions,
+                                    receipt.GrantedCount,
+                                    initialInFlight: 0)
+                                {
+                                    Recalled = true,
+                                    UnusedReturnedCount = receipt.GrantedCount,
+                                    RemainingUnused = 0,
+                                };
+                                try
+                                {
+                                    await SettleBucketAsync(disposedBucket, CancellationToken.None).ConfigureAwait(false);
+                                }
+                                catch
+                                {
+                                    // Best-effort return during disposal.
+                                }
+
+                                throw new ObjectDisposedException(nameof(ClusterResourceGovernor));
+                            }
+
+                            DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+                            if (receipt.ExpiresAtUtc <= now)
+                            {
+                                LocalGrantBucket expiredBucket = new(
+                                    receipt.GrantId,
+                                    scopesKey,
+                                    scopes,
+                                    consumeRateTokens: false,
+                                    receipt.ExpiresAtUtc,
+                                    receipt.EffectiveMinPolicyRevision,
+                                    receipt.ScopeRevisions,
+                                    receipt.GrantedCount,
+                                    initialInFlight: 0)
+                                {
+                                    Recalled = true,
+                                    UnusedReturnedCount = receipt.GrantedCount,
+                                    RemainingUnused = 0,
+                                };
+                                using (_cacheLock.EnterScope())
+                                {
+                                    _pendingSettlementBuckets[expiredBucket.GrantId] = expiredBucket;
+                                }
+
+                                _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
+                                stageLease.Dispose();
+                                stageHeld = false;
+                                await WaitForSignalAsync(TimeSpan.FromMilliseconds(20), ct).ConfigureAwait(false);
+                                continue;
+                            }
+
+                            LocalGrantBucket newBucket = RegisterGrantBucket(
+                                scopesKey,
+                                scopes,
+                                consumeRateToken: false,
+                                receipt,
+                                reserveOneForCaller: true,
+                                out List<LocalGrantBucket> staleToRecall);
+
+                            if (staleToRecall.Count > 0)
+                            {
+                                try
+                                {
+                                    await ReturnStaleUnusedAsync(staleToRecall, ct).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                                {
+                                    ReleaseReservedSlotBeforePermitCreated(newBucket);
+                                    throw;
+                                }
+                                catch
+                                {
+                                    _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
+                                }
+                            }
+
+                            Interlocked.Increment(ref _stageInUse[(int)ResourceStageKind.JsSandbox]);
+                            stageHeld = false;
+                            return new JsResourcePermit(
+                                Interlocked.Increment(ref _nextPermitId),
+                                newBucket.EffectiveMinPolicyRevision,
+                                stageLease,
+                                newBucket,
+                                this);
+                        }
+                    }
+                    finally
+                    {
+                        if (gateAcquired)
+                        {
+                            acquireGate.Semaphore.Release();
+                        }
+
+                        ReturnAcquireGate(gateKey, acquireGate);
+                    }
+
+                    // Release local slot before waiting on cluster Spider/Run quota ceiling so other spiders on this Host can run.
+                    stageLease.Dispose();
+                    stageHeld = false;
+
+                    KnownWaitCondition cond = receipt is not null ? MapWaitCondition(receipt.WaitReason) : KnownWaitCondition.QuotaConcurrency;
+                    lastWaitCondition = cond;
+                    if (!enteredWait)
+                    {
+                        enteredWait = true;
+                        waitStartTicks = stageWaiter.BeginWait(cond);
+                    }
+
+                    concurrencyBackoffMs = concurrencyBackoffMs <= 0
+                        ? 50
+                        : Math.Min(500, concurrencyBackoffMs * 2);
+                    TimeSpan delay = receipt?.SuggestedRetryDelay is TimeSpan suggested && suggested > TimeSpan.FromMilliseconds(concurrencyBackoffMs)
+                        ? (suggested > TimeSpan.FromMilliseconds(500) ? TimeSpan.FromMilliseconds(500) : suggested)
+                        : TimeSpan.FromMilliseconds(concurrencyBackoffMs);
+                    await WaitForCapturedSignalAsync(capturedConcurrencySignal, delay, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (stageHeld)
+                    {
+                        stageLease.Dispose();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (enteredWait)
+            {
+                stageWaiter.EndWait(waitStartTicks, lastWaitCondition);
             }
         }
     }
@@ -1343,6 +1572,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             BuildStageSnapshot(ResourceStageKind.Storage),
             BuildStageSnapshot(ResourceStageKind.FileTransfer),
             BuildStageSnapshot(ResourceStageKind.Browser),
+            BuildStageSnapshot(ResourceStageKind.JsSandbox),
         ];
 
         WaiterMetricsSnapshot httpWaiters = _httpWaiters.Snapshot();
@@ -1378,6 +1608,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             BuildStageSnapshot(ResourceStageKind.Storage),
             BuildStageSnapshot(ResourceStageKind.FileTransfer),
             BuildStageSnapshot(ResourceStageKind.Browser),
+            BuildStageSnapshot(ResourceStageKind.JsSandbox),
         ];
         WaiterMetricsSnapshot httpWaiters = _httpWaiters.Snapshot();
         WaiterMetricsSnapshot byteWaiters = _byteWaiters.Snapshot();
@@ -2114,6 +2345,117 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
 
     private static TaskCompletionSource CreateSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private async ValueTask CompleteJsConcurrencyAsync(LocalGrantBucket bucket)
+    {
+        ReleaseStageSlot(ResourceStageKind.JsSandbox);
+        using (_cacheLock.EnterScope())
+        {
+            if (bucket.InFlightCount > 0)
+            {
+                bucket.InFlightCount--;
+            }
+
+            bucket.CompletedCount++;
+            _pendingSettlementBuckets[bucket.GrantId] = bucket;
+        }
+
+        try
+        {
+            await SettleBucketAsync(bucket, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
+        }
+        finally
+        {
+            NotifyConcurrencyChanged();
+        }
+    }
+
+    private void CompleteJsConcurrency(LocalGrantBucket bucket)
+    {
+        ReleaseStageSlot(ResourceStageKind.JsSandbox);
+        using (_cacheLock.EnterScope())
+        {
+            if (bucket.InFlightCount > 0)
+            {
+                bucket.InFlightCount--;
+            }
+
+            bucket.CompletedCount++;
+            _pendingSettlementBuckets[bucket.GrantId] = bucket;
+        }
+
+        _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
+        NotifyConcurrencyChanged();
+    }
+
+    private static List<ResourceScopeKey> BuildCanonicalJsScopes(JsSandboxAdmissionRequest request)
+    {
+        string tenantId = request.TenantId.Value;
+        string solutionId = request.SolutionId.Value;
+        string spiderId = request.SpiderId.Value;
+        string runIdStr = request.RunId.Value.ToString(CultureInfo.InvariantCulture);
+
+        List<ResourceScopeKey> scopes =
+        [
+            new ResourceScopeKey(ResourceScopeKind.Global, "global"),
+            new ResourceScopeKey(ResourceScopeKind.Tenant, tenantId),
+            new ResourceScopeKey(ResourceScopeKind.Solution, solutionId),
+            new ResourceScopeKey(ResourceScopeKind.Solution, $"tenant:{tenantId}:{solutionId}"),
+            new ResourceScopeKey(ResourceScopeKind.Spider, spiderId),
+            new ResourceScopeKey(ResourceScopeKind.Spider, $"tenant:{tenantId}:{spiderId}"),
+            new ResourceScopeKey(ResourceScopeKind.Run, runIdStr),
+            new ResourceScopeKey(ResourceScopeKind.Run, $"tenant:{tenantId}:{runIdStr}"),
+            new ResourceScopeKey(ResourceScopeKind.Worker, request.Worker.WorkerId.Value),
+        ];
+
+        scopes.Sort(static (a, b) =>
+        {
+            int kindCmp = a.Kind.CompareTo(b.Kind);
+            return kindCmp != 0 ? kindCmp : StringComparer.Ordinal.Compare(a.ScopeId, b.ScopeId);
+        });
+        return scopes;
+    }
+
+    private sealed class JsResourcePermit(
+        long permitId,
+        PolicyRevision policyRevision,
+        RateLimitLease stageLease,
+        LocalGrantBucket bucket,
+        ClusterResourceGovernor owner) : IResourcePermitMetadata
+    {
+        private RateLimitLease? _stageLease = stageLease;
+        private int _released;
+
+        public long PermitId { get; } = permitId;
+        public PolicyRevision PolicyRevision { get; } = policyRevision;
+        public ResourceStageKind Stage => ResourceStageKind.JsSandbox;
+        public long ReservedBytes => 0;
+        public ResourceWaitReason WaitReason => ResourceWaitReason.None;
+
+        public void ReleaseConcurrencyEarly()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                Interlocked.Exchange(ref _stageLease, null)?.Dispose();
+                owner.CompleteJsConcurrency(bucket);
+            }
+        }
+
+        public void Dispose() => ReleaseConcurrencyEarly();
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                Interlocked.Exchange(ref _stageLease, null)?.Dispose();
+                await owner.CompleteJsConcurrencyAsync(bucket).ConfigureAwait(false);
+            }
+        }
+    }
 
     private static List<ResourceScopeKey> BuildCanonicalHttpScopes(HttpAdmissionRequest request)
     {

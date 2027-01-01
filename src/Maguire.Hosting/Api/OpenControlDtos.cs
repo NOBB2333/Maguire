@@ -100,6 +100,17 @@ public sealed record RunControlHttpRequest(
     string? IdempotencyKey = null);
 
 /// <summary>
+/// Request payload for <c>POST /v1/runs/{id}/rerun</c>.
+/// </summary>
+/// <param name="ScrubSecrets">When <see langword="true"/> (default), recursively removes sensitive credentials from cloned root task inputs, headers, query parameters, and form bodies while preserving vault reference pointers.</param>
+/// <param name="IdempotencyKey">Optional idempotency key scoping rerun creation.</param>
+/// <param name="Reason">Optional audited reason recorded on the <c>run.rerun</c> event.</param>
+public sealed record RerunRunHttpRequest(
+    bool ScrubSecrets = true,
+    string? IdempotencyKey = null,
+    string? Reason = null);
+
+/// <summary>
 /// Request payload for <c>POST /v1/tasks/{id}/replay</c>.
 /// </summary>
 public sealed record ReplayTaskHttpRequest(
@@ -177,6 +188,25 @@ public sealed record TriggerPlanHttpRequest(
     string? Reason = null);
 
 /// <summary>
+/// Live JS sandbox pool status exposed via <c>GET /v1/capabilities</c> (<c>ADR-0018</c>).
+/// </summary>
+public sealed record JsSandboxStatusDto(
+    bool Enabled,
+    IReadOnlyCollection<string> SupportedProfiles,
+    int ActiveProcesses,
+    int MaxProcesses,
+    int MaxTimeoutMs,
+    int MaxMemoryMb,
+    bool PermissionFlag);
+
+/// <summary>
+/// Playwright Chromium availability status exposed via <c>GET /v1/capabilities</c>.
+/// </summary>
+public sealed record PlaywrightStatusDto(
+    bool Available,
+    string? Detail = null);
+
+/// <summary>
 /// Response payload for <c>GET /v1/capabilities</c>.
 /// </summary>
 public sealed record CapabilitiesDto(
@@ -186,7 +216,24 @@ public sealed record CapabilitiesDto(
     int SchemaVersion,
     string Role,
     IReadOnlyList<string> Protocols,
-    IReadOnlyList<string> Features);
+    IReadOnlyList<string> Features,
+    IReadOnlyList<string>? RuntimeCapabilities = null,
+    JsSandboxStatusDto? JsSandbox = null,
+    PlaywrightStatusDto? Playwright = null);
+
+/// <summary>
+/// Pure-data JS bundle metadata exposed per Spider package version.
+/// </summary>
+public sealed record SpiderJsBundleSummaryDto(
+    string Id,
+    string Root,
+    string Entry,
+    string Export,
+    string Format,
+    string EnvProfile,
+    int TimeoutMs,
+    int MemoryLimitMb,
+    string? Sha256);
 
 /// <summary>
 /// Response payload describing a registered Spider package version.
@@ -200,7 +247,11 @@ public sealed record SpiderVersionDto(
     string State,
     bool IsDefaultActive,
     long Revision,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    int ManifestVersion = 1,
+    IReadOnlyList<string>? RequiredCapabilities = null,
+    IReadOnlyList<SpiderJsBundleSummaryDto>? JsBundles = null,
+    IReadOnlyDictionary<string, string>? SpiderDisplayNames = null);
 
 /// <summary>
 /// Response payload describing an operation exposed by a Spider.

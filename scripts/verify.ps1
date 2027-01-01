@@ -63,18 +63,18 @@ $tmpWorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("maguire_verify_" + [
 
 Push-Location -LiteralPath $repoRoot
 try {
-    # Gate 1: Strict 30 Framework .csproj invariant on disk, slnx, and git (zero ignored .csproj)
-    Write-Host "`n=== [Gate 1/9] Strict 30-project Maguire.Framework invariant & git check ==="
+    # Gate 1: Strict 31 Framework .csproj invariant on disk, slnx, and git (zero ignored .csproj)
+    Write-Host "`n=== [Gate 1/9] Strict 31-project Maguire.Framework invariant & git check ==="
     $diskProjects = @(Get-ChildItem -Path $repoRoot -Filter '*.csproj' -Recurse |
         Where-Object { $_.FullName -notmatch '\\(\.git|bin|obj)\\' -and $_.FullName -notmatch '\\benchmarks\\baselines\\' })
-    if ($diskProjects.Count -ne 30) {
-        throw "Gate 1 FAILED: expected strictly 30 Framework .csproj files on disk, found $($diskProjects.Count)."
+    if ($diskProjects.Count -ne 31) {
+        throw "Gate 1 FAILED: expected strictly 31 Framework .csproj files on disk, found $($diskProjects.Count)."
     }
 
     [xml]$slnxXml = Get-Content -LiteralPath $solutionPath -Raw
     $slnxProjects = @($slnxXml.SelectNodes('//Project'))
-    if ($slnxProjects.Count -ne 30) {
-        throw "Gate 1 FAILED: expected strictly 30 <Project> entries in Maguire.Framework.slnx, found $($slnxProjects.Count)."
+    if ($slnxProjects.Count -ne 31) {
+        throw "Gate 1 FAILED: expected strictly 31 <Project> entries in Maguire.Framework.slnx, found $($slnxProjects.Count)."
     }
 
     $gitCmd = Get-Command git -ErrorAction SilentlyContinue
@@ -89,12 +89,12 @@ try {
 
             $trackedCsproj = @(& $gitCmd.Source ls-files '*.csproj' |
                 Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $_ -notmatch '^benchmarks/baselines/' })
-            if ($trackedCsproj.Count -ne 30) {
-                throw "Gate 1 FAILED: expected strictly 30 git-tracked Framework .csproj files, found $($trackedCsproj.Count)."
+            if ($trackedCsproj.Count -ne 31) {
+                throw "Gate 1 FAILED: expected strictly 31 git-tracked Framework .csproj files, found $($trackedCsproj.Count)."
             }
         }
     }
-    Write-Host "    OK: CSPROJ_COUNT = 30 (disk, slnx, git verified; 0 ignored .csproj)"
+    Write-Host "    OK: CSPROJ_COUNT = 31 (disk, slnx, git verified; 0 ignored .csproj)"
 
     # Gate 2: Zero :latest / newTag: latest tags in deploy manifests & zero credential leaks
     Write-Host "`n=== [Gate 2/9] Deploy manifest hygiene (:latest ban) & credential leak scan ==="
@@ -237,7 +237,7 @@ try {
             throw "Gate 8 FAILED: isolated zero-.git pack-sdk.ps1 failed with exit code $LASTEXITCODE."
         }
 
-        foreach ($pkgFile in @('Maguire.Abstractions.1.1.0.nupkg', 'Maguire.Sdk.1.1.0.nupkg')) {
+        foreach ($pkgFile in @('Maguire.Abstractions.1.2.0.nupkg', 'Maguire.Sdk.1.2.0.nupkg')) {
             $pathA = Join-Path $outRepo $pkgFile
             $pathB = Join-Path $outNoGit $pkgFile
             if (-not (Test-Path -LiteralPath $pathA) -or -not (Test-Path -LiteralPath $pathB)) {

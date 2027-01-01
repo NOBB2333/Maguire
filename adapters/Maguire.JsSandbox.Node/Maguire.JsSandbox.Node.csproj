@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Maguire.JsSandbox.Node</PackageId>
+    <Version>1.2.0</Version>
+    <Authors>Maguire Contributors</Authors>
+    <Description>Out-of-process Node.js JavaScript sandbox adapter implementing IJsSandbox for Maguire Runtime (ADR-0018).</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Maguire.Abstractions\Maguire.Abstractions.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="runner\maguire-js-runner.mjs" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

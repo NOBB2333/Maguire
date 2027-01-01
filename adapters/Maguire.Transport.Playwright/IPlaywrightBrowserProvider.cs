@@ -164,6 +164,7 @@ public sealed class ChromiumPlaywrightBrowserProvider : IPlaywrightBrowserProvid
         BrowserTypeLaunchOptions launchOptions = new()
         {
             Headless = options.Headless,
+            ChromiumSandbox = true,
             Proxy = new Proxy { Server = "per-context" },
         };
 

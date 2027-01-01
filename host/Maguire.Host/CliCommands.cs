@@ -17,6 +17,7 @@ using Maguire.Hosting.Plugins.Loading;
 using Maguire.Hosting.Plugins.Packaging;
 using Maguire.Hosting.Plugins.Registry;
 using Maguire.Hosting.Server;
+using Maguire.JsSandbox.Node;
 using Maguire.Persistence.PostgreSql;
 using Maguire.Persistence.Sqlite;
 using Maguire.Runtime.Observability;
@@ -307,10 +308,112 @@ internal static partial class CliCommands
             }
         }
 
+        string projectJsDir = Path.Combine(projectDir, "js");
+        string binJsDir = Path.Combine(binDir, "js");
+        if (Directory.Exists(projectJsDir))
+        {
+            if (File.GetAttributes(projectJsDir).HasFlag(FileAttributes.ReparsePoint))
+            {
+                return WriteError("Refusing to pack symlinked 'js/' directory.");
+            }
+
+            string fullProjectJs = Path.GetFullPath(projectJsDir);
+            string fullBinJs = Path.GetFullPath(binJsDir);
+            string projPrefix = fullProjectJs.EndsWith(Path.DirectorySeparatorChar) ? fullProjectJs : fullProjectJs + Path.DirectorySeparatorChar;
+            string binPrefix = fullBinJs.EndsWith(Path.DirectorySeparatorChar) ? fullBinJs : fullBinJs + Path.DirectorySeparatorChar;
+            bool sameDir = string.Equals(fullProjectJs.TrimEnd(Path.DirectorySeparatorChar), fullBinJs.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+            bool overlapping = sameDir || fullBinJs.StartsWith(projPrefix, StringComparison.OrdinalIgnoreCase) || fullProjectJs.StartsWith(binPrefix, StringComparison.OrdinalIgnoreCase);
+
+            // Validate symlinks before touching or packing any JS directory.
+            Stack<string> pendingScan = new();
+            pendingScan.Push(fullProjectJs);
+            while (pendingScan.Count > 0)
+            {
+                string currentDir = pendingScan.Pop();
+                foreach (string subDir in Directory.EnumerateDirectories(currentDir))
+                {
+                    string dirName = Path.GetFileName(subDir);
+                    if (string.Equals(dirName, "node_modules", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (File.GetAttributes(subDir).HasFlag(FileAttributes.ReparsePoint))
+                    {
+                        return WriteError($"Refusing to pack symlinked directory '{subDir}' under 'js/'.");
+                    }
+
+                    pendingScan.Push(subDir);
+                }
+
+                foreach (string file in Directory.EnumerateFiles(currentDir))
+                {
+                    if (File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint))
+                    {
+                        return WriteError($"Refusing to pack symlinked file '{file}' under 'js/'.");
+                    }
+                }
+            }
+
+            if (!overlapping)
+            {
+                if (Directory.Exists(fullBinJs))
+                {
+                    Directory.Delete(fullBinJs, recursive: true);
+                }
+
+                Directory.CreateDirectory(fullBinJs);
+                Stack<string> pendingCopy = new();
+                pendingCopy.Push(fullProjectJs);
+                while (pendingCopy.Count > 0)
+                {
+                    string currentDir = pendingCopy.Pop();
+                    foreach (string subDir in Directory.EnumerateDirectories(currentDir))
+                    {
+                        string dirName = Path.GetFileName(subDir);
+                        if (string.Equals(dirName, "node_modules", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        pendingCopy.Push(subDir);
+                    }
+
+                    foreach (string file in Directory.EnumerateFiles(currentDir))
+                    {
+                        string rel = Path.GetRelativePath(fullProjectJs, file);
+                        string dst = Path.Combine(fullBinJs, rel);
+                        string? dstDir = Path.GetDirectoryName(dst);
+                        if (!string.IsNullOrWhiteSpace(dstDir))
+                        {
+                            Directory.CreateDirectory(dstDir);
+                        }
+
+                        File.Copy(file, dst, overwrite: true);
+                    }
+                }
+            }
+            else if (!sameDir)
+            {
+                return WriteError($"Refusing to copy overlapping JS directories ('{fullProjectJs}' vs '{fullBinJs}').");
+            }
+        }
+
         SpiderPackageManifest manifest = SpiderPackageManifest.ParseAndValidate(File.ReadAllBytes(manifestPath));
         string outDir = Path.GetFullPath(p.Get("output") ?? Path.Combine(projectDir, "dist"));
         Directory.CreateDirectory(outDir);
-        string archivePath = Path.Combine(outDir, $"{manifest.PackageId}-{manifest.Version}.spider");
+        if (manifest.PackageId.Contains('/') || manifest.PackageId.Contains('\\') || manifest.PackageId.Contains("..", StringComparison.Ordinal) ||
+            manifest.Version.Contains('/') || manifest.Version.Contains('\\') || manifest.Version.Contains("..", StringComparison.Ordinal))
+        {
+            return WriteError($"Unsafe packageId '{manifest.PackageId}' or version '{manifest.Version}' for output archive path.");
+        }
+
+        string archivePath = Path.GetFullPath(Path.Combine(outDir, $"{manifest.PackageId}-{manifest.Version}.spider"));
+        string outPrefix = outDir.EndsWith(Path.DirectorySeparatorChar) ? outDir : outDir + Path.DirectorySeparatorChar;
+        if (!archivePath.StartsWith(outPrefix, StringComparison.Ordinal))
+        {
+            return WriteError($"Resolved archive path '{archivePath}' escapes output directory '{outDir}'.");
+        }
 
         SpiderPackagePackResult packed = SpiderPackagePacker.PackDirectory(binDir, archivePath);
         return WriteJson(new
@@ -476,9 +579,13 @@ internal static partial class CliCommands
             return WriteError("--package <dir-or-spider> is required for maguire test.");
         }
 
+        await using IJsSandbox devJsSandbox = p.GetBool("enable-js-sandbox")
+            ? new NodeJsSandbox(new NodeJsSandboxOptions { Enabled = true })
+            : DisabledJsSandbox.Instance;
         await using SpiderDevHost devHost = SpiderDevHost.CreateEmbedded(new SpiderDevHostOptions
         {
             AllowedLoopbackAuthorities = p.GetMany("allow-loopback"),
+            JsSandbox = devJsSandbox,
         });
 
         string sourceFull = Path.GetFullPath(packageSource);
@@ -510,9 +617,10 @@ internal static partial class CliCommands
                 parsedOutput = doc.RootElement.Clone();
             }
 
-            return WriteJson(new
+            bool ok = trace.Outcome == AttemptOutcomeKind.Succeeded;
+            Console.WriteLine(JsonSerializer.Serialize(new
             {
-                ok = trace.Outcome == AttemptOutcomeKind.Succeeded,
+                ok,
                 versionId = trace.VersionId.ToString(),
                 runId = trace.RunId.ToString(),
                 taskId = trace.TaskId.ToString(),
@@ -528,7 +636,8 @@ internal static partial class CliCommands
                 output = parsedOutput,
                 errorCategory = trace.ErrorCategory,
                 errorMessage = trace.ErrorMessage,
-            });
+            }, JsonOut));
+            return ok ? 0 : 1;
         }
         finally
         {
@@ -555,9 +664,13 @@ internal static partial class CliCommands
         }
 
         string fullProject = Path.GetFullPath(projectPath);
+        await using IJsSandbox devJsSandbox = p.GetBool("enable-js-sandbox")
+            ? new NodeJsSandbox(new NodeJsSandboxOptions { Enabled = true })
+            : DisabledJsSandbox.Instance;
         await using SpiderDevHost devHost = SpiderDevHost.CreateEmbedded(new SpiderDevHostOptions
         {
             AllowedLoopbackAuthorities = p.GetMany("allow-loopback"),
+            JsSandbox = devJsSandbox,
         });
 
         await using IncrementalWatchReloader reloader = new(fullProject, devHost);
@@ -589,16 +702,18 @@ internal static partial class CliCommands
                 output = doc.RootElement.Clone();
             }
 
-            return WriteJson(new
+            bool devOk = trace.Outcome == AttemptOutcomeKind.Succeeded;
+            Console.WriteLine(JsonSerializer.Serialize(new
             {
-                ok = trace.Outcome == AttemptOutcomeKind.Succeeded,
+                ok = devOk,
                 versionId = initial.ActiveVersion.ToString(),
                 compileMs = initial.CompileMs,
                 syncStageMs = initial.SyncStageMs,
                 loadVerifyMs = initial.LoadVerifyMs,
                 outcome = trace.Outcome.ToString(),
                 output,
-            });
+            }, JsonOut));
+            return devOk ? 0 : 1;
         }
 
         if (!p.Has("watch") || p.Has("once"))
@@ -1149,6 +1264,21 @@ internal static partial class CliCommands
         }
 
         public bool Has(string key) => _options.ContainsKey(key);
+        public bool GetBool(string key)
+        {
+            if (!_options.TryGetValue(key, out List<string>? list) || list.Count == 0)
+            {
+                return false;
+            }
+
+            string raw = list[^1].Trim();
+            if (raw.Equals("false", StringComparison.OrdinalIgnoreCase) || raw == "0" || raw.Equals("no", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return true;
+        }
         public string? Get(string key) => _options.TryGetValue(key, out List<string>? list) && list.Count > 0 ? list[^1] : null;
         public string[] GetMany(string key) => _options.TryGetValue(key, out List<string>? list) ? list.ToArray() : [];
         public int? GetInt(string key) => int.TryParse(Get(key), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : null;

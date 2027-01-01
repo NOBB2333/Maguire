@@ -433,7 +433,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await _pluginRegistry.ReconcileOnStartupAsync(stoppingToken).ConfigureAwait(false);
-        SpiderVersionId[] initialVersions = _pluginRegistry.Loader.ListLoaded().Select(static r => r.VersionId).ToArray();
+        SpiderVersionId[] initialVersions = _pluginRegistry.Loader.ListExecutableLoaded().Select(static r => r.VersionId).ToArray();
         await _clusterCoordinator.RegisterWorkerAsync(_workerIdentity, initialVersions, stoppingToken, _options.WorkerZone).ConfigureAwait(false);
 
         int localCapacity = Math.Max(_options.WorkerConcurrency * 2, _options.ClaimBatchSize);
@@ -494,7 +494,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                 : minIdlePoll;
             TimeSpan currentIdleDelay = minIdlePoll;
             TimeSpan currentInFlightDelay = minIdlePoll;
-            _cachedAvailableVersions = _pluginRegistry.Loader.ListLoaded().Select(static r => r.VersionId).ToArray();
+            _cachedAvailableVersions = _pluginRegistry.Loader.ListExecutableLoaded().Select(static r => r.VersionId).ToArray();
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -862,7 +862,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
             return;
         }
 
-        SpiderVersionId[] loadedVersions = _pluginRegistry.Loader.ListLoaded().Select(static r => r.VersionId).ToArray();
+        SpiderVersionId[] loadedVersions = _pluginRegistry.Loader.ListExecutableLoaded().Select(static r => r.VersionId).ToArray();
         Volatile.Write(ref _cachedAvailableVersions, loadedVersions);
         Interlocked.Increment(ref _cachedPluginRevision);
         if (changed)

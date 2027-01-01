@@ -121,6 +121,11 @@ public sealed class PipelineSlotOptions
     /// Gets or sets local isolated browser slot concurrency (defaults to 5).
     /// </summary>
     public int BrowserSlots { get; set; } = 5;
+
+    /// <summary>
+    /// Gets or sets local isolated JavaScript sandbox slot concurrency (defaults to 4).
+    /// </summary>
+    public int JsSandboxSlots { get; set; } = 4;
 }
 
 /// <summary>

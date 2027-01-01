@@ -127,6 +127,11 @@ internal static class SpiderPackagePathValidator
                 throw new SpiderPackageValidationException($"Illegal drive/stream colon in package path segment '{seg}'.");
             }
 
+            if (seg.IndexOfAny(['*', '?']) >= 0)
+            {
+                throw new SpiderPackageValidationException($"Illegal wildcard character in package path segment '{seg}'.");
+            }
+
             if (IsWindowsReservedName(seg))
             {
                 throw new SpiderPackageValidationException($"Windows reserved device name '{seg}' rejected in package path '{rawPath}'.");

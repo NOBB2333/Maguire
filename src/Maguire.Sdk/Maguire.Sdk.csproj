@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <PackageId>Maguire.Sdk</PackageId>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <Authors>Maguire Contributors</Authors>
     <Description>Typed Spider SDK, RemoteMaguireClient, and compile-time Roslyn source generator for Maguire Runtime.</Description>
   </PropertyGroup>

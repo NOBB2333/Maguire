@@ -33,6 +33,7 @@ public sealed class SolutionArchitectureTests
         "adapters/Maguire.Messaging.Kafka/Maguire.Messaging.Kafka.csproj",
         "adapters/Maguire.Transport.Downloader/Maguire.Transport.Downloader.csproj",
         "adapters/Maguire.Transport.Playwright/Maguire.Transport.Playwright.csproj",
+        "adapters/Maguire.JsSandbox.Node/Maguire.JsSandbox.Node.csproj",
         "host/Maguire.Host/Maguire.Host.csproj",
         "tests/Maguire.Tests.Unit/Maguire.Tests.Unit.csproj",
         "tests/Maguire.Tests.Contract/Maguire.Tests.Contract.csproj",
@@ -79,6 +80,7 @@ public sealed class SolutionArchitectureTests
         ["Maguire.Messaging.Kafka"] = ["Maguire.Abstractions"],
         ["Maguire.Transport.Downloader"] = ["Maguire.Abstractions"],
         ["Maguire.Transport.Playwright"] = ["Maguire.Abstractions"],
+        ["Maguire.JsSandbox.Node"] = ["Maguire.Abstractions"],
         ["Maguire.Host"] =
         [
             "Maguire.Hosting",
@@ -93,6 +95,7 @@ public sealed class SolutionArchitectureTests
             "Maguire.Messaging.Kafka",
             "Maguire.Transport.Downloader",
             "Maguire.Transport.Playwright",
+            "Maguire.JsSandbox.Node",
         ],
     };
 
@@ -174,8 +177,8 @@ public sealed class SolutionArchitectureTests
             .OrderBy(static p => p, StringComparer.Ordinal)
             .ToArray();
 
-        Assert.Equal(30, diskProjects.Length);
-        Assert.Equal(30, slnxProjects.Length);
+        Assert.Equal(31, diskProjects.Length);
+        Assert.Equal(31, slnxProjects.Length);
         Assert.Equal(expectedSorted, diskProjects);
         Assert.Equal(expectedSorted, slnxProjects);
     }
