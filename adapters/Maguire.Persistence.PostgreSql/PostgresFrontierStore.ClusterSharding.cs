@@ -265,7 +265,7 @@ public sealed partial class PostgresFrontierStore
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        (bool partitionValid, _) = await VerifyPartitionOwnershipFenceAsync(
+        (bool partitionValid, _, string? workerZone) = await VerifyPartitionOwnershipFenceAsync(
             conn,
             tx,
             request.Partition,
@@ -280,6 +280,7 @@ public sealed partial class PostgresFrontierStore
             return Array.Empty<LeasedTask>();
         }
 
+        List<Action> postCommit = [];
         IReadOnlyList<LeasedTask> claimed = await ClaimCoreAsync(
             conn,
             tx,
@@ -287,7 +288,10 @@ public sealed partial class PostgresFrontierStore
             leaseDuration,
             ct,
             fencedPartitionId: request.Partition,
-            fencedOwnerEpoch: expectedOwnerEpoch).ConfigureAwait(false);
+            fencedOwnerEpoch: expectedOwnerEpoch,
+            onCommitted: postCommit,
+            workerAlreadyVerified: true,
+            verifiedWorkerZone: workerZone).ConfigureAwait(false);
         if (claimed.Count == 0)
         {
             await tx.RollbackAsync(ct).ConfigureAwait(false);
@@ -295,6 +299,11 @@ public sealed partial class PostgresFrontierStore
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
+        foreach (Action action in postCommit)
+        {
+            action();
+        }
+
         return claimed;
     }
 
@@ -321,7 +330,7 @@ public sealed partial class PostgresFrontierStore
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        (bool partitionValid, long ownerIncarnation) = await VerifyPartitionOwnershipFenceAsync(
+        (bool partitionValid, long ownerIncarnation, _) = await VerifyPartitionOwnershipFenceAsync(
             conn,
             tx,
             partitionId,
@@ -395,7 +404,7 @@ public sealed partial class PostgresFrontierStore
         return commitResults;
     }
 
-    private static async ValueTask<(bool Valid, long OwnerIncarnation)> VerifyPartitionOwnershipFenceAsync(
+    private static async ValueTask<(bool Valid, long OwnerIncarnation, string? Zone)> VerifyPartitionOwnershipFenceAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         PartitionId partitionId,
@@ -407,8 +416,9 @@ public sealed partial class PostgresFrontierStore
         // Global lock order: cluster.worker -> cluster.partition -> runtime.run -> runtime.task.
         // Require an existing registration row in cluster.worker (unregistered workers MUST be rejected).
         long registeredWorkerIncarnation;
+        string? workerZone;
         await using (NpgsqlCommand workerCmd = new("""
-            SELECT state, incarnation
+            SELECT state, incarnation, zone
             FROM cluster.worker
             WHERE worker_id = @owner
             FOR SHARE;
@@ -418,26 +428,27 @@ public sealed partial class PostgresFrontierStore
             await using NpgsqlDataReader workerReader = await workerCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (!await workerReader.ReadAsync(ct).ConfigureAwait(false))
             {
-                return (false, 0);
+                return (false, 0, null);
             }
 
             WorkerState workerState = (WorkerState)workerReader.GetInt32(0);
             registeredWorkerIncarnation = workerReader.GetInt64(1);
+            workerZone = workerReader.IsDBNull(2) ? null : workerReader.GetString(2);
             if (registeredWorkerIncarnation <= 0)
             {
-                return (false, 0);
+                return (false, 0, null);
             }
 
             if (expectedOwnerIncarnation.HasValue)
             {
                 if (workerState != WorkerState.Active || registeredWorkerIncarnation != expectedOwnerIncarnation.Value)
                 {
-                    return (false, 0);
+                    return (false, 0, null);
                 }
             }
             else if (workerState == WorkerState.Offline)
             {
-                return (false, 0);
+                return (false, 0, null);
             }
         }
 
@@ -453,7 +464,7 @@ public sealed partial class PostgresFrontierStore
         await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         if (!await reader.ReadAsync(ct).ConfigureAwait(false))
         {
-            return (false, 0);
+            return (false, 0, null);
         }
 
         string? ownerId = reader.IsDBNull(0) ? null : reader.GetString(0);
@@ -469,7 +480,7 @@ public sealed partial class PostgresFrontierStore
             && ownerIncarnation > 0
             && ownerIncarnation == registeredWorkerIncarnation
             && (!expectedOwnerIncarnation.HasValue || ownerIncarnation == expectedOwnerIncarnation.Value);
-        return (valid, ownerIncarnation);
+        return (valid, ownerIncarnation, workerZone);
     }
 
     private static async ValueTask InsertShardTransfersAsync(

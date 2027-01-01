@@ -329,7 +329,9 @@ public sealed record WorkerActivityResponseDto(
     long? CgroupMemoryBytes = null,
     long? CgroupMemoryLimitBytes = null,
     long? ChildProcessTreeRssBytes = null,
-    bool IsTelemetryStale = false);
+    bool IsTelemetryStale = false,
+    string? HostRole = null,
+    int? WorkerConcurrency = null);
 
 /// <summary>
 /// Per-worker contribution row inside <c>GET /v1/runs/{id}/workers</c> (<c>F04</c>).

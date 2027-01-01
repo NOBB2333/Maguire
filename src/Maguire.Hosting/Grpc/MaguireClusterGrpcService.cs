@@ -583,7 +583,7 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
 
         if (released)
         {
-            _notifier?.NotifyWorkAvailable();
+            _notifier?.NotifyTaskWorkAvailable();
         }
 
         return new ReleaseTaskGrpcReply { Released = released };
@@ -698,7 +698,7 @@ internal sealed class MaguireClusterGrpcService : MaguireClusterControl.MaguireC
 
         if (reply.AcceptedTaskIds.Count > 0)
         {
-            _notifier?.NotifyWorkAvailable();
+            _notifier?.NotifyTaskWorkAvailable();
         }
 
         return reply;

@@ -473,7 +473,9 @@ public sealed record WorkerTelemetryReport(
     long? CgroupMemoryBytes = null,
     long? CgroupMemoryLimitBytes = null,
     long? ChildProcessTreeRssBytes = null,
-    IReadOnlyList<StageResourceSnapshot>? StageSnapshots = null);
+    IReadOnlyList<StageResourceSnapshot>? StageSnapshots = null,
+    string? HostRole = null,
+    int? WorkerConcurrency = null);
 
 /// <summary>
 /// Read-only source exposing live headless browser process count and crash/restart counters.

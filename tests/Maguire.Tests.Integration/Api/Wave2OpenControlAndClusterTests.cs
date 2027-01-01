@@ -53,7 +53,7 @@ public sealed class Wave2OpenControlAndClusterTests
         HostLaunchConfig defaultCfg = HostConfigurationLoader.LoadLaunchConfig([], new Dictionary<string, string?>());
         Assert.NotNull(defaultCfg.Observability);
         Assert.False(defaultCfg.Observability.HardwareSamplingEnabled);
-        Assert.Equal(30, defaultCfg.Observability.ProcessSampleIntervalSeconds);
+        Assert.Equal(10, defaultCfg.Observability.ProcessSampleIntervalSeconds);
         Assert.Equal(60, defaultCfg.Observability.VolumeSampleIntervalSeconds);
         Assert.Equal(60, defaultCfg.Observability.HardwareSampleIntervalSeconds);
 

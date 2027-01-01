@@ -736,27 +736,39 @@ public sealed class PostgresQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPo
                 }
             }
 
+            TimeSpan? maxRateRetryDelay = null;
             foreach (LockedRateBucket bucket in lockedBuckets)
             {
                 if (bucket.WholeTokens <= 0)
                 {
-                    TimeSpan retryDelay = bucket.RefillPerSec > 0
-                        ? TimeSpan.FromSeconds(Math.Max(0.005, (1.0 - bucket.RefilledTokens) / bucket.RefillPerSec))
-                        : TimeSpan.FromMilliseconds(50);
+                    double waitSeconds = bucket.RefillPerSec > 0
+                        ? Math.Clamp((1.0 - bucket.RefilledTokens) / bucket.RefillPerSec, 0.005, 3600.0)
+                        : 0.050;
+                    TimeSpan retryDelay = TimeSpan.FromSeconds(waitSeconds);
 
-                    await tx.RollbackAsync(ct).ConfigureAwait(false);
-                    return new QuotaGrantReceipt(
-                        grantId,
-                        0,
-                        effectiveMinRevision,
-                        ResourceWaitReason.RateLimit,
-                        expiresAt,
-                        QuotaGrantState.Active,
-                        retryDelay,
-                        scopeRevisions);
+                    if (!maxRateRetryDelay.HasValue || retryDelay > maxRateRetryDelay.Value)
+                    {
+                        maxRateRetryDelay = retryDelay;
+                    }
+
+                    continue;
                 }
 
                 grantedCount = Math.Min(grantedCount, bucket.WholeTokens);
+            }
+
+            if (maxRateRetryDelay.HasValue)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return new QuotaGrantReceipt(
+                    grantId,
+                    0,
+                    effectiveMinRevision,
+                    ResourceWaitReason.RateLimit,
+                    expiresAt,
+                    QuotaGrantState.Active,
+                    maxRateRetryDelay.Value,
+                    scopeRevisions);
             }
         }
 

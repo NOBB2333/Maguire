@@ -85,8 +85,16 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
     private readonly ConcurrentDictionary<ResourceScopeKey, WaiterCounter> _scopeWaiters = new();
     private readonly Channel<SettlementCommand> _settlementChannel;
     private readonly Task _settlementLoopTask;
+    private static readonly TimeSpan _minRateRetryDelay = TimeSpan.FromMilliseconds(5);
+    private static readonly TimeSpan _maxRateRetryDelay = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan _defaultRateRetryDelay = TimeSpan.FromMilliseconds(50);
+    private const int MaxRateCooldownEntries = 256;
     private readonly Lock _signalLock = new();
+    private readonly Dictionary<(string ScopesKey, bool ConsumeRate), long> _rateRetryNotBeforeTicks = new();
+    private long _policyGeneration;
     private TaskCompletionSource _stateChanged = CreateSignal();
+    private TaskCompletionSource _concurrencyChanged = CreateSignal();
+    private TaskCompletionSource _policyChanged = CreateSignal();
     private long _workerBufferedBytes;
     private long _activeHttpPermits;
     private long _nextPermitId;
@@ -239,6 +247,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         bool enteredHttpWait = false;
         long httpWaitStartTicks = 0;
         KnownWaitCondition lastHttpWaitCondition = KnownWaitCondition.None;
+        int concurrencyBackoffMs = 0;
 
         try
         {
@@ -315,11 +324,17 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                 (string ScopesKey, bool ConsumeRate) gateKey = (scopesKey, request.ConsumeRateToken);
                 RefCountedAcquireGate acquireGate = RentAcquireGate(gateKey);
                 bool gateAcquired = false;
-                QuotaGrantReceipt receipt;
+                QuotaGrantReceipt? receipt = null;
+                TimeSpan? localRateCooldownDelay = null;
+                TimeSpan? computedRateDelay = null;
+                long capturedPolicyGen = 0;
+                Task capturedPolicySignal = Task.CompletedTask;
+                Task capturedConcurrencySignal = Task.CompletedTask;
                 try
                 {
                     await acquireGate.Semaphore.WaitAsync(ct).ConfigureAwait(false);
                     gateAcquired = true;
+                    ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
                     if (request.ConsumeRateToken && TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? sharedBucket))
                     {
@@ -328,47 +343,98 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                         return CreateHttpPermit(sharedBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason, throttleSourceKey);
                     }
 
-                    try
-                    {
-                        // Drain any completed local settlements before requesting fresh capacity from the authority.
-                        await FlushSettlementsAsync(ct).ConfigureAwait(false);
+                    // Capture generation & signals BEFORE checking cooldown or calling authority so policy updates/dispose can never be lost (P1-02).
+                    (capturedPolicyGen, capturedPolicySignal, capturedConcurrencySignal) = CaptureWaitSignals();
 
-                        // NEVER hoard pure concurrency slots; when ConsumeRateToken == true and explicit GrantBatchSize > 1
-                        // receives a partial/tight grant (GrantedCount < requestedCount), immediately return unused slots
-                        // so peer workers on constrained concurrency ceilings are never starved!
-                        int requestedCount = request.ConsumeRateToken ? _options.GrantBatchSize : 1;
-                        QuotaGrantRequest grantRequest = new(
-                            request.Worker,
-                            scopes,
-                            requestedCount,
-                            request.ConsumeRateToken,
-                            _options.GrantTtl);
-                        receipt = await _authority.TryAcquireGrantAsync(grantRequest, ct).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    if (request.ConsumeRateToken && TryGetRemainingRateCooldown(gateKey, out TimeSpan remainingCooldown))
                     {
-                        throw;
+                        localRateCooldownDelay = remainingCooldown;
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        // On authority partition, allow spending ONLY already-held valid unexpired local credits; otherwise fail closed (A08).
-                        if (request.ConsumeRateToken && TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? fallbackBucket))
+                        try
                         {
-                            bytesHeld = false;
-                            throttleHeld = false;
-                            return CreateHttpPermit(fallbackBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason, throttleSourceKey);
+                            // Drain any completed local settlements before requesting fresh capacity from the authority.
+                            await FlushSettlementsAsync(ct).ConfigureAwait(false);
+
+                            // NEVER hoard pure concurrency slots; when ConsumeRateToken == true and explicit GrantBatchSize > 1
+                            // receives a partial/tight grant (GrantedCount < requestedCount), immediately return unused slots
+                            // so peer workers on constrained concurrency ceilings are never starved!
+                            int requestedCount = request.ConsumeRateToken ? _options.GrantBatchSize : 1;
+                            QuotaGrantRequest grantRequest = new(
+                                request.Worker,
+                                scopes,
+                                requestedCount,
+                                request.ConsumeRateToken,
+                                _options.GrantTtl);
+                            receipt = await _authority.TryAcquireGrantAsync(grantRequest, ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            // On authority partition, allow spending ONLY already-held valid unexpired local credits; otherwise fail closed (A08).
+                            if (request.ConsumeRateToken && TryConsumeLocalCredit(scopesKey, request.ConsumeRateToken, out LocalGrantBucket? fallbackBucket))
+                            {
+                                bytesHeld = false;
+                                throttleHeld = false;
+                                return CreateHttpPermit(fallbackBucket!, byteScope, scopes, request.EstimatedResponseBytes, firstWaitReason, throttleSourceKey);
+                            }
+
+                            lastHttpWaitCondition = KnownWaitCondition.GrantUnavailable;
+                            throw new QuotaAdmissionException(
+                                ResourceWaitReason.GrantUnavailable,
+                                "Cluster quota grant authority is unavailable and no valid local unexpired credits remain.",
+                                null,
+                                ex);
                         }
 
-                        lastHttpWaitCondition = KnownWaitCondition.GrantUnavailable;
-                        throw new QuotaAdmissionException(
-                            ResourceWaitReason.GrantUnavailable,
-                            "Cluster quota grant authority is unavailable and no valid local unexpired credits remain.",
-                            null,
-                            ex);
+                        // Publish shared cooldown INSIDE the single-flight acquireGate critical section before releasing (P1-01).
+                        if (receipt.GrantedCount == 0 && receipt.WaitReason == ResourceWaitReason.RateLimit)
+                        {
+                            computedRateDelay = ComputeRateRetryDelay(receipt.SuggestedRetryDelay);
+                            if (request.ConsumeRateToken)
+                            {
+                                RecordRateCooldown(gateKey, computedRateDelay.Value, capturedPolicyGen);
+                            }
+                        }
                     }
 
-                    if (receipt.GrantedCount > 0)
+                    if (receipt is not null && receipt.GrantedCount > 0)
                     {
+                        if (Volatile.Read(ref _disposed) != 0)
+                        {
+                            LocalGrantBucket disposedBucket = new(
+                                receipt.GrantId,
+                                scopesKey,
+                                scopes,
+                                request.ConsumeRateToken,
+                                receipt.ExpiresAtUtc,
+                                receipt.EffectiveMinPolicyRevision,
+                                receipt.ScopeRevisions,
+                                receipt.GrantedCount,
+                                initialInFlight: 0)
+                            {
+                                Recalled = true,
+                                UnusedReturnedCount = receipt.GrantedCount,
+                                RemainingUnused = 0,
+                            };
+
+                            try
+                            {
+                                await SettleBucketAsync(disposedBucket, CancellationToken.None).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                // Best-effort return during disposal; remaining grant expires via TTL/fencing.
+                            }
+
+                            throw new ObjectDisposedException(nameof(ClusterResourceGovernor));
+                        }
+
+                        ClearRateCooldown(gateKey);
                         DateTimeOffset now = _options.TimeProvider.GetUtcNow().ToUniversalTime();
                         if (receipt.ExpiresAtUtc <= now)
                         {
@@ -483,7 +549,34 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                     ReturnAcquireGate(gateKey, acquireGate);
                 }
 
-                if (receipt.GrantedCount == 0)
+                if (localRateCooldownDelay.HasValue)
+                {
+                    if (firstWaitReason == ResourceWaitReason.None)
+                    {
+                        firstWaitReason = ResourceWaitReason.RateLimit;
+                    }
+
+                    lastHttpWaitCondition = KnownWaitCondition.QuotaRate;
+                    if (!enteredHttpWait)
+                    {
+                        enteredHttpWait = true;
+                        httpWaitStartTicks = _httpWaiters.BeginWait(KnownWaitCondition.QuotaRate);
+                    }
+
+                    ReleaseBytesCore(byteScope, scopes, request.EstimatedResponseBytes);
+                    bytesHeld = false;
+                    if (throttleHeld)
+                    {
+                        ReleaseAutoThrottleSlot(throttleSourceKey!);
+                        throttleHeld = false;
+                    }
+
+                    // Rate-limit waiters sleep strictly on the captured policy signal, timer expiry, or cancellation (never woken by byte releases).
+                    await WaitForCapturedSignalAsync(capturedPolicySignal, localRateCooldownDelay.Value, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (receipt is not null && receipt.GrantedCount == 0)
                 {
                     if (firstWaitReason == ResourceWaitReason.None)
                     {
@@ -506,9 +599,26 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                         throttleHeld = false;
                     }
 
-                    TimeSpan delay = receipt.SuggestedRetryDelay is TimeSpan suggested && suggested > TimeSpan.Zero
-                        ? (suggested > TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : suggested)
-                        : TimeSpan.FromMilliseconds(20);
+                    bool isRateLimit = receipt.WaitReason == ResourceWaitReason.RateLimit;
+                    TimeSpan delay;
+                    Task targetSignal;
+                    if (isRateLimit)
+                    {
+                        delay = computedRateDelay ?? ComputeRateRetryDelay(receipt.SuggestedRetryDelay);
+                        targetSignal = capturedPolicySignal;
+                    }
+                    else
+                    {
+                        concurrencyBackoffMs = concurrencyBackoffMs <= 0
+                            ? 50
+                            : Math.Min(500, concurrencyBackoffMs * 2);
+                        delay = receipt.SuggestedRetryDelay is TimeSpan suggested && suggested > TimeSpan.FromMilliseconds(concurrencyBackoffMs)
+                            ? (suggested > TimeSpan.FromMilliseconds(500) ? TimeSpan.FromMilliseconds(500) : suggested)
+                            : TimeSpan.FromMilliseconds(concurrencyBackoffMs);
+                        // Concurrency exhaustion waits on real capacity-release / policy signals rather than unrelated byte-release wakeups (P1-03).
+                        targetSignal = capturedConcurrencySignal;
+                    }
+
                     ResourceScopeKey? waitScope = TryMapReasonToScope(receipt.WaitReason, request);
                     if (waitScope.HasValue)
                     {
@@ -516,7 +626,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                         long sw = sc.BeginWait(cond);
                         try
                         {
-                            await WaitForSignalAsync(delay, ct).ConfigureAwait(false);
+                            await WaitForCapturedSignalAsync(targetSignal, delay, ct).ConfigureAwait(false);
                         }
                         finally
                         {
@@ -525,7 +635,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
                     }
                     else
                     {
-                        await WaitForSignalAsync(delay, ct).ConfigureAwait(false);
+                        await WaitForCapturedSignalAsync(targetSignal, delay, ct).ConfigureAwait(false);
                     }
 
                     continue;
@@ -764,7 +874,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         await RecallUnusedCreditsAsync(policy.Scope, ct).ConfigureAwait(false);
         await FlushSettlementsAsync(ct).ConfigureAwait(false);
         snapshot = await _authority.GetPolicySnapshotAsync(policy.Scope, ct).ConfigureAwait(false) ?? snapshot;
-        NotifyWaiters();
+        NotifyPolicyChanged();
         return snapshot;
     }
 
@@ -846,6 +956,9 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             return;
         }
 
+        // Wake all blocked waiters immediately upon disposal instead of waiting for recalls and settlement drain (P1-02).
+        NotifyPolicyChanged();
+
         if (_authority is IQuotaPolicyChangeNotifier notifier)
         {
             notifier.PolicyUpdated -= OnAuthorityPolicyUpdated;
@@ -869,7 +982,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         {
         }
 
-        NotifyWaiters();
+        NotifyPolicyChanged();
         foreach (ConcurrencyLimiter limiter in _stageLimiters.Values)
         {
             limiter.Dispose();
@@ -890,7 +1003,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         }
 
         _settlementChannel.Writer.TryComplete();
-        NotifyWaiters();
+        NotifyPolicyChanged();
         foreach (ConcurrencyLimiter limiter in _stageLimiters.Values)
         {
             limiter.Dispose();
@@ -934,7 +1047,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
         }
 
-        NotifyWaiters();
+        NotifyPolicyChanged();
     }
 
     private bool TryConsumeLocalCredit(string scopesKey, bool consumeRateToken, out LocalGrantBucket? selected)
@@ -1253,6 +1366,40 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             byteWaiters);
     }
 
+    /// <summary>
+    /// Returns an in-memory local-only telemetry snapshot with zero database/authority calls and zero scope list allocations.
+    /// </summary>
+    public ResourceGovernorSnapshot GetLocalTelemetrySnapshot()
+    {
+        DateTimeOffset asOfUtc = _options.TimeProvider.GetUtcNow().ToUniversalTime();
+        StageResourceSnapshot[] stages =
+        [
+            BuildStageSnapshot(ResourceStageKind.CpuParse),
+            BuildStageSnapshot(ResourceStageKind.Storage),
+            BuildStageSnapshot(ResourceStageKind.FileTransfer),
+            BuildStageSnapshot(ResourceStageKind.Browser),
+        ];
+        WaiterMetricsSnapshot httpWaiters = _httpWaiters.Snapshot();
+        WaiterMetricsSnapshot byteWaiters = _byteWaiters.Snapshot();
+        long maxWorkerBytes = _options.ConcurrencyOptions.Resource.MaxBufferedBytesPerWorker;
+
+        return new ResourceGovernorSnapshot(
+            asOfUtc,
+            "local",
+            _worker.WorkerId,
+            _worker.Incarnation,
+            maxWorkerBytes >= 0 ? maxWorkerBytes : null,
+            Volatile.Read(ref _workerBufferedBytes),
+            CachedUnusedCreditCount,
+            Math.Max(0, Volatile.Read(ref _activeHttpPermits)),
+            httpWaiters.CurrentWaiting,
+            Array.Empty<ResourceScopeSnapshotEntry>(),
+            stages,
+            _options.BrowserSessionTracker?.GetSnapshot(),
+            httpWaiters,
+            byteWaiters);
+    }
+
     private StageResourceSnapshot BuildStageSnapshot(ResourceStageKind stage)
     {
         int limit = _stageLimits[stage];
@@ -1459,7 +1606,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         }
 
         _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
-        NotifyWaiters();
+        NotifyConcurrencyChanged();
     }
 
     private void CompleteHttpConcurrency(LocalGrantBucket bucket, bool synchronous)
@@ -1481,7 +1628,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
             _settlementChannel.Writer.TryWrite(SettlementCommand.Wakeup());
         }
 
-        NotifyWaiters();
+        NotifyConcurrencyChanged();
     }
 
     private async ValueTask CompleteHttpConcurrencyAsync(LocalGrantBucket bucket)
@@ -1509,7 +1656,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         }
         finally
         {
-            NotifyWaiters();
+            NotifyConcurrencyChanged();
         }
     }
 
@@ -1747,7 +1894,7 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
 
         if (settledAny)
         {
-            NotifyWaiters();
+            NotifyConcurrencyChanged();
         }
 
         if (throwOnFailure && firstFailure is not null)
@@ -1779,6 +1926,30 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         }
     }
 
+    private async Task WaitForCapturedSignalAsync(Task signalTask, TimeSpan timeout, CancellationToken ct)
+    {
+        try
+        {
+            await signalTask.WaitAsync(timeout, _options.TimeProvider, ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Normal fallback timeout when waiting for token refill or remote capacity release.
+        }
+    }
+
+    private (long PolicyGen, Task PolicySignal, Task ConcurrencySignal) CaptureWaitSignals()
+    {
+        // Lock order: _cacheLock -> _signalLock (matches NotifyPolicyChanged) so generation and signals are always from the same epoch.
+        using (_cacheLock.EnterScope())
+        {
+            using (_signalLock.EnterScope())
+            {
+                return (_policyGeneration, _policyChanged.Task, _concurrencyChanged.Task);
+            }
+        }
+    }
+
     private void NotifyWaiters()
     {
         TaskCompletionSource previous;
@@ -1789,6 +1960,156 @@ public sealed class ClusterResourceGovernor : IResourceGovernor, IResourceGovern
         }
 
         previous.TrySetResult();
+    }
+
+    private void NotifyConcurrencyChanged()
+    {
+        TaskCompletionSource previousConcurrency;
+        TaskCompletionSource previousState;
+        using (_signalLock.EnterScope())
+        {
+            previousConcurrency = _concurrencyChanged;
+            _concurrencyChanged = CreateSignal();
+            previousState = _stateChanged;
+            _stateChanged = CreateSignal();
+        }
+
+        previousConcurrency.TrySetResult();
+        previousState.TrySetResult();
+    }
+
+    private void NotifyPolicyChanged()
+    {
+        TaskCompletionSource previousPolicy;
+        TaskCompletionSource previousConcurrency;
+        TaskCompletionSource previousState;
+        // Lock order: _cacheLock -> _signalLock (matches CaptureWaitSignals).
+        using (_cacheLock.EnterScope())
+        {
+            _policyGeneration++;
+            _rateRetryNotBeforeTicks.Clear();
+            using (_signalLock.EnterScope())
+            {
+                previousPolicy = _policyChanged;
+                _policyChanged = CreateSignal();
+                previousConcurrency = _concurrencyChanged;
+                _concurrencyChanged = CreateSignal();
+                previousState = _stateChanged;
+                _stateChanged = CreateSignal();
+            }
+        }
+
+        previousPolicy.TrySetResult();
+        previousConcurrency.TrySetResult();
+        previousState.TrySetResult();
+    }
+
+    private TimeSpan ComputeRateRetryDelay(TimeSpan? suggested)
+    {
+        TimeSpan baseDelay = suggested is TimeSpan value && value > TimeSpan.Zero
+            ? value
+            : _defaultRateRetryDelay;
+
+        if (baseDelay < _minRateRetryDelay)
+        {
+            baseDelay = _minRateRetryDelay;
+        }
+        else if (baseDelay > _maxRateRetryDelay)
+        {
+            baseDelay = _maxRateRetryDelay;
+        }
+
+        // Add small positive jitter only on wall clock to prevent lockstep retries while keeping FakeTimeProvider tests deterministic.
+        if (ReferenceEquals(_options.TimeProvider, TimeProvider.System))
+        {
+            TimeSpan jitter = TimeSpan.FromMilliseconds(Random.Shared.Next(10, 45));
+            TimeSpan jittered = baseDelay + jitter;
+            return jittered > _maxRateRetryDelay ? _maxRateRetryDelay : jittered;
+        }
+
+        return baseDelay;
+    }
+
+    private bool TryGetRemainingRateCooldown((string ScopesKey, bool ConsumeRate) gateKey, out TimeSpan remaining)
+    {
+        long nowTicks = _options.TimeProvider.GetTimestamp();
+        using (_cacheLock.EnterScope())
+        {
+            if (_rateRetryNotBeforeTicks.TryGetValue(gateKey, out long notBeforeTicks))
+            {
+                if (nowTicks < notBeforeTicks)
+                {
+                    TimeSpan elapsed = _options.TimeProvider.GetElapsedTime(nowTicks, notBeforeTicks);
+                    remaining = elapsed > _minRateRetryDelay ? elapsed : _minRateRetryDelay;
+                    if (remaining > _maxRateRetryDelay)
+                    {
+                        remaining = _maxRateRetryDelay;
+                    }
+
+                    return true;
+                }
+
+                _rateRetryNotBeforeTicks.Remove(gateKey);
+            }
+        }
+
+        remaining = TimeSpan.Zero;
+        return false;
+    }
+
+    private void RecordRateCooldown((string ScopesKey, bool ConsumeRate) gateKey, TimeSpan delay, long expectedPolicyGen)
+    {
+        long nowTicks = _options.TimeProvider.GetTimestamp();
+        long delayTicks = (long)Math.Ceiling(delay.TotalSeconds * _options.TimeProvider.TimestampFrequency);
+        long notBeforeTicks = nowTicks + Math.Max(1L, delayTicks);
+
+        using (_cacheLock.EnterScope())
+        {
+            // Discard stale rate-limit rejections that raced with a policy update or disposal (P1-02).
+            if (_policyGeneration != expectedPolicyGen)
+            {
+                return;
+            }
+
+            if (_rateRetryNotBeforeTicks.Count >= MaxRateCooldownEntries && !_rateRetryNotBeforeTicks.ContainsKey(gateKey))
+            {
+                List<(string ScopesKey, bool ConsumeRate)> expired = [];
+                (string ScopesKey, bool ConsumeRate)? earliestKey = null;
+                long earliestTicks = long.MaxValue;
+                foreach (KeyValuePair<(string ScopesKey, bool ConsumeRate), long> kv in _rateRetryNotBeforeTicks)
+                {
+                    if (nowTicks >= kv.Value)
+                    {
+                        expired.Add(kv.Key);
+                    }
+                    else if (kv.Value < earliestTicks)
+                    {
+                        earliestTicks = kv.Value;
+                        earliestKey = kv.Key;
+                    }
+                }
+
+                foreach ((string ScopesKey, bool ConsumeRate) key in expired)
+                {
+                    _rateRetryNotBeforeTicks.Remove(key);
+                }
+
+                if (_rateRetryNotBeforeTicks.Count >= MaxRateCooldownEntries && earliestKey.HasValue)
+                {
+                    _rateRetryNotBeforeTicks.Remove(earliestKey.Value);
+                }
+            }
+
+            _rateRetryNotBeforeTicks[gateKey] = notBeforeTicks;
+        }
+    }
+
+    private void ClearRateCooldown((string ScopesKey, bool ConsumeRate) gateKey)
+    {
+        using (_cacheLock.EnterScope())
+        {
+            _rateRetryNotBeforeTicks.Remove(gateKey);
+        }
     }
 
     private static TaskCompletionSource CreateSignal() =>

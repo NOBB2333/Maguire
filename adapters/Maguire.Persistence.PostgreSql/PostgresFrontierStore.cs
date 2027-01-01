@@ -23,7 +23,16 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
     private readonly PostgresFrontierStoreOptions _options;
     private readonly PostgresDatasetStore _datasetStore;
     private readonly ConcurrentDictionary<string, LocalIdBucket> _idBuckets = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<int, PartitionFairnessState> _partitionFairness = new();
+    private long _fairClaimSeq;
     private bool _disposed;
+
+    private sealed class PartitionFairnessState
+    {
+        public Lock Gate { get; } = new();
+        public Dictionary<string, long> SpiderSeq { get; } = new(StringComparer.Ordinal);
+        public Dictionary<long, long> RunSeq { get; } = new();
+    }
 
     /// <summary>
     /// Initializes a new <see cref="PostgresFrontierStore"/> creating an owned <see cref="NpgsqlDataSource"/>.
@@ -620,6 +629,25 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
     public async ValueTask<RunRecord?> TryFinalizeRunAsync(RunId runId, CancellationToken ct = default)
     {
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+
+        // Lock-free indexed pre-check: avoid opening a transaction and taking FOR UPDATE on runtime.run
+        // while active/pending tasks still exist during normal execution.
+        await using (NpgsqlCommand prePendingCmd = new("""
+            SELECT EXISTS(
+                SELECT 1
+                FROM runtime.task
+                WHERE run_id = @run_id
+                  AND state IN (0, 1, 2, 3, 5)
+            );
+            """, conn))
+        {
+            prePendingCmd.Parameters.AddWithValue("@run_id", runId.Value);
+            if (await prePendingCmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is true)
+            {
+                return null;
+            }
+        }
+
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         RunRecord current = await RequireRunForUpdateAsync(conn, tx, runId, ct).ConfigureAwait(false);
@@ -860,8 +888,14 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        IReadOnlyList<LeasedTask> result = await ClaimCoreAsync(conn, tx, request, leaseDuration, ct).ConfigureAwait(false);
+        List<Action> postCommit = [];
+        IReadOnlyList<LeasedTask> result = await ClaimCoreAsync(conn, tx, request, leaseDuration, ct, onCommitted: postCommit).ConfigureAwait(false);
         await tx.CommitAsync(ct).ConfigureAwait(false);
+        foreach (Action action in postCommit)
+        {
+            action();
+        }
+
         return result;
     }
 
@@ -890,7 +924,10 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         TimeSpan leaseDuration,
         CancellationToken ct,
         PartitionId? fencedPartitionId = null,
-        OwnerEpoch? fencedOwnerEpoch = null)
+        OwnerEpoch? fencedOwnerEpoch = null,
+        List<Action>? onCommitted = null,
+        bool workerAlreadyVerified = false,
+        string? verifiedWorkerZone = null)
     {
         if (request.AvailablePluginVersions is { Count: 0 })
         {
@@ -908,14 +945,15 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         // Canonical lock order: cluster.worker -> cluster.partition -> runtime.run -> runtime.task.
         // Refuse claiming if this worker is not Active or its incarnation has been superseded in cluster.worker (P0-1A, Q09),
         // and require an existing registration row whenever cluster authority is active (P0-2).
-        string? workerZone = null;
-        await using (NpgsqlCommand workerStateCmd = new("""
-            SELECT state, incarnation, zone
-            FROM cluster.worker
-            WHERE worker_id = @worker_id
-            FOR SHARE;
-            """, conn, tx))
+        string? workerZone = verifiedWorkerZone;
+        if (!workerAlreadyVerified)
         {
+            await using NpgsqlCommand workerStateCmd = new("""
+                SELECT state, incarnation, zone
+                FROM cluster.worker
+                WHERE worker_id = @worker_id
+                FOR SHARE;
+                """, conn, tx);
             workerStateCmd.Parameters.AddWithValue("@worker_id", request.Worker.WorkerId.Value);
             await using NpgsqlDataReader workerReader = await workerStateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (await workerReader.ReadAsync(ct).ConfigureAwait(false))
@@ -986,8 +1024,9 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
         // Respect authoritative plugin_version lifecycle: Active (5) and Draining (7) may claim; Frozen (6) / Unloading+ stop new claims.
         Dictionary<long, long> activeRunningGenerations = new();
         Dictionary<long, string> activeRunningTenants = new();
+        Dictionary<long, string> activeRunningSpiders = new();
         await using (NpgsqlCommand lockRunsCmd = new("""
-            SELECT r.run_id, r.generation, r.tenant_id, r.routing_policy_json
+            SELECT r.run_id, r.generation, r.tenant_id, r.routing_policy_json, r.spider_id
             FROM runtime.run r
             LEFT JOIN runtime.plugin_version pv
               ON pv.package_id = r.package_id
@@ -1033,6 +1072,7 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                 long rid = runReader.GetInt64(0);
                 activeRunningGenerations[rid] = runReader.GetInt64(1);
                 activeRunningTenants[rid] = runReader.GetString(2);
+                activeRunningSpiders[rid] = runReader.GetString(4);
             }
         }
 
@@ -1109,12 +1149,12 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
             : null;
 
         // Bounded indexed FOR UPDATE SKIP LOCKED selection:
-        // - Single-tenant fast path uses ix_runtime_task_ready directly in O(max_batch).
-        // - Multi-tenant path selects unlocked bounded per-run LATERAL candidates first, ranks & picks strictly LIMIT @remaining,
-        //   and locks ONLY the chosen task_ids via FOR UPDATE SKIP LOCKED (with bounded retry on contention)
-        //   so concurrent workers never over-lock unchosen rows or starve across tenants!
+        // - Single-tenant single-run fast path uses ix_runtime_task_ready directly in O(max_batch).
+        // - Single-tenant multi-run path interleaves fairly by (Spider, Run) via per-partition in-memory cursors
+        //   using ix_runtime_task_ready_run + CROSS JOIN LATERAL (no global hot row or schema change).
+        // - Multi-tenant path ranks fairly across tenants via runtime.tenant_fairness + LATERAL candidates.
         List<(long TaskId, long RunId, long Epoch, DateTimeOffset LeaseUntil, byte[] SpecJson, string TenantId, double QueueWaitMs)> claimed = [];
-        if (distinctActiveTenants <= 1)
+        if (distinctActiveTenants <= 1 && activeRunningRunIds.Length == 1)
         {
             const string singleTenantClaimSql = """
                 WITH picked AS (
@@ -1209,6 +1249,285 @@ public sealed partial class PostgresFrontierStore : IFrontierStore, IRunStore, I
                     reader.GetFieldValue<byte[]>(4),
                     reader.GetString(5),
                     reader.IsDBNull(6) ? 0.0 : reader.GetDouble(6)));
+            }
+        }
+        else if (distinctActiveTenants <= 1)
+        {
+            const int maxFairAttempts = 4;
+            string singleTenantId = activeRunningTenants[activeRunningRunIds[0]];
+            PartitionFairnessState fairnessState = _partitionFairness.GetOrAdd(request.Partition.Value, static _ => new PartitionFairnessState());
+            long[] orderedRunIds;
+            string[] orderedSpiderIds;
+            long[] runOrders;
+            long[] spiderOrders;
+            using (fairnessState.Gate.EnterScope())
+            {
+                if (fairnessState.RunSeq.Count > 128 || fairnessState.SpiderSeq.Count > 128)
+                {
+                    HashSet<long> liveRuns = activeRunningGenerations.Keys.ToHashSet();
+                    HashSet<string> liveSpiders = activeRunningSpiders.Values.ToHashSet(StringComparer.Ordinal);
+                    foreach (long staleRun in fairnessState.RunSeq.Keys.Where(id => !liveRuns.Contains(id)).ToArray())
+                    {
+                        fairnessState.RunSeq.Remove(staleRun);
+                    }
+
+                    foreach (string staleSpider in fairnessState.SpiderSeq.Keys.Where(id => !liveSpiders.Contains(id)).ToArray())
+                    {
+                        fairnessState.SpiderSeq.Remove(staleSpider);
+                    }
+                }
+
+                Dictionary<string, long> spiderOrderMap = activeRunningSpiders.Values
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(s => fairnessState.SpiderSeq.GetValueOrDefault(s, 0L))
+                    .ThenBy(static s => s, StringComparer.Ordinal)
+                    .Select((s, idx) => (s, idx: (long)idx))
+                    .ToDictionary(static x => x.s, static x => x.idx, StringComparer.Ordinal);
+
+                var rankedRuns = activeRunningRunIds
+                    .OrderBy(rid => spiderOrderMap[activeRunningSpiders[rid]])
+                    .ThenBy(rid => fairnessState.RunSeq.GetValueOrDefault(rid, 0L))
+                    .ThenBy(static rid => rid)
+                    .Select((rid, idx) => new
+                    {
+                        RunId = rid,
+                        SpiderId = activeRunningSpiders[rid],
+                        RunOrder = (long)idx,
+                        SpiderOrder = spiderOrderMap[activeRunningSpiders[rid]],
+                    })
+                    .ToArray();
+
+                orderedRunIds = rankedRuns.Select(static r => r.RunId).ToArray();
+                orderedSpiderIds = rankedRuns.Select(static r => r.SpiderId).ToArray();
+                runOrders = rankedRuns.Select(static r => r.RunOrder).ToArray();
+                spiderOrders = rankedRuns.Select(static r => r.SpiderOrder).ToArray();
+            }
+
+            List<long> excludedTaskIds = [];
+            List<(long RunId, string? SpiderId)> orderedClaimedForCursor = [];
+            for (int attempt = 0; attempt < maxFairAttempts && claimed.Count < request.MaxBatch; attempt++)
+            {
+                int remaining = request.MaxBatch - claimed.Count;
+                int perRunProbeLimit = Math.Min(Math.Max(remaining, 2), 64);
+
+                List<long> pickedIds = [];
+                await using (NpgsqlCommand probeCmd = new("""
+                    WITH ordered_runs AS (
+                        SELECT u.run_id, u.spider_id, u.run_order, u.spider_order
+                        FROM unnest(@ordered_run_ids, @ordered_spider_ids, @run_orders, @spider_orders)
+                            AS u(run_id, spider_id, run_order, spider_order)
+                    ),
+                    per_run_pick AS (
+                        SELECT o.run_id,
+                               o.spider_id,
+                               o.run_order,
+                               o.spider_order,
+                               cand.task_id,
+                               cand.priority_bucket,
+                               cand.available_at,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY o.run_id
+                                   ORDER BY cand.priority_bucket DESC, cand.available_at ASC, cand.task_id ASC
+                               ) AS run_rank
+                        FROM ordered_runs o
+                        CROSS JOIN LATERAL (
+                            SELECT t2.task_id,
+                                   t2.priority_bucket,
+                                   t2.available_at
+                            FROM runtime.task t2
+                            WHERE t2.partition_id = @partition_id
+                              AND (@owned_pids IS NULL OR t2.partition_id = ANY(@owned_pids))
+                              AND t2.run_id = o.run_id
+                              AND t2.state = @ready
+                              AND t2.available_at <= clock_timestamp()
+                              AND (@allowed_kinds IS NULL OR t2.task_kind = ANY(@allowed_kinds))
+                              AND (@exclude_ids IS NULL OR NOT (t2.task_id = ANY(@exclude_ids)))
+                            ORDER BY t2.priority_bucket DESC, t2.available_at ASC, t2.task_id ASC
+                            LIMIT @per_run_limit
+                        ) cand
+                    ),
+                    ranked_by_spider AS (
+                        SELECT task_id,
+                               spider_order,
+                               run_order,
+                               run_rank,
+                               priority_bucket,
+                               available_at,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY spider_id
+                                   ORDER BY priority_bucket DESC, run_rank ASC, run_order ASC, available_at ASC, task_id ASC
+                               ) AS spider_rank
+                        FROM per_run_pick
+                    )
+                    SELECT task_id
+                    FROM ranked_by_spider
+                    ORDER BY priority_bucket DESC,
+                             spider_rank ASC,
+                             spider_order ASC,
+                             run_rank ASC,
+                             run_order ASC,
+                             available_at ASC,
+                             task_id ASC
+                    LIMIT @remaining;
+                    """, conn, tx))
+                {
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@ordered_run_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = orderedRunIds });
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@ordered_spider_ids", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = orderedSpiderIds });
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@run_orders", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = runOrders });
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@spider_orders", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = spiderOrders });
+                    probeCmd.Parameters.AddWithValue("@partition_id", request.Partition.Value);
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@owned_pids", NpgsqlDbType.Array | NpgsqlDbType.Integer)
+                    {
+                        Value = (object?)ownedPartitionIds ?? DBNull.Value,
+                    });
+                    probeCmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@allowed_kinds", NpgsqlDbType.Array | NpgsqlDbType.Integer)
+                    {
+                        Value = (object?)allowedKinds ?? DBNull.Value,
+                    });
+                    probeCmd.Parameters.Add(new NpgsqlParameter("@exclude_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint)
+                    {
+                        Value = excludedTaskIds.Count > 0 ? excludedTaskIds.ToArray() : DBNull.Value,
+                    });
+                    probeCmd.Parameters.AddWithValue("@per_run_limit", perRunProbeLimit);
+                    probeCmd.Parameters.AddWithValue("@remaining", remaining);
+
+                    await using NpgsqlDataReader probeReader = await probeCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                    while (await probeReader.ReadAsync(ct).ConfigureAwait(false))
+                    {
+                        pickedIds.Add(probeReader.GetInt64(0));
+                    }
+                }
+
+                if (pickedIds.Count == 0)
+                {
+                    break;
+                }
+
+                int claimedInAttempt = 0;
+                await using (NpgsqlCommand lockUpdateCmd = new("""
+                    WITH locked AS (
+                        SELECT t.task_id
+                        FROM runtime.task t
+                        WHERE t.task_id = ANY(@picked_ids)
+                          AND t.state = @ready
+                          AND t.available_at <= clock_timestamp()
+                        ORDER BY t.task_id ASC
+                        FOR UPDATE OF t SKIP LOCKED
+                    )
+                    UPDATE runtime.task t
+                    SET state = @leased,
+                        lease_owner = @worker_id,
+                        lease_owner_incarnation = @worker_incarnation,
+                        lease_partition_epoch = CASE
+                            WHEN @cluster_authority THEN COALESCE((
+                                SELECT cp.owner_epoch
+                                FROM cluster.partition cp
+                                WHERE cp.partition_id = t.partition_id
+                            ), 0)
+                            ELSE 0
+                        END,
+                        lease_epoch = t.lease_epoch + 1,
+                        lease_until = clock_timestamp() + @lease_duration,
+                        attempt_count = t.attempt_count + 1,
+                        updated_at = clock_timestamp()
+                    FROM locked
+                    WHERE t.task_id = locked.task_id
+                      AND t.state = @ready
+                      AND (
+                          @cluster_authority = FALSE
+                          OR EXISTS (
+                              SELECT 1
+                              FROM cluster.partition cp
+                              WHERE cp.partition_id = t.partition_id
+                                AND cp.owner_id = @worker_id
+                                AND cp.owner_incarnation = @worker_incarnation
+                                AND cp.status = 'active'
+                                AND cp.lease_until IS NOT NULL
+                                AND cp.lease_until > clock_timestamp()
+                                AND (@fenced_owner_epoch IS NULL OR cp.owner_epoch = @fenced_owner_epoch)
+                          )
+                      )
+                    RETURNING t.task_id, t.run_id, t.lease_epoch, t.lease_until, t.spec_json,
+                              GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - t.available_at)) * 1000.0);
+                    """, conn, tx))
+                {
+                    lockUpdateCmd.Parameters.Add(new NpgsqlParameter("@picked_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = pickedIds.ToArray() });
+                    lockUpdateCmd.Parameters.AddWithValue("@ready", (int)TaskState.Ready);
+                    lockUpdateCmd.Parameters.AddWithValue("@leased", (int)TaskState.Leased);
+                    lockUpdateCmd.Parameters.AddWithValue("@worker_id", request.Worker.WorkerId.Value);
+                    lockUpdateCmd.Parameters.AddWithValue("@worker_incarnation", request.Worker.Incarnation);
+                    lockUpdateCmd.Parameters.AddWithValue("@cluster_authority", clusterAuthority);
+                    lockUpdateCmd.Parameters.Add(new NpgsqlParameter("@fenced_owner_epoch", NpgsqlDbType.Bigint)
+                    {
+                        Value = fencedOwnerEpoch.HasValue ? fencedOwnerEpoch.Value.Value : DBNull.Value,
+                    });
+                    lockUpdateCmd.Parameters.Add(new NpgsqlParameter("@lease_duration", NpgsqlDbType.Interval) { Value = leaseDuration });
+
+                    Dictionary<long, int> pickedOrder = new(pickedIds.Count);
+                    for (int i = 0; i < pickedIds.Count; i++)
+                    {
+                        pickedOrder[pickedIds[i]] = i;
+                    }
+
+                    List<(long TaskId, long RunId, long Epoch, DateTimeOffset LeaseUntil, byte[] SpecJson, string TenantId, double QueueWaitMs)> attemptRows = [];
+                    await using NpgsqlDataReader updReader = await lockUpdateCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                    while (await updReader.ReadAsync(ct).ConfigureAwait(false))
+                    {
+                        attemptRows.Add((
+                            updReader.GetInt64(0),
+                            updReader.GetInt64(1),
+                            updReader.GetInt64(2),
+                            updReader.GetFieldValue<DateTimeOffset>(3),
+                            updReader.GetFieldValue<byte[]>(4),
+                            singleTenantId,
+                            updReader.IsDBNull(5) ? 0.0 : updReader.GetDouble(5)));
+                        claimedInAttempt++;
+                    }
+
+                    // Preserve exact fair selection order rather than PostgreSQL UPDATE ... RETURNING order.
+                    attemptRows.Sort((a, b) => pickedOrder.GetValueOrDefault(a.TaskId, int.MaxValue).CompareTo(pickedOrder.GetValueOrDefault(b.TaskId, int.MaxValue)));
+                    foreach (var row in attemptRows)
+                    {
+                        claimed.Add(row);
+                        activeRunningSpiders.TryGetValue(row.RunId, out string? sid);
+                        orderedClaimedForCursor.Add((row.RunId, sid));
+                    }
+                }
+
+                excludedTaskIds.AddRange(pickedIds);
+                if (claimedInAttempt == pickedIds.Count && pickedIds.Count < remaining)
+                {
+                    break;
+                }
+            }
+
+            if (orderedClaimedForCursor.Count > 0)
+            {
+                void AdvanceFairnessCursor()
+                {
+                    using (fairnessState.Gate.EnterScope())
+                    {
+                        foreach (var item in orderedClaimedForCursor)
+                        {
+                            long seq = Interlocked.Increment(ref _fairClaimSeq);
+                            fairnessState.RunSeq[item.RunId] = seq;
+                            if (item.SpiderId is not null)
+                            {
+                                fairnessState.SpiderSeq[item.SpiderId] = seq;
+                            }
+                        }
+                    }
+                }
+
+                if (onCommitted is not null)
+                {
+                    onCommitted.Add(AdvanceFairnessCursor);
+                }
+                else
+                {
+                    AdvanceFairnessCursor();
+                }
             }
         }
         else

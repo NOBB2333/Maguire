@@ -31,11 +31,17 @@ public sealed class RunCompletionNotifier
     private readonly Queue<long> _observedTerminalOrder = new();
     private TaskCompletionSource<bool> _workAvailableSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _workGeneration;
+    private long _controlGeneration;
 
     /// <summary>
-    /// Gets the monotonically increasing generation counter incremented on every <see cref="NotifyWorkAvailable"/> signal.
+    /// Gets the monotonically increasing generation counter incremented on every <see cref="NotifyWorkAvailable"/> or run update signal.
     /// </summary>
     public long WorkGeneration => Volatile.Read(ref _workGeneration);
+
+    /// <summary>
+    /// Gets the monotonically increasing generation counter incremented strictly on control changes (plugin install/lifecycle, drain, rebalance).
+    /// </summary>
+    public long ControlGeneration => Volatile.Read(ref _controlGeneration);
 
     /// <summary>
     /// Atomically claims the right to emit terminal <c>ExecutionStage.Run</c> telemetry for <paramref name="runId"/> once per host process.
@@ -61,9 +67,26 @@ public sealed class RunCompletionNotifier
     }
 
     /// <summary>
-    /// Signals all idle worker and coordinator waiters that new work or state transitions may be available.
+    /// Signals all idle worker and coordinator waiters that control state (plugins, worker drain, rebalance) changed.
     /// </summary>
     public void NotifyWorkAvailable()
+    {
+        TaskCompletionSource<bool> toRelease;
+        using (_gate.EnterScope())
+        {
+            _workGeneration++;
+            _controlGeneration++;
+            toRelease = _workAvailableSignal;
+            _workAvailableSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        toRelease.TrySetResult(true);
+    }
+
+    /// <summary>
+    /// Signals worker and coordinator waiters that task work became available without resetting control-plane sync timers.
+    /// </summary>
+    public void NotifyTaskWorkAvailable()
     {
         TaskCompletionSource<bool> toRelease;
         using (_gate.EnterScope())
@@ -208,8 +231,9 @@ public sealed class RunCompletionNotifier
 /// </summary>
 public sealed class MaguireWorkerHostedService : BackgroundService
 {
-    private static readonly TimeSpan PluginSyncInterval = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan WorkerStateCheckInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan PluginSyncInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan WorkerStateCheckInterval = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan MaxInFlightEmptyClaimDelay = TimeSpan.FromMilliseconds(500);
 
     internal static TimeSpan ComputeNextBackoffDelay(TimeSpan current, TimeSpan max)
     {
@@ -220,6 +244,56 @@ public sealed class MaguireWorkerHostedService : BackgroundService
 
         long doubledTicks = current.Ticks <= max.Ticks / 2 ? current.Ticks * 2 : max.Ticks;
         return TimeSpan.FromTicks(Math.Min(doubledTicks, max.Ticks));
+    }
+
+    /// <summary>
+    /// Generation-based coalescing signal replacing accumulating SemaphoreSlim permits so empty-claim loops
+    /// back off cleanly while still waking instantaneously on task completion without lost wakeups.
+    /// </summary>
+    private sealed class CoalescingWakeSignal
+    {
+        private readonly Lock _gate = new();
+        private TaskCompletionSource<bool> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private long _generation;
+
+        public long Generation => Volatile.Read(ref _generation);
+
+        public void Signal()
+        {
+            TaskCompletionSource<bool> toRelease;
+            using (_gate.EnterScope())
+            {
+                _generation++;
+                toRelease = _tcs;
+                _tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            toRelease.TrySetResult(true);
+        }
+
+        public async Task<bool> WaitSinceAsync(long observedGen, TimeSpan timeout, CancellationToken ct)
+        {
+            Task waitTask;
+            using (_gate.EnterScope())
+            {
+                if (_generation != observedGen)
+                {
+                    return true;
+                }
+
+                waitTask = _tcs.Task;
+            }
+
+            try
+            {
+                await waitTask.WaitAsync(timeout, ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (TimeoutException)
+            {
+                return false;
+            }
+        }
     }
 
     private readonly IFrontierStore _frontierStore;
@@ -241,7 +315,10 @@ public sealed class MaguireWorkerHostedService : BackgroundService
     private readonly IProcessResourceMetricsSource? _processMetrics;
     private readonly ILocalVolumeMetricsSource? _volumeMetrics;
     private readonly IHostHardwareMetricsSource? _hardwareMetrics;
-    private readonly ConcurrentDictionary<ActivityBucketKey, ActivityBucketState> _activityBuckets = new();
+    private readonly Lock _activityLock = new();
+    private readonly Dictionary<ActivityBucketKey, ActivityBucketState> _activityBuckets = new();
+    private SpiderVersionId[] _cachedAvailableVersions = Array.Empty<SpiderVersionId>();
+    private int _cachedPluginRevision = -1;
     private long _sharedTelemetrySeq;
     private int _evictionScanCursor;
 
@@ -372,7 +449,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         ConcurrentDictionary<ActiveAttemptKey, ActiveLeaseState> activeLeases = new();
         ConcurrentDictionary<int, PartitionEpochSlot> ownedPartitions = new();
         ConcurrentDictionary<long, byte> activeObservedRuns = new();
-        using SemaphoreSlim slotReleasedSignal = new(0, int.MaxValue);
+        CoalescingWakeSignal slotReleasedSignal = new();
         int inflightOrQueued = 0;
 
         Task[] workerSlots = new Task[_options.WorkerConcurrency];
@@ -384,7 +461,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                 () =>
                 {
                     Interlocked.Decrement(ref inflightOrQueued);
-                    slotReleasedSignal.Release();
+                    slotReleasedSignal.Signal();
                 },
                 stoppingToken);
         }
@@ -399,9 +476,11 @@ public sealed class MaguireWorkerHostedService : BackgroundService
             long lastPluginSyncTicks = Stopwatch.GetTimestamp();
             long lastWorkerCheckTicks = lastPluginSyncTicks;
             long lastPartitionSyncTicks = 0;
+            long lastSeenWorkGen = _notifier.WorkGeneration;
+            long lastSeenControlGen = _notifier.ControlGeneration;
             HashSet<int> assignedToMePartitions = [];
             HashSet<int> ownedByOtherActivePartitions = [];
-            TimeSpan partitionSyncInterval = TimeSpan.FromSeconds(2);
+            TimeSpan partitionSyncInterval = TimeSpan.FromSeconds(5);
             bool isDrainingOrOffline = false;
             bool drainCompleted = false;
             TimeSpan minIdlePoll = _options.IdlePollInterval > TimeSpan.Zero
@@ -410,7 +489,12 @@ public sealed class MaguireWorkerHostedService : BackgroundService
             TimeSpan maxIdlePoll = _options.MaxIdlePollInterval >= minIdlePoll
                 ? _options.MaxIdlePollInterval
                 : minIdlePoll;
+            TimeSpan maxInFlightPoll = MaxInFlightEmptyClaimDelay >= minIdlePoll
+                ? (MaxInFlightEmptyClaimDelay <= maxIdlePoll ? MaxInFlightEmptyClaimDelay : maxIdlePoll)
+                : minIdlePoll;
             TimeSpan currentIdleDelay = minIdlePoll;
+            TimeSpan currentInFlightDelay = minIdlePoll;
+            _cachedAvailableVersions = _pluginRegistry.Loader.ListLoaded().Select(static r => r.VersionId).ToArray();
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -426,8 +510,23 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                 }
 
                 long observedWorkGen = _notifier.WorkGeneration;
+                long observedControlGen = _notifier.ControlGeneration;
+                long observedSlotGen = slotReleasedSignal.Generation;
+                if (observedWorkGen != lastSeenWorkGen)
+                {
+                    lastSeenWorkGen = observedWorkGen;
+                }
 
-                if (Stopwatch.GetElapsedTime(lastWorkerCheckTicks) >= WorkerStateCheckInterval)
+                if (observedControlGen != lastSeenControlGen)
+                {
+                    lastSeenControlGen = observedControlGen;
+                    // Immediately re-check worker drain state & plugin registry only on control changes
+                    // (plugin install/activate/unload, drain, rebalance) so normal task completions never spam control queries.
+                    lastWorkerCheckTicks = 0;
+                    lastPluginSyncTicks = 0;
+                }
+
+                if (lastWorkerCheckTicks == 0 || Stopwatch.GetElapsedTime(lastWorkerCheckTicks) >= WorkerStateCheckInterval)
                 {
                     lastWorkerCheckTicks = Stopwatch.GetTimestamp();
                     WorkerNodeRecord? workerRecord = await _openControlStore
@@ -456,7 +555,12 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                     if (!drainCompleted && Volatile.Read(ref inflightOrQueued) > 0)
                     {
                         currentIdleDelay = minIdlePoll;
-                        await slotReleasedSignal.WaitAsync(minIdlePoll, stoppingToken).ConfigureAwait(false);
+                        bool slotWoken = await slotReleasedSignal
+                            .WaitSinceAsync(observedSlotGen, currentInFlightDelay, stoppingToken)
+                            .ConfigureAwait(false);
+                        currentInFlightDelay = slotWoken
+                            ? minIdlePoll
+                            : ComputeNextBackoffDelay(currentInFlightDelay, maxInFlightPoll);
                     }
                     else
                     {
@@ -471,7 +575,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                     continue;
                 }
 
-                if (Stopwatch.GetElapsedTime(lastPluginSyncTicks) >= PluginSyncInterval)
+                if (lastPluginSyncTicks == 0 || Stopwatch.GetElapsedTime(lastPluginSyncTicks) >= PluginSyncInterval)
                 {
                     lastPluginSyncTicks = Stopwatch.GetTimestamp();
                     await SyncPluginsIfChangedAsync(stoppingToken).ConfigureAwait(false);
@@ -559,7 +663,7 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                 bool claimedAny = false;
                 bool acquiredNewPartitionThisTick = false;
                 int availableSlots = localCapacity - Volatile.Read(ref inflightOrQueued);
-                SpiderVersionId[] availableVersions = _pluginRegistry.Loader.ListLoaded().Select(static r => r.VersionId).ToArray();
+                SpiderVersionId[] availableVersions = Volatile.Read(ref _cachedAvailableVersions);
 
                 if (availableSlots > 0 && availableVersions.Length > 0)
                 {
@@ -674,9 +778,11 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                 if (claimedAny)
                 {
                     currentIdleDelay = minIdlePoll;
+                    currentInFlightDelay = minIdlePoll;
                 }
                 else if (Volatile.Read(ref inflightOrQueued) == 0)
                 {
+                    currentInFlightDelay = minIdlePoll;
                     bool woken = await _notifier
                         .WaitForWorkAvailableSinceAsync(observedWorkGen, currentIdleDelay, stoppingToken)
                         .ConfigureAwait(false);
@@ -687,7 +793,29 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                 else
                 {
                     currentIdleDelay = minIdlePoll;
-                    await slotReleasedSignal.WaitAsync(minIdlePoll, stoppingToken).ConfigureAwait(false);
+                    bool woken = slotReleasedSignal.Generation != observedSlotGen || _notifier.WorkGeneration != observedWorkGen;
+                    if (!woken)
+                    {
+                        // Race both slot completion and new work notification while capping backoff at 200ms
+                        // so in-flight runs stop hammering ClaimFencedAsync every 15ms across all shards.
+                        using CancellationTokenSource waitCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                        Task<bool> workTask = _notifier.WaitForWorkAvailableSinceAsync(observedWorkGen, currentInFlightDelay, waitCts.Token);
+                        Task<bool> slotTask = slotReleasedSignal.WaitSinceAsync(observedSlotGen, currentInFlightDelay, waitCts.Token);
+                        Task<bool> first = await Task.WhenAny(workTask, slotTask).ConfigureAwait(false);
+                        woken = await first.ConfigureAwait(false);
+                        waitCts.Cancel();
+                        try
+                        {
+                            await Task.WhenAll(workTask, slotTask).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                        {
+                        }
+                    }
+
+                    currentInFlightDelay = woken
+                        ? minIdlePoll
+                        : ComputeNextBackoffDelay(currentInFlightDelay, maxInFlightPoll);
                 }
             }
         }
@@ -729,13 +857,18 @@ public sealed class MaguireWorkerHostedService : BackgroundService
     private async ValueTask SyncPluginsIfChangedAsync(CancellationToken ct)
     {
         bool changed = await _pluginRegistry.ReconcileIfChangedAsync(ct).ConfigureAwait(false);
-        if (!changed)
+        if (!changed && Volatile.Read(ref _cachedPluginRevision) >= 0)
         {
             return;
         }
 
         SpiderVersionId[] loadedVersions = _pluginRegistry.Loader.ListLoaded().Select(static r => r.VersionId).ToArray();
-        await _clusterCoordinator.RegisterWorkerAsync(_workerIdentity, loadedVersions, ct, _options.WorkerZone).ConfigureAwait(false);
+        Volatile.Write(ref _cachedAvailableVersions, loadedVersions);
+        Interlocked.Increment(ref _cachedPluginRevision);
+        if (changed)
+        {
+            await _clusterCoordinator.RegisterWorkerAsync(_workerIdentity, loadedVersions, ct, _options.WorkerZone).ConfigureAwait(false);
+        }
     }
 
     private static int ComputeInitialPartitionOffset(string workerId, int partitionCount)
@@ -1051,19 +1184,6 @@ public sealed class MaguireWorkerHostedService : BackgroundService
                     catch (Exception ex)
                     {
                         _logger.LogWarning(ex, "Worker heartbeat failed for {WorkerId}.", _workerIdentity.WorkerId.Value);
-                    }
-
-                    try
-                    {
-                        await SyncPluginsIfChangedAsync(ct).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Worker periodic plugin sync failed for {WorkerId}.", _workerIdentity.WorkerId.Value);
                     }
 
                     foreach (KeyValuePair<int, PartitionEpochSlot> kv in ownedPartitions)
@@ -1392,54 +1512,72 @@ public sealed class MaguireWorkerHostedService : BackgroundService
         }
 
         IReadOnlyList<WorkerRunActivityItem> items;
-        if (_activityBuckets.IsEmpty)
+        using (_activityLock.EnterScope())
         {
-            items = Array.Empty<WorkerRunActivityItem>();
-        }
-        else
-        {
-            List<WorkerRunActivityItem> itemList = [];
-            HashSet<long> runsWithBrowsers = [];
-            HashSet<long> runsWithDownloads = [];
-            foreach (KeyValuePair<ActivityBucketKey, ActivityBucketState> kv in _activityBuckets)
+            if (_activityBuckets.Count == 0)
             {
-                int leased = Math.Max(0, Volatile.Read(ref kv.Value.LeasedPending));
-                int executing = Math.Max(0, Volatile.Read(ref kv.Value.Executing));
-                if (leased == 0 && executing == 0)
+                items = Array.Empty<WorkerRunActivityItem>();
+            }
+            else
+            {
+                List<WorkerRunActivityItem> itemList = [];
+                List<ActivityBucketKey>? keysToRemove = null;
+                HashSet<long> runsWithBrowsers = [];
+                HashSet<long> runsWithDownloads = [];
+                foreach (KeyValuePair<ActivityBucketKey, ActivityBucketState> kv in _activityBuckets)
                 {
-                    _activityBuckets.TryRemove(kv.Key, out _);
-                    continue;
+                    int leased = Math.Max(0, kv.Value.LeasedPending);
+                    int executing = Math.Max(0, kv.Value.Executing);
+                    if (leased == 0 && executing == 0)
+                    {
+                        keysToRemove ??= [];
+                        keysToRemove.Add(kv.Key);
+                        continue;
+                    }
+
+                    int runBrowsers = browsersByRun is not null &&
+                        runsWithBrowsers.Add(kv.Key.RunId) &&
+                        browsersByRun.TryGetValue(kv.Key.RunId, out int bc)
+                        ? bc
+                        : 0;
+                    int runDownloads = downloadsByRun is not null &&
+                        runsWithDownloads.Add(kv.Key.RunId) &&
+                        downloadsByRun.TryGetValue(kv.Key.RunId, out int dc)
+                        ? dc
+                        : 0;
+
+                    itemList.Add(new WorkerRunActivityItem(
+                        kv.Key.RunId,
+                        kv.Key.TenantId,
+                        kv.Key.SpiderId,
+                        kv.Key.SpiderVersion,
+                        kv.Key.Stage,
+                        leased,
+                        executing,
+                        runBrowsers,
+                        runDownloads,
+                        kv.Value.LastActivityAtUtc));
                 }
 
-                int runBrowsers = browsersByRun is not null &&
-                    runsWithBrowsers.Add(kv.Key.RunId) &&
-                    browsersByRun.TryGetValue(kv.Key.RunId, out int bc)
-                    ? bc
-                    : 0;
-                int runDownloads = downloadsByRun is not null &&
-                    runsWithDownloads.Add(kv.Key.RunId) &&
-                    downloadsByRun.TryGetValue(kv.Key.RunId, out int dc)
-                    ? dc
-                    : 0;
+                if (keysToRemove is not null)
+                {
+                    foreach (ActivityBucketKey key in keysToRemove)
+                    {
+                        _activityBuckets.Remove(key);
+                    }
+                }
 
-                itemList.Add(new WorkerRunActivityItem(
-                    kv.Key.RunId,
-                    kv.Key.TenantId,
-                    kv.Key.SpiderId,
-                    kv.Key.SpiderVersion,
-                    kv.Key.Stage,
-                    leased,
-                    executing,
-                    runBrowsers,
-                    runDownloads,
-                    kv.Value.LastActivityAtUtc));
+                items = itemList.Count > 0 ? itemList : Array.Empty<WorkerRunActivityItem>();
             }
-
-            items = itemList.Count > 0 ? itemList : Array.Empty<WorkerRunActivityItem>();
         }
 
+        // Prefer zero-DB local telemetry snapshot on ClusterResourceGovernor to avoid querying all DB quota scopes every tick.
         ResourceGovernorSnapshot? govSnap = null;
-        if (_resourceGovernor is IResourceGovernorSnapshotProvider snapshotProvider)
+        if (_resourceGovernor is ClusterResourceGovernor localGovernor)
+        {
+            govSnap = localGovernor.GetLocalTelemetrySnapshot();
+        }
+        else if (_resourceGovernor is IResourceGovernorSnapshotProvider snapshotProvider)
         {
             try
             {
@@ -1500,7 +1638,9 @@ public sealed class MaguireWorkerHostedService : BackgroundService
             CgroupMemoryBytes: processSample?.CgroupMemoryBytes,
             CgroupMemoryLimitBytes: processSample?.CgroupMemoryLimitBytes,
             ChildProcessTreeRssBytes: processSample?.ChildProcessTreeRssBytes,
-            StageSnapshots: govSnap?.Stages);
+            StageSnapshots: govSnap?.Stages,
+            HostRole: _options.Role.ToString(),
+            WorkerConcurrency: _options.WorkerConcurrency);
     }
 
     private static KnownWaitCondition DerivePrimaryWaitCondition(ResourceGovernorSnapshot? snap)
@@ -1580,41 +1720,51 @@ public sealed class MaguireWorkerHostedService : BackgroundService
     private void RecordTaskLeasedPending(LeasedTask task)
     {
         ActivityBucketKey key = BuildActivityBucketKey(task);
-        ActivityBucketState state = _activityBuckets.GetOrAdd(key, static _ => new ActivityBucketState());
-        Interlocked.Increment(ref state.LeasedPending);
-        state.LastActivityAtUtc = DateTimeOffset.UtcNow;
-    }
-
-    private void TransitionLeasedToExecuting(ActivityBucketKey key)
-    {
-        ActivityBucketState state = _activityBuckets.GetOrAdd(key, static _ => new ActivityBucketState());
-        DecrementNonNegative(ref state.LeasedPending);
-        Interlocked.Increment(ref state.Executing);
-        state.LastActivityAtUtc = DateTimeOffset.UtcNow;
-    }
-
-    private void DecrementExecuting(ActivityBucketKey key)
-    {
-        if (_activityBuckets.TryGetValue(key, out ActivityBucketState? state))
+        using (_activityLock.EnterScope())
         {
-            DecrementNonNegative(ref state.Executing);
+            if (!_activityBuckets.TryGetValue(key, out ActivityBucketState? state))
+            {
+                state = new ActivityBucketState();
+                _activityBuckets[key] = state;
+            }
+
+            state.LeasedPending++;
             state.LastActivityAtUtc = DateTimeOffset.UtcNow;
         }
     }
 
-    private static void DecrementNonNegative(ref int target)
+    private void TransitionLeasedToExecuting(ActivityBucketKey key)
     {
-        while (true)
+        using (_activityLock.EnterScope())
         {
-            int cur = Volatile.Read(ref target);
-            if (cur <= 0)
+            if (!_activityBuckets.TryGetValue(key, out ActivityBucketState? state))
             {
-                return;
+                state = new ActivityBucketState();
+                _activityBuckets[key] = state;
             }
 
-            if (Interlocked.CompareExchange(ref target, cur - 1, cur) == cur)
+            if (state.LeasedPending > 0)
             {
-                return;
+                state.LeasedPending--;
+            }
+
+            state.Executing++;
+            state.LastActivityAtUtc = DateTimeOffset.UtcNow;
+        }
+    }
+
+    private void DecrementExecuting(ActivityBucketKey key)
+    {
+        using (_activityLock.EnterScope())
+        {
+            if (_activityBuckets.TryGetValue(key, out ActivityBucketState? state))
+            {
+                if (state.Executing > 0)
+                {
+                    state.Executing--;
+                }
+
+                state.LastActivityAtUtc = DateTimeOffset.UtcNow;
             }
         }
     }
@@ -1801,6 +1951,13 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
                         leaderLease = await _sweepLock.TryAcquireAsync(stoppingToken).ConfigureAwait(false);
                         if (leaderLease is null)
                         {
+                            // Back off instead of tight-spinning when another coordinator holds the leader lock.
+                            bool woken = await _notifier
+                                .WaitForWorkAvailableSinceAsync(workGenBeforeSweep, currentSweepDelay, stoppingToken)
+                                .ConfigureAwait(false);
+                            currentSweepDelay = woken
+                                ? minSweepInterval
+                                : MaguireWorkerHostedService.ComputeNextBackoffDelay(currentSweepDelay, maxSweepInterval);
                             continue;
                         }
                     }
@@ -1919,11 +2076,6 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
                     IReadOnlyList<RunRecord> barrierRuns = await _openControlStore
                         .ListPendingBarrierRunsAsync(stoppingToken)
                         .ConfigureAwait(false);
-                    if (barrierRuns.Count > 0)
-                    {
-                        didWork = true;
-                    }
-
                     foreach (RunRecord barrierRun in barrierRuns)
                     {
                         if (barrierRun.State == RunState.Pausing)
@@ -1933,6 +2085,7 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
                                 .ConfigureAwait(false);
                             if (paused.IsBarrierCompleted)
                             {
+                                didWork = true;
                                 _notifier.NotifyRunUpdated(barrierRun.RunId);
                             }
                         }
@@ -1949,7 +2102,8 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
                             break;
                         }
 
-                        didWork = true;
+                        // Only stay at fast sweep cadence when a run actually finalized — active long-running
+                        // runs do not warrant 20 DB sweeps/sec while executing normally.
                         foreach (RunRecord run in page)
                         {
                             cursor = run.RunId.Value;
@@ -1958,6 +2112,7 @@ public sealed class MaguireCoordinatorHostedService : BackgroundService
                                 RunRecord? finalized = await _runStore.TryFinalizeRunAsync(run.RunId, stoppingToken).ConfigureAwait(false);
                                 if (finalized is not null)
                                 {
+                                    didWork = true;
                                     RunFinalizationHelper.HandleRunFinalized(
                                         finalized,
                                         _notifier,

@@ -1089,7 +1089,9 @@ internal static class MaguireOpenControlCatalogEndpoints
             CgroupMemoryBytes: isUnavailable ? null : (report?.CgroupMemoryBytes ?? report?.ProcessSample?.CgroupMemoryBytes),
             CgroupMemoryLimitBytes: isUnavailable ? null : (report?.CgroupMemoryLimitBytes ?? report?.ProcessSample?.CgroupMemoryLimitBytes),
             ChildProcessTreeRssBytes: isUnavailable ? null : (report?.ChildProcessTreeRssBytes ?? report?.ProcessSample?.ChildProcessTreeRssBytes),
-            IsTelemetryStale: isTelemetryStale));
+            IsTelemetryStale: isTelemetryStale,
+            HostRole: report?.HostRole,
+            WorkerConcurrency: report?.WorkerConcurrency));
     }
 
     private static async Task<IResult> GetRunWorkersAsync(

@@ -754,4 +754,178 @@ public sealed class ResourceGovernanceUnitTests
         public void OnStarted(in ExecutionInfo info) => Started.Add(info);
         public void OnCompleted(in ExecutionOutcome outcome) => Completed.Add(outcome);
     }
+
+    [Fact]
+    public async Task RateLimit_Wait_Honors_Long_RetryDelay_Shares_Cooldown_And_Wakes_On_Policy_Change()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        WorkerIdentity worker = new(new WorkerId("w-rate"), 1);
+        CountingRateLimitAuthority authority = new(TimeSpan.FromSeconds(2));
+        await using ClusterResourceGovernor governor = new(
+            worker,
+            authority,
+            new ClusterResourceGovernorOptions
+            {
+                GrantBatchSize = 1,
+                GrantTtl = TimeSpan.FromSeconds(5),
+                TimeProvider = TimeProvider.System,
+            });
+
+        HttpAdmissionRequest MakeReq() => new(
+            new TenantId("default"),
+            new SolutionId("default"),
+            new SpiderId("slow-spider"),
+            new RunId(101),
+            RequestTarget.ForSource("src", "https://example.com/item", "s1", "scope"),
+            worker,
+            EstimatedResponseBytes: 1024,
+            ConsumeRateToken: true);
+
+        Task<IResourcePermit>[] waiters = Enumerable.Range(0, 4)
+            .Select(_ => governor.AcquireHttpPermitAsync(MakeReq(), ct).AsTask())
+            .ToArray();
+
+        await Task.Delay(TimeSpan.FromMilliseconds(350), ct);
+        Assert.Equal(1, Volatile.Read(ref authority.AcquireCalls));
+
+        // Trigger a real _stateChanged byte-release notification (TryReserveBytes + Dispose) — must NOT wake rate-limit waiters.
+        ResourceScopeKey workerScope = new(ResourceScopeKind.Worker, worker.WorkerId.Value);
+        Assert.True(governor.TryReserveBytes(workerScope, 4096, out IResourcePermit? bytePermit));
+        bytePermit!.Dispose();
+        await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+        Assert.Equal(1, Volatile.Read(ref authority.AcquireCalls));
+
+        // Policy update clears shared cooldown and wakes all waiting callers immediately (assert < 500ms, well below 2s cooldown).
+        authority.GrantImmediately = true;
+        Stopwatch sw = Stopwatch.StartNew();
+        await governor.UpdatePolicyAsync(
+            new ResourceQuotaPolicy(
+                new ResourceScopeKey(ResourceScopeKind.Spider, "slow-spider"),
+                new PolicyRevision(2),
+                MaxConcurrency: 8,
+                MaxRequestsPerSecond: 10,
+                MaxBufferedBytes: null),
+            ct);
+
+        using CancellationTokenSource doneCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        doneCts.CancelAfter(TimeSpan.FromMilliseconds(500));
+        IResourcePermit[] permits = await Task.WhenAll(waiters).WaitAsync(doneCts.Token);
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Expected instant policy wakeup, got {sw.Elapsed}.");
+        foreach (IResourcePermit permit in permits)
+        {
+            await permit.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task RateLimit_AsyncAuthority_PublishesCooldownBeforeNextWaiterCallsAuthority()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        WorkerIdentity worker = new(new WorkerId("w-async"), 1);
+        CountingRateLimitAuthority authority = new(TimeSpan.FromSeconds(2)) { YieldBeforeReturn = true };
+        await using ClusterResourceGovernor governor = new(
+            worker,
+            authority,
+            new ClusterResourceGovernorOptions
+            {
+                GrantBatchSize = 1,
+                GrantTtl = TimeSpan.FromSeconds(5),
+                TimeProvider = TimeProvider.System,
+            });
+
+        HttpAdmissionRequest req = new(
+            new TenantId("default"),
+            new SolutionId("default"),
+            new SpiderId("slow-async"),
+            new RunId(102),
+            RequestTarget.ForSource("src", "https://example.com/async", "s2", "scope"),
+            worker,
+            EstimatedResponseBytes: 1024,
+            ConsumeRateToken: true);
+
+        Task<IResourcePermit>[] waiters = Enumerable.Range(0, 6)
+            .Select(_ => governor.AcquireHttpPermitAsync(req, ct).AsTask())
+            .ToArray();
+
+        await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
+        Assert.Equal(1, Volatile.Read(ref authority.AcquireCalls));
+
+        // Dispose must wake blocked waiters immediately without hanging until the 2s cooldown expires.
+        Stopwatch disposeSw = Stopwatch.StartNew();
+        await governor.DisposeAsync();
+        disposeSw.Stop();
+        Assert.True(disposeSw.Elapsed < TimeSpan.FromMilliseconds(500), $"DisposeAsync took {disposeSw.Elapsed}.");
+
+        foreach (Task<IResourcePermit> waiter in waiters)
+        {
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => waiter.WaitAsync(TimeSpan.FromMilliseconds(500), ct));
+        }
+    }
+
+    private sealed class CountingRateLimitAuthority(TimeSpan retryDelay) : IQuotaGrantAuthority
+    {
+        public int AcquireCalls;
+        public bool YieldBeforeReturn { get; set; }
+        private bool _grantImmediately;
+        public bool GrantImmediately
+        {
+            get => Volatile.Read(ref _grantImmediately);
+            set => Volatile.Write(ref _grantImmediately, value);
+        }
+
+        public ValueTask<ResourcePolicySnapshot> UpsertPolicyAsync(ResourceQuotaPolicy policy, CancellationToken ct = default) =>
+            ValueTask.FromResult(new ResourcePolicySnapshot(
+                policy,
+                CurrentInFlight: 0,
+                AvailableConcurrency: policy.MaxConcurrency,
+                CurrentBufferedBytes: 0,
+                PrimaryWaitReason: ResourceWaitReason.None));
+
+        public ValueTask<ResourcePolicySnapshot?> GetPolicySnapshotAsync(ResourceScopeKey scope, CancellationToken ct = default) =>
+            ValueTask.FromResult<ResourcePolicySnapshot?>(null);
+
+        public ValueTask<QuotaScopeOccupancy?> GetScopeOccupancyAsync(ResourceScopeKey scope, CancellationToken ct = default) =>
+            ValueTask.FromResult<QuotaScopeOccupancy?>(null);
+
+        public async ValueTask<QuotaGrantReceipt> TryAcquireGrantAsync(QuotaGrantRequest request, CancellationToken ct = default)
+        {
+            int call = Interlocked.Increment(ref AcquireCalls);
+            if (YieldBeforeReturn)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(25), ct).ConfigureAwait(false);
+            }
+
+            DateTimeOffset expires = DateTimeOffset.UtcNow.Add(request.GrantTtl ?? TimeSpan.FromSeconds(5));
+            if (!Volatile.Read(ref _grantImmediately))
+            {
+                return new QuotaGrantReceipt(
+                    $"g-deny-{call}",
+                    0,
+                    new PolicyRevision(1),
+                    ResourceWaitReason.RateLimit,
+                    expires,
+                    QuotaGrantState.Active,
+                    retryDelay,
+                    new Dictionary<ResourceScopeKey, PolicyRevision>());
+            }
+
+            return new QuotaGrantReceipt(
+                $"g-ok-{call}",
+                request.RequestedCount,
+                new PolicyRevision(2),
+                ResourceWaitReason.None,
+                expires,
+                QuotaGrantState.Active,
+                null,
+                new Dictionary<ResourceScopeKey, PolicyRevision>());
+        }
+
+        public ValueTask ReturnCreditsAsync(string grantId, WorkerIdentity worker, int completedCount, int unusedReturnedCount, CancellationToken ct = default) =>
+            ValueTask.CompletedTask;
+
+        public ValueTask<int> SweepExpiredGrantsAsync(DateTimeOffset utcNow, CancellationToken ct = default) => ValueTask.FromResult(0);
+
+        public ValueTask<int> ConfirmWorkerStoppedAsync(WorkerIdentity stoppedWorker, CancellationToken ct = default) => ValueTask.FromResult(0);
+    }
 }

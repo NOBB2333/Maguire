@@ -15,6 +15,18 @@
 | [04-HOST-API-AND-OPS.md](./04-HOST-API-AND-OPS.md) | `Maguire.Host` 完整 CLI 子命令与启动参数表（含 `HttpTrace` 抓包与空闲退避参数）、认证与 20 个 Scope（含 `results:read` 与 Schema V12 归属表保护）、控制面 REST/gRPC 路由速查表（含 `/v1/datasets`、物理数据字典导出、`/v1/runs/{runId}/requests`、包内 `docs/` 接口与 `WriteHttpExchanges`）、SSE 事件流与断点续传、Prometheus `_bucket` 指标、故障排查清单 | 运维 SRE / 平台接入方 |
 | **[05-AI-AGENT-PLAYBOOK.md](./05-AI-AGENT-PLAYBOOK.md)** | **AI Agent 标准化操作手册**：关键路径索引表、从零开发/注释/`schemas/config.json` + `schemas/datasets.json` + `docs/`（禁 `.svg`）/打包/激活 `.spider`、HTTP API (`5080`) 发现与抓包排障、分布式多机部署命令模板（Coordinator vs 远端纯 Worker）、常见踩坑红线 | AI Agent / 研发 / 运维 |
 
+### 调研与评审档案（`research/`）
+
+| 文档 | 内容摘要 |
+|---|---|
+| [research/01-codex-opensandbox-means-review.md](./research/01-codex-opensandbox-means-review.md) | Codex（`gpt-6.2-sol`）架构独立评审与改造裁决：CPU/GC 热路径诊断、`Host → 分片 → Worker 舱片栈`、`OpenSandbox` / `Means` 三档技术取舍 |
+| [research/02-codex-eval-round1-report.md](./research/02-codex-eval-round1-report.md) | Maguire V7 双仓库第一轮深度评审报告（历史基线档案） |
+| [research/03-codex-eval-round2-plan.md](./research/03-codex-eval-round2-plan.md) | Maguire V7 三批改动施工单（契约适配层修复拍板稿） |
+| [research/04-open-source-competitive-research.md](./research/04-open-source-competitive-research.md) | GitHub 开源爬虫平台对标与差异化调研报告（Crawlab / Apify / Scrapyd / URLFrontier / DotnetSpider 等） |
+| [research/05-codex-scaling-hol-and-quota-storm-review.md](./research/05-codex-scaling-hol-and-quota-storm-review.md) | Codex（同一会话复核）横向扩展、队头阻塞、配额重试风暴（`50ms` 封顶 + 共享唤醒风暴）与 `Means`/`OpenSandbox` 对照改造拍板稿 |
+| [research/06-codex-quota-and-fairness-diff-verification.md](./research/06-codex-quota-and-fairness-diff-verification.md) | Codex 对配额重试风暴与公平 Claim 改造 diff 的独立审查报告（已逐项修复其中 3 项 P1 竞态与 P2 边界问题） |
+| [research/07-codex-final-signoff-review.md](./research/07-codex-final-signoff-review.md) | Codex 最终只读复签报告（数据库改造项全部通过；另查出 3 处收尾竞态已随即修复并通过全部 350 项测试） |
+
 ---
 
 ## 二、按角色的阅读路线

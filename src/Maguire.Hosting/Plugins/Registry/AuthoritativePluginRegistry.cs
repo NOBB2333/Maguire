@@ -24,6 +24,7 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
     private readonly SpiderPackageInstaller _installer;
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
     private readonly ConcurrentDictionary<string, WorkerPluginStatusRecord> _localPluginStatuses = new(StringComparer.Ordinal);
+    private WorkerPluginStatusRecord[]? _cachedPluginStatuses;
     private (long MaxRevision, int ActiveOrDrainingCount) _lastWatermark;
     private long _lastFullReconcileTimestamp;
     private bool _hasReconciled;
@@ -278,12 +279,23 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
 
     /// <summary>
     /// Gets the authoritative per-worker plugin load/unload diagnostic status snapshot (<c>F04</c>).
+    /// Cached until a local plugin status changes to eliminate per-telemetry sorting and allocation churn.
     /// </summary>
-    public IReadOnlyList<WorkerPluginStatusRecord> GetLocalPluginStatuses() =>
-        _localPluginStatuses.Values
+    public IReadOnlyList<WorkerPluginStatusRecord> GetLocalPluginStatuses()
+    {
+        WorkerPluginStatusRecord[]? cached = Volatile.Read(ref _cachedPluginStatuses);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        WorkerPluginStatusRecord[] built = _localPluginStatuses.Values
             .OrderBy(static s => s.PackageId, StringComparer.Ordinal)
             .ThenBy(static s => s.Version, StringComparer.Ordinal)
             .ToArray();
+        Volatile.Write(ref _cachedPluginStatuses, built);
+        return built;
+    }
 
     private static string StatusKey(SpiderVersionId id) => $"{id.PackageId}|{id.Version}|{id.ContentHash}";
 
@@ -301,6 +313,7 @@ public sealed class AuthoritativePluginRegistry : IPluginRegistry
             state,
             sanitizedError,
             DateTimeOffset.UtcNow);
+        Volatile.Write(ref _cachedPluginStatuses, null);
     }
 
     private async ValueTask<int> ReconcileCoreAsync(CancellationToken ct)

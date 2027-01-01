@@ -32,7 +32,9 @@ flowchart LR
 - **远端 Worker 极简部署**：生产扩容时，远端采集服务器**只需部署单进程 `Maguire.Host --role Worker`**（通过 `--coordinator-grpc` 接入主节点），**不需要部署 `Maguire.Platform` 的后端或前端**；`Maguire.Platform` 全网只需集中部署 1 套。
 - **不以中央 MQ 搬运完整 HTTP 响应**：MQ 仅作为事件通知与 Outbox 下发通道；响应解析与结构化结果直写存储，大二进制资产直落 CAS 对象存储。
 - **轻量全局 Observer（不做通用爬虫 Middleware 链）**：只在 Run / Task Attempt / Request 三个固定边界暴露 `IExecutionObserver` 与 OpenTelemetry/Serilog 观测，业务逻辑（签名、解密、解析）全部写在普通 C# 方法中。
-- **空闲 CPU 自适应退避与 0ms 即时唤醒**：Worker 空闲轮询采用 **`15ms → 500ms`** 指数退避（`IdlePollInterval` / `MaxIdlePollInterval`），Coordinator 扫库采用 **`50ms → 1000ms`** 指数退避（`CoordinatorSweepInterval` / `MaxCoordinatorIdleSweepInterval`）；当新任务入队、追加、恢复或提交时，通过 `RunCompletionNotifier` **0ms 即时唤醒**，兼顾毫秒级响应与极低空载 CPU。
+- **空闲 CPU 自适应退避与 0ms 即时唤醒**：Worker 空闲轮询与在途空 Claim 均采用 **`15ms → 500ms`** 指数退避（`IdlePollInterval` / `MaxIdlePollInterval` / `MaxInFlightEmptyClaimDelay`），配合合并式唤醒信号（`CoalescingWakeSignal`）；控制变更（插件安装/激活/卸载、排空、重平衡）通过 `ControlGeneration` 立即触发节点状态与插件同步，普通任务完成（`WorkGeneration`）仅唤醒待领任务而不触发冗余控制查表。Coordinator 扫库采用 **`50ms → 1000ms`** 指数退避，且 `TryFinalizeRunAsync` 先执行无锁 `SELECT EXISTS` 预判避免对执行中 Run 加 `FOR UPDATE` 锁。
+- **配额等待与单租户公平 Claim**：PG/SQLite 令牌桶返回全部不足桶的最长等待时间（钳位 `[5ms, 3600s]`）；`ClusterResourceGovernor` 按 `_policyChanged` / `_concurrencyChanged` / `_stateChanged` 三套信号隔离唤醒，并以 `(ScopesKey, ConsumeRate)` 共享冷却时间表与 `_policyGeneration` 版本栅栏彻底消灭 `50ms` 重试风暴与共享唤醒风暴。单租户多 Run/Spider 时复用 `ix_runtime_task_ready_run` 与 `CROSS JOIN LATERAL` 按分片级游标 `(Spider, Run)` 同优先级公平穿插（事务提交后按选序推进游标）。
+- **轻量遥测与角色显式上报**：默认 `TelemetryReportInterval = 3s`、`ProcessSampleIntervalSeconds = 10s`、`PluginSyncInterval = 5s`、`WorkerStateCheckInterval = 3s`、`PartitionSyncInterval = 5s`。插件版本水位改由 PostgreSQL 端 `COUNT(*)` + `bit_xor(hashtextextended(...))` 计算，资源遥测走零数据库查询的 `GetLocalTelemetrySnapshot()`。节点心跳/遥测显式携带 `hostRole`（`All` / `Api` / `Coordinator` / `Worker`）与 `workerConcurrency`。生产扩容建议初始规划 `--partitions 64`（50+ Host 规模建议 `128–256`），避免固定小分片数导致新增节点空闲。
 
 ---
 
@@ -220,3 +222,20 @@ PostgreSQL 与 SQLite 均使用 `CurrentSchemaVersion = 14`（定义于 `Postgre
 | `assets` | `object`、`reference`、`download_checkpoint` | CAS 物理对象、脱敏逻辑引用、下载断点 |
 
 > **Schema V12–V14 核心增量**：V12 新增 `runtime.plan_ownership` 与 `events.subscription_ownership` 永久属主绑定表（迁移时自动回填，防止删除后被其他租户抢注同名 ID）；V13 新增 `datasets` Schema（`datasets.tbl_*` / `dataset_*`）、`runtime.dataset_registry`、`runtime.http_exchange`（`runtime_http_exchange`）以及 `runtime.result` 的 `spider_id` / `attempt_epoch` / `primary_exchange_id` 溯源列；**V14 新增 `runtime.run.routing_policy_json` 分布式路由策略列，配合有界负载 HRW 自动均衡、gRPC `ListPartitions` 拓扑发现与 `PATCH /v1/runs/{id}/routing` 运行中热迁移待跑任务。**
+
+---
+
+## 十一、参考架构评估（OpenSandbox / Means）三档取舍
+
+针对沙箱/弹性扩展参考仓库（`AIDotNet/OpenSandbox` 与 `AIDotNet/Means`）的联合评估结论如下，指导后续演进而不引入冗余基础设施：
+
+| 档位 | 技术概念 | 结论 |
+|---|---|---|
+| **立即落地** | 单调控制版本号（Means `ControlRevision` 思路） | 已以 PostgreSQL 端 `bit_xor` 水位与版本缓存落地，替代全表扫描 SHA-256 指纹 |
+| **立即落地** | 健康状态与运行活动分离（OpenSandbox 思路） | 控制面将节点健康与活动拆分为 `在线 · 空闲` / `在线 · 执行中` / `失联 · 未知`，角色直接取自 `hostRole` |
+| **立即落地** | Filter → Score 节点放置思路 | 复用现有 `PlacementEngine.cs` 的能力、容量、版本、健康过滤及预留表机制，不重复造轮子 |
+| **中长期路线图** | 事件驱动差量同步（PG `LISTEN/NOTIFY` + 版本补偿） | 用于进一步降低大规模集群轮询与插件清单全量覆盖开销 |
+| **中长期路线图** | 可逆 `Cordoned` 状态 / `Labels & NodeSelector` / 容量加权与 `FaultDomain` | 支撑异构节点（浏览器、出口地域）、平滑摘流与容灾滞后迁移 |
+| **中长期路线图** | Playwright `WarmPool` / 容器隔离 / Linux `nftables` 出口隔离 | 面向不可信插件与强多租户出站安全隔离 |
+| **中长期路线图** | 任务级执行预算与不可取消插件进程隔离 | 若未来接入第三方/不可信插件忽略 `CancellationToken` 且租约持续续期导致占槽，再引入有界执行超时与子进程强杀；内部受控爬虫暂不引入（按需人工介入即可） |
+| **暂不引入** | `SystemPool`、`HLC`、对象存储放置算法、`Hibernate-to-S3`、内置计费系统 | Maguire 已有 PostgreSQL 权威状态 + `Incarnation`/`OwnerEpoch` 栅栏，引入会显著抬高维护成本 |

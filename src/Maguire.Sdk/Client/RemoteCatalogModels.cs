@@ -369,7 +369,9 @@ public sealed record RemoteWorkerActivityResponse(
     long? CgroupMemoryBytes = null,
     long? CgroupMemoryLimitBytes = null,
     long? ChildProcessTreeRssBytes = null,
-    bool IsTelemetryStale = false);
+    bool IsTelemetryStale = false,
+    string? HostRole = null,
+    int? WorkerConcurrency = null);
 
 /// <summary>
 /// Per-worker contribution row returned inside <see cref="RemoteRunWorkersResponse"/> (<c>F04</c>).

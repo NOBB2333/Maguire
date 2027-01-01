@@ -493,6 +493,7 @@ public sealed class SqliteQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPoli
             List<LockedRateBucket> matchedBuckets = [];
             if (request.ConsumeRateTokens)
             {
+                TimeSpan? maxRateRetryDelay = null;
                 foreach (ResourceScopeKey scope in canonicalScopes)
                 {
                     await using SqliteCommand rateCmd = conn.CreateCommand();
@@ -522,25 +523,35 @@ public sealed class SqliteQuotaGrantAuthority : IQuotaGrantAuthority, IQuotaPoli
 
                     if (wholeTokens <= 0)
                     {
-                        TimeSpan retryDelay = refill > 0
-                            ? TimeSpan.FromSeconds(Math.Max(0.005, (1.0 - refilled) / refill))
-                            : TimeSpan.FromMilliseconds(50);
+                        double waitSeconds = refill > 0
+                            ? Math.Clamp((1.0 - refilled) / refill, 0.005, 3600.0)
+                            : 0.050;
+                        TimeSpan retryDelay = TimeSpan.FromSeconds(waitSeconds);
 
-                        await reader.CloseAsync().ConfigureAwait(false);
-                        await tx.RollbackAsync(ct).ConfigureAwait(false);
-                        return new QuotaGrantReceipt(
-                            grantId,
-                            0,
-                            effectiveMinRevision,
-                            ResourceWaitReason.RateLimit,
-                            expiresAt,
-                            QuotaGrantState.Active,
-                            retryDelay,
-                            scopeRevisions);
+                        if (!maxRateRetryDelay.HasValue || retryDelay > maxRateRetryDelay.Value)
+                        {
+                            maxRateRetryDelay = retryDelay;
+                        }
+
+                        continue;
                     }
 
                     grantedCount = Math.Min(grantedCount, wholeTokens);
                     matchedBuckets.Add(new LockedRateBucket(scope, refilled, monotonicRefillAt));
+                }
+
+                if (maxRateRetryDelay.HasValue)
+                {
+                    await tx.RollbackAsync(ct).ConfigureAwait(false);
+                    return new QuotaGrantReceipt(
+                        grantId,
+                        0,
+                        effectiveMinRevision,
+                        ResourceWaitReason.RateLimit,
+                        expiresAt,
+                        QuotaGrantState.Active,
+                        maxRateRetryDelay.Value,
+                        scopeRevisions);
                 }
             }
 

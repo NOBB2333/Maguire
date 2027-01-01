@@ -17,7 +17,7 @@ internal sealed record HostObservabilityConfig(
     int FlushTimeoutMs = 1000,
     string? OtlpEndpoint = null,
     bool HardwareSamplingEnabled = false,
-    int ProcessSampleIntervalSeconds = 30,
+    int ProcessSampleIntervalSeconds = 10,
     int VolumeSampleIntervalSeconds = 60,
     int HardwareSampleIntervalSeconds = 60,
     string? LocalStagingVolumePath = null);
@@ -327,7 +327,7 @@ internal static partial class HostConfigurationLoader
         string otlpEnvVar = ResolveValue(null, null, "Observability:OtlpEndpointEnvVar") ?? "OTEL_EXPORTER_OTLP_ENDPOINT";
         string? otlpEndpoint = getEnv(otlpEnvVar);
         bool hardwareSamplingEnabled = ResolveBool("enable-hardware-sampling", "MAGUIRE_HARDWARE_SAMPLING_ENABLED", "Observability:HardwareSamplingEnabled", false);
-        int procSampleSec = Math.Max(1, ResolveInt("process-sample-interval-sec", "MAGUIRE_PROCESS_SAMPLE_INTERVAL_SEC", "Observability:ProcessSampleIntervalSeconds", 30));
+        int procSampleSec = Math.Max(1, ResolveInt("process-sample-interval-sec", "MAGUIRE_PROCESS_SAMPLE_INTERVAL_SEC", "Observability:ProcessSampleIntervalSeconds", 10));
         int volSampleSec = Math.Max(1, ResolveInt("volume-sample-interval-sec", "MAGUIRE_VOLUME_SAMPLE_INTERVAL_SEC", "Observability:VolumeSampleIntervalSeconds", 60));
         int hwSampleSec = Math.Max(1, ResolveInt("hardware-sample-interval-sec", "MAGUIRE_HARDWARE_SAMPLE_INTERVAL_SEC", "Observability:HardwareSampleIntervalSeconds", 60));
         string? localStagingVolPath = ResolveValue(p.Get("local-staging-volume-path"), "MAGUIRE_LOCAL_STAGING_VOLUME_PATH", "Observability:LocalStagingVolumePath");

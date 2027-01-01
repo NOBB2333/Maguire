@@ -489,41 +489,40 @@ public sealed class PostgresPluginRegistryStore : IPluginRegistryStore, IAsyncDi
     public async ValueTask<(long MaxRevision, int ActiveOrDrainingCount)> GetRegistryRevisionWatermarkAsync(
         CancellationToken ct = default)
     {
+        // Compute order-independent 64-bit XOR digest inside PostgreSQL so polling performs zero row hydration,
+        // zero string/UTF-8 allocation, and zero SHA-256 work in .NET while detecting inserts, deletes,
+        // lifecycle transitions, default-active flips, revisions, and spider_ids_json updates.
         await using NpgsqlConnection conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using NpgsqlCommand cmd = new("""
-            SELECT package_id, version, content_hash, lifecycle_state, is_default_active, revision, spider_ids_json
-            FROM runtime.plugin_version
-            ORDER BY package_id ASC, version ASC, content_hash ASC;
+            SELECT
+                COUNT(*)::bigint,
+                COALESCE(bit_xor(hashtextextended(
+                    package_id || '|' || version || '|' || content_hash || '|' ||
+                    lifecycle_state::text || '|' || (CASE WHEN is_default_active THEN '1' ELSE '0' END) || '|' ||
+                    revision::text || '|' || spider_ids_json,
+                    0
+                )), 0)::bigint,
+                COUNT(*) FILTER (WHERE lifecycle_state IN (@active, @draining))::int
+            FROM runtime.plugin_version;
             """, conn);
-
-        int activeOrDrainingCount = 0;
-        int rowCount = 0;
-        using IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        cmd.Parameters.AddWithValue("@active", (int)PluginLifecycleState.Active);
+        cmd.Parameters.AddWithValue("@draining", (int)PluginLifecycleState.Draining);
 
         await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
         {
-            rowCount++;
-            int state = reader.GetInt32(3);
-            if ((PluginLifecycleState)state is PluginLifecycleState.Active or PluginLifecycleState.Draining)
-            {
-                activeOrDrainingCount++;
-            }
-
-            string line = string.Create(
-                CultureInfo.InvariantCulture,
-                $"{reader.GetString(0)}|{reader.GetString(1)}|{reader.GetString(2)}|{state}|{(reader.GetBoolean(4) ? 1 : 0)}|{reader.GetInt64(5)}|{reader.GetString(6)}\n");
-            hasher.AppendData(Encoding.UTF8.GetBytes(line));
+            return (0L, 0);
         }
 
+        long rowCount = reader.GetInt64(0);
         if (rowCount == 0)
         {
             return (0L, 0);
         }
 
-        Span<byte> digest = stackalloc byte[32];
-        hasher.GetHashAndReset(digest);
-        long canonicalDigest = BinaryPrimitives.ReadInt64LittleEndian(digest[..8]);
+        long xorDigest = reader.GetInt64(1);
+        int activeOrDrainingCount = reader.GetInt32(2);
+        long canonicalDigest = unchecked(xorDigest ^ (rowCount * -7046029254386353131L));
         return (canonicalDigest, activeOrDrainingCount);
     }
 

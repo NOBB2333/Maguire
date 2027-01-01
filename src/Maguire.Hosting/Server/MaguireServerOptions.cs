@@ -184,9 +184,9 @@ public sealed class MaguireServerOptions
     public long MaxPackageUploadBytes { get; init; } = 64L * 1024 * 1024;
 
     /// <summary>
-    /// Gets or sets the interval for asynchronous worker activity telemetry reporting (<c>F04</c>, defaults to 1 second).
+    /// Gets or sets the interval for asynchronous worker activity telemetry reporting (<c>F04</c>, defaults to 3 seconds).
     /// </summary>
-    public TimeSpan TelemetryReportInterval { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan TelemetryReportInterval { get; init; } = TimeSpan.FromSeconds(3);
 
     /// <summary>
     /// Gets or sets the staleness threshold after which workers without a recent heartbeat are flagged <c>isStale = true</c> (<c>F04</c>, defaults to 30 seconds).
